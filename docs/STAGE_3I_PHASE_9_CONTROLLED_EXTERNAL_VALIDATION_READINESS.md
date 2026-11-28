@@ -20,6 +20,7 @@
 | CI on the starting HEAD | run `46161225900`: backend, worker, frontend, cloudflare-email-worker all **success** |
 | CI on Phase 6's final commit `ab854de` | run `46046248127`: all four **success** (its watch had been interrupted, so this is recorded here) |
 | Migrations | `V001`–`V073`; none added or changed in this phase |
+| Final implementation commit | `120c70f08cef98211ad6fd819cb0c953b5626326` (CI 4/4 success, §11) |
 
 Read before editing: Stage 3G, Stage 3F, Stage 3I Phase 8 reports, the gap register, the fixture RUNBOOK, and the actual code
 of the staging harness (`staging/harness/*`), the fixture package (`staging/universal-employer-fixture/src/*`), the worker
@@ -327,7 +328,21 @@ from a complete clean re-run.
 
 ## 11. Commits and GitHub Actions CI
 
-The implementation commit and its GitHub Actions run are recorded here by the follow-up documentation commit, because a commit cannot cite its own SHA. CI on the final HEAD is the remaining gate: this phase is not complete unless all four jobs pass there.
+| Item | Value |
+|---|---|
+| Starting HEAD | `45b4167659ad4e9f97fedce05158bcc2db9e8ace` (CI run `46161225900`, 4/4 success) |
+| **Phase 9 implementation commit** | `120c70f08cef98211ad6fd819cb0c953b5626326`: harness gates, scraper SSRF fix, tests, RUNBOOK, this report and the gap register |
+| CI on `120c70f` | run [46170133380](https://github.com/kirankumarJADA/job-agent/actions/runs/46170133380), `ubuntu-latest`, **completed / success** |
+
+| Job | Result on `120c70f` (GitHub Actions) |
+|---|---|
+| `backend` | **success**. Surefire **2,158 run, 0 failures, 0 errors, 6 skipped**; Failsafe **514 run, 0 failures, 0 errors, 7 skipped**; `OurOwnWebScraperSsrfTest` 7/7; `CrossProcessAutonomousApplyE2EIT` 9/9; `BUILD SUCCESS` |
+| `worker` | **success**. **416 / 416 passed, 0 failed, 0 skipped** (the POSIX SIGTERM test runs on Linux) |
+| `frontend` | **success**. 49 test files, **492 / 492 passed**, `tsc -b` and `vite build` clean |
+| `cloudflare-email-worker` | **success**. **25 / 25** plus Phase 20 probes **8 / 8** |
+
+The commit that adds this section is documentation-only (this report). Its own CI run is the final-HEAD check, recorded
+in the hand-off because a commit cannot cite its own SHA.
 
 ## 12. Next milestone
 
