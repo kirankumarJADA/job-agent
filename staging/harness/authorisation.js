@@ -18,9 +18,38 @@ const HOST_RE = /^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,
 const FORBIDDEN_HOST_PARTS = ['localhost', '.local', '.internal', '.lan', '.home.arpa', 'workers.dev', 'pages.dev',
   'example.com', 'example.net', 'example.org'];
 
+// Stage 3I Phase 9: only a full ISO-8601 instant with an explicit offset is a timestamp. Date.parse alone is
+// lenient: it read the template's "REPLACE-ISO-8601" as the year 8601 and "approved sometime 2026" as 2026-01-01.
+const ISO_INSTANT_RE = /^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):[0-5]\d(:[0-5]\d(\.\d{1,3})?)?(Z|[+-]([01]\d|2[0-3]):[0-5]\d)$/;
+
+// Placeholder text a template leaves behind. A record still carrying any of it is not an authorisation.
+const PLACEHOLDER_RE = /\b(REPLACE|CHANGE[-_ ]?ME|PLACEHOLDER|TODO|TBD|FIXME|XXX+)\b|^<[^>]*>$/i;
+
 function iso(v) {
+  if (typeof v !== 'string' || !ISO_INSTANT_RE.test(v)) return null;
+  // Date.parse rolls impossible calendar dates forward ("2026-02-31" becomes 3 March); refuse them instead.
+  const year = Number(v.slice(0, 4));
+  const month = Number(v.slice(5, 7));
+  const day = Number(v.slice(8, 10));
+  if (day > new Date(Date.UTC(year, month, 0)).getUTCDate()) return null;
   const t = Date.parse(v);
   return Number.isFinite(t) ? t : null;
+}
+
+function present(v) {
+  return typeof v === 'string' && v.trim().length > 0;
+}
+
+/** Dotted paths of every string value that is still template placeholder text (keys starting with `_` are notes). */
+function placeholderFields(value, prefix = '') {
+  if (typeof value === 'string') return PLACEHOLDER_RE.test(value.trim()) ? [prefix || '(root)'] : [];
+  if (Array.isArray(value)) return value.flatMap((v, i) => placeholderFields(v, `${prefix}[${i}]`));
+  if (value && typeof value === 'object') {
+    return Object.entries(value)
+      .filter(([k]) => !k.startsWith('_'))
+      .flatMap(([k, v]) => placeholderFields(v, prefix ? `${prefix}.${k}` : k));
+  }
+  return [];
 }
 
 /**
@@ -33,6 +62,7 @@ export function validateAuthorisation(record, { now = Date.now() } = {}) {
     return { valid: false, reasons: ['AUTHORISATION_RECORD_ABSENT'], record: null };
   }
   if (record.version !== 1) reasons.push('UNSUPPORTED_RECORD_VERSION');
+  if (placeholderFields(record).length > 0) reasons.push('PLACEHOLDER_VALUE_PRESENT');
 
   const host = String(record.hostname ?? '');
   if (host !== host.toLowerCase() || !HOST_RE.test(host) || net.isIP(host) || host.includes('*')
@@ -54,15 +84,20 @@ export function validateAuthorisation(record, { now = Date.now() } = {}) {
     if (now > end) reasons.push('TEST_WINDOW_EXPIRED');
   }
 
-  if (!record.operator?.name || !record.operator?.contact) reasons.push('TEST_OPERATOR_MISSING');
-  if (!record.approval?.approvedBy || iso(record.approval?.approvedAt) === null) reasons.push('WRITTEN_APPROVAL_MISSING');
+  if (!present(record.operator?.name) || !present(record.operator?.contact)) reasons.push('TEST_OPERATOR_MISSING');
+  if (!present(record.approval?.approvedBy) || iso(record.approval?.approvedAt) === null) reasons.push('WRITTEN_APPROVAL_MISSING');
   else if (start !== null && iso(record.approval.approvedAt) > start) reasons.push('APPROVAL_AFTER_WINDOW_START');
 
-  if (!record.syntheticCandidate?.label || record.syntheticCandidate?.realPersonalData !== false) {
+  if (!present(record.syntheticCandidate?.label) || record.syntheticCandidate?.realPersonalData !== false) {
     reasons.push('SYNTHETIC_CANDIDATE_NOT_DECLARED');
   }
-  if (!record.syntheticDocuments?.cv || record.syntheticDocuments?.generatedFromSyntheticProfile !== true) {
+  if (!present(record.syntheticDocuments?.cv) || record.syntheticDocuments?.generatedFromSyntheticProfile !== true) {
     reasons.push('SYNTHETIC_DOCUMENTS_NOT_DECLARED');
+  }
+  // Stage 3I Phase 9: the isolated staging database is part of the authorisation, not optional. Without its
+  // fingerprint the configuration gate could not tell the staging database from any other.
+  if (!/^[0-9a-f]{16}$/.test(String(record.stagingDatabaseFingerprint ?? ''))) {
+    reasons.push('STAGING_DATABASE_FINGERPRINT_MISSING');
   }
   if (record.testAccount) {
     if (record.testAccount.host !== host || record.testAccount.storedVia !== 'employer-credentials-api') {
@@ -73,7 +108,7 @@ export function validateAuthorisation(record, { now = Date.now() } = {}) {
   if (record.mailbox && !/^[^@\s]+@[a-z0-9.-]+$/.test(String(record.mailbox.address ?? ''))) reasons.push('MAILBOX_INVALID');
 
   const retention = iso(record.teardown?.retentionDeadline);
-  if (!record.teardown?.mechanism || retention === null) reasons.push('TEARDOWN_NOT_DEFINED');
+  if (!present(record.teardown?.mechanism) || retention === null) reasons.push('TEARDOWN_NOT_DEFINED');
   else if (end !== null && retention > end + MAX_RETENTION_AFTER_WINDOW_DAYS * DAY) reasons.push('RETENTION_TOO_LONG');
 
   const scenarios = record.scenariosAuthorised;

@@ -2,7 +2,43 @@
 
 Each entry records evidence and status. Severity: **P0** user-facing truthfulness/safety defect; **P1** blocks a core promise or phase exit; **P2** genuine but not a current phase blocker.
 
-**Updated 2026-11-17** after PR #11 merged (`199e051`); appended **2026-11-26** with Stage 3G preparation, Stage 3H receipt architecture audit findings, Stage 3I Phase 0 security remediation, Stage 3I Phase 1 Cloudflare `message.headers` trust-boundary hardening + multi-channel receipt architecture, Stage 3I Phase 2 durable receipt linking & reconciliation (V071), and **2026-11-27/28** Stage 3I Phase 3 (`V072`), Phase 4 independent audit (`2a762af`), **Stage 3I Phase 5 critical remediation (`V073`)**, **Stage 3I Phase 6 independent verification**, **Stage 3I Phase 7 universal pre-submit authorization fence parity**, and **Stage 3I Phase 8 cross-process integration, standing authorization & autonomous apply readiness** on `integration/wave-3`. Dated production observations below are historical evidence, not a statement of current production state.
+**Updated 2026-11-17** after PR #11 merged (`199e051`); appended **2026-11-26** with Stage 3G preparation, Stage 3H receipt architecture audit findings, Stage 3I Phase 0 security remediation, Stage 3I Phase 1 Cloudflare `message.headers` trust-boundary hardening + multi-channel receipt architecture, Stage 3I Phase 2 durable receipt linking & reconciliation (V071), and **2026-11-27/28** Stage 3I Phase 3 (`V072`), Phase 4 independent audit (`2a762af`), **Stage 3I Phase 5 critical remediation (`V073`)**, **Stage 3I Phase 6 independent verification**, **Stage 3I Phase 7 universal pre-submit authorization fence parity**, and **Stage 3I Phase 8 cross-process integration, standing authorization & autonomous apply readiness**, and **Stage 3I Phase 9 controlled external validation readiness** on `integration/wave-3`. Dated production observations below are historical evidence, not a statement of current production state.
+
+---
+
+## P1 — Stage 3I Phase 9 Controlled External Validation Readiness (2026-11-28) — **EXTERNAL VALIDATION `NO-GO` (0 / 12 authorisation & provisioning items exist); 2 SAFE LOCAL FIXES; 3 OPERATOR DECISIONS OPEN**
+
+**Evidence:** `docs/STAGE_3I_PHASE_9_CONTROLLED_EXTERNAL_VALIDATION_READINESS.md` (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`).
+
+- **Authorisation gate:** none of the twelve items exists. That includes the written permission, an operator-owned host,
+  the staging stack, the secrets and production-secret separation, host egress rules and the teardown record. Items were
+  checked by name and presence only. The harness still fails closed (exit 2, `AUTHORISATION_RECORD_ABSENT`, 15/15 BLOCKED),
+  and nothing external was contacted.
+- **Gate defects FOUND & FIXED (`staging/harness`):**
+  - lenient `Date.parse` accepted `"REPLACE-ISO-8601"` (year 8601) and free text as timestamps, and rolled impossible
+    dates such as `2026-02-31` forward (the latter was found in this phase's own security review);
+  - `"REPLACE"` passed as an operator, approver, label, CV and teardown mechanism;
+  - the CLI never supplied the production-secret deny-list, so reuse could not be detected;
+  - `stagingDatabaseFingerprint` was optional;
+  - the contract treated a missing `ROBIN_WORKER_SESSION_KEY` as a warning, although the worker refuses to start without it.
+
+  All are now strict and fail closed. The mutation check fails 5/14 on the old code.
+- **SSRF FOUND & FIXED (`OurOwnWebScraper`):** the always-enabled primary URL-discovery provider used a bare JDK client
+  with automatic redirects and no `AddressGuard`. It followed links taken from fetched content (sitemap `<loc>`,
+  `rel=next`, job-like links) to any address. It now goes through the pinned `SafeHttpClient`, so every URL and hop is
+  checked and pinned. `OurOwnWebScraperSsrfTest` has 7 tests, including socket-level evidence (0 requests reach a local
+  service, with a positive control) and real JDK hostile DNS.
+- **Correction to Stage 3G:** an operator-only job-creation API exists (`POST /api/v1/discovery/ingest`); what is missing is
+  a way to register a `job_sources` row for an arbitrary host (decision **D1**).
+- **Still open:**
+  - the staging driver (after authorisation and D1);
+  - the UNIVERSAL sandbox-verified receipt (decision **D2**; no migration needed);
+  - host-level worker egress (deployment);
+  - the PDF cover-letter E2E (completable locally);
+  - SSO sibling hosts (decision **D3**);
+  - the acknowledgement-email path (`TRUSTED_AUTHSERV_IDS = ""` on the deployed router);
+  - fixed-host fetchers not yet on `SafeHttpClient` (lower risk).
+- **Migrations:** `V001`–`V073` unchanged; no `V074`.
 
 ---
 

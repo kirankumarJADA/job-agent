@@ -23,7 +23,8 @@ class DiscoveryProviderHttpTest {
                 """.formatted(server.getAddress().getPort())));
         server.start();
         MockEnvironment env=new MockEnvironment().withProperty("DISCOVERY_HTTP_RETRIES","0").withProperty("DISCOVERY_ROBOTS_REQUIRED","true");
-        var result=new OurOwnWebScraper(env).extract(new ScraperProvider.DiscoveryRequest("http://localhost:"+server.getAddress().getPort()+"/jobs","CAREERS","c",null));
+        // Stage 3I Phase 9: the scraper now fetches through SafeHttpClient/AddressGuard; local fixtures need the explicit loopback test guard.
+        var result=new OurOwnWebScraper(env, com.personal.jobagent.discovery.platform.AddressGuard.allowingLoopbackForTesting()).extract(new ScraperProvider.DiscoveryRequest("http://localhost:"+server.getAddress().getPort()+"/jobs","CAREERS","c",null));
         assertThat(result.successful()).isTrue(); assertThat(result.jobs()).singleElement().satisfies(j->{assertThat(j.title()).isEqualTo("Platform Engineer");assertThat(j.company()).isEqualTo("Acme");assertThat(j.externalJobId()).isEqualTo("42");assertThat(j.contentHash()).hasSize(64);});
     }
 

@@ -3,8 +3,9 @@
  *
  * Validates the environment a staging backend + worker would run with, against
  * the authorisation record, WITHOUT ever returning or printing a secret value:
- * secrets are only checked for presence, shape and (optionally) that their
- * SHA-256 fingerprint is not on the operator's production deny-list.
+ * secrets are only checked for presence, shape and that their SHA-256
+ * fingerprint is not on the operator's production deny-list (required since
+ * Stage 3I Phase 9: without it production-secret separation cannot be shown).
  */
 import crypto from 'node:crypto';
 
@@ -25,6 +26,12 @@ export function validateStagingConfig(env, record, { productionSecretFingerprint
   const warnings = [];
   if (!record) return { ok: false, violations: ['NO_VALID_AUTHORISATION'], warnings };
 
+  // Stage 3I Phase 9: production-secret separation must be checked, not assumed. With an empty deny-list the
+  // reuse checks below can never fire, so an absent or malformed list is itself a violation.
+  const denyList = Array.isArray(productionSecretFingerprints) ? productionSecretFingerprints : [];
+  if (denyList.length === 0) violations.push('PRODUCTION_SECRET_DENYLIST_ABSENT');
+  else if (denyList.some((f) => !/^[0-9a-f]{16}$/.test(String(f)))) violations.push('PRODUCTION_SECRET_DENYLIST_INVALID');
+
   if (env.ROBIN_ENVIRONMENT !== 'staging') violations.push('ROBIN_ENVIRONMENT_NOT_STAGING');
 
   const domains = list(env.APP_SANDBOX_ALLOWED_DOMAINS);
@@ -36,7 +43,7 @@ export function validateStagingConfig(env, record, { productionSecretFingerprint
 
   const db = String(env.SPRING_DATASOURCE_URL ?? '');
   if (!db) violations.push('STAGING_DATABASE_URL_MISSING');
-  else if (record.stagingDatabaseFingerprint && fingerprint(db) !== record.stagingDatabaseFingerprint) {
+  else if (!record.stagingDatabaseFingerprint || fingerprint(db) !== record.stagingDatabaseFingerprint) {
     violations.push('DATABASE_IS_NOT_THE_AUTHORISED_STAGING_DATABASE');
   }
 
@@ -44,18 +51,24 @@ export function validateStagingConfig(env, record, { productionSecretFingerprint
     const v = env[name];
     if (!v) { violations.push(`${name}_MISSING`); continue; }
     if (String(v).length < 32) violations.push(`${name}_TOO_SHORT`);
-    if (productionSecretFingerprints.includes(fingerprint(v))) violations.push(`${name}_REUSES_A_PRODUCTION_SECRET`);
+    if (denyList.includes(fingerprint(v))) violations.push(`${name}_REUSES_A_PRODUCTION_SECRET`);
   }
 
-  // The session vault is optional and fails safe when absent (sessions stay in memory).
+  // Stage 3I Phase 9: mirrors the worker's own startup rule (worker.js assertWorkerSessionKeyConfigured). The
+  // worker refuses to start without a valid key unless memory-only sessions were explicitly allowed, so an
+  // absent key is a violation here too, and only the explicit opt-in turns it into a (fail-safe) warning.
   const sessionKey = env.ROBIN_WORKER_SESSION_KEY;
   if (!sessionKey) {
-    warnings.push('ROBIN_WORKER_SESSION_KEY_ABSENT_SESSIONS_IN_MEMORY_ONLY');
+    if (env.ROBIN_ALLOW_EPHEMERAL_WORKER_SESSION === '1') {
+      warnings.push('ROBIN_WORKER_SESSION_KEY_ABSENT_EPHEMERAL_SESSIONS_EXPLICITLY_ALLOWED');
+    } else {
+      violations.push('ROBIN_WORKER_SESSION_KEY_ABSENT_WORKER_WILL_NOT_START');
+    }
   } else {
     let ok = false;
-    try { ok = Buffer.from(String(sessionKey), 'base64').length === 32; } catch { ok = false; }
+    try { ok = Buffer.from(String(sessionKey).trim(), 'base64').length === 32; } catch { ok = false; }
     if (!ok) violations.push('ROBIN_WORKER_SESSION_KEY_NOT_32_BYTES_BASE64');
-    if (productionSecretFingerprints.includes(fingerprint(sessionKey))) violations.push('ROBIN_WORKER_SESSION_KEY_REUSES_A_PRODUCTION_SECRET');
+    if (denyList.includes(fingerprint(sessionKey))) violations.push('ROBIN_WORKER_SESSION_KEY_REUSES_A_PRODUCTION_SECRET');
   }
 
   // The worker egress proxy has no off switch; any of these would indicate an attempt to bypass it.

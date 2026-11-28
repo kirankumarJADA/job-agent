@@ -2,7 +2,12 @@
 /**
  * Stage 3G external validation harness — entry point.
  *
- *   node staging/harness/run.mjs --authorisation <path-to-record.json> --commit <sha> [--out <ledger.json>]
+ *   node staging/harness/run.mjs --authorisation <path-to-record.json> --commit <sha>
+ *        --production-fingerprints <path-to-fingerprints.json> [--out <ledger.json>]
+ *
+ * The fingerprints file (kept outside the repository, like the record) is a JSON array of
+ * secretFingerprint() values of the operator's production secrets; the staging-config gate
+ * refuses to pass without it, because production-secret reuse could not otherwise be detected.
  *
  * Order of gates (each one fails closed and exits non-zero):
  *   1. authorisation record present, complete, approved, inside its test window  (exit 2)
@@ -26,8 +31,26 @@ function arg(name) {
   return i >= 0 ? process.argv[i + 1] : undefined;
 }
 
+/**
+ * Reads the operator's production-secret fingerprint deny-list. An unreadable or malformed file yields an
+ * entry that fails the format check, so the staging-config gate reports PRODUCTION_SECRET_DENYLIST_INVALID
+ * rather than silently running with no deny-list.
+ */
+export function loadProductionFingerprints(filePath) {
+  if (!filePath) return [];
+  try {
+    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+    return Array.isArray(parsed) ? parsed.map(String) : ['__INVALID_DENYLIST__'];
+  } catch {
+    return ['__UNREADABLE_DENYLIST__'];
+  }
+}
+
 export function runHarness({ authorisationPath, commitSha, env = process.env, now = Date.now(),
-  productionSecretFingerprints = [], driver = null } = {}) {
+  productionSecretFingerprints = [], productionFingerprintsPath = null, driver = null } = {}) {
+  if (productionSecretFingerprints.length === 0 && productionFingerprintsPath) {
+    productionSecretFingerprints = loadProductionFingerprints(productionFingerprintsPath);
+  }
   const runId = newRunId(new Date(now));
   let record = null;
   if (authorisationPath && fs.existsSync(authorisationPath)) {
@@ -63,7 +86,8 @@ export function runHarness({ authorisationPath, commitSha, env = process.env, no
 const isMain = process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
 if (isMain) {
   const result = runHarness({ authorisationPath: arg('--authorisation') ?? process.env.ROBIN_STAGE3G_AUTHORISATION,
-    commitSha: arg('--commit') ?? process.env.GITHUB_SHA });
+    commitSha: arg('--commit') ?? process.env.GITHUB_SHA,
+    productionFingerprintsPath: arg('--production-fingerprints') ?? process.env.ROBIN_STAGE3G_PRODUCTION_FINGERPRINTS });
   const out = arg('--out');
   const report = { runId: result.ledger.runId, gate: result.gate, reasons: result.reasons, warnings: result.warnings ?? [],
     summary: result.ledger.summary(), records: result.ledger.records };

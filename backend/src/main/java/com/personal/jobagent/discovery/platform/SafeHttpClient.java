@@ -57,7 +57,12 @@ public class SafeHttpClient {
          * as malformed rather than parsed.
          */
         XML_LABELLED_HTML("application/xml,text/xml,text/html", List.of("xml", "html")),
-        TEXT("text/plain", List.of("text/plain"));
+        TEXT("text/plain", List.of("text/plain")),
+        /**
+         * robots.txt: text/plain per RFC 9309, though many servers label it text/html. The caller only reads
+         * Disallow lines, so both are accepted; anything else is refused (Stage 3I Phase 9).
+         */
+        ROBOTS_TXT("text/plain", List.of("text/plain", "text/html"));
 
         final String header;
         final List<String> allowedFragments;
