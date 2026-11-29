@@ -6,6 +6,32 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Stage 3I Phase 9.1 PDF Cover-Letter Selection → Upload Proof (2026-11-29) — **GAP #5 CLOSED LOCALLY; 2 P1 DEFECTS FOUND & FIXED; EXTERNAL VALIDATION STILL `NO-GO`**
+
+**Evidence:** `docs/STAGE_3I_PHASE_9_CONTROLLED_EXTERNAL_VALIDATION_READINESS.md` §13 (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`).
+
+- **Proven, real processes:** Spring Boot, PostgreSQL 16, a spawned worker, Chromium and a local fixture. A cover letter
+  created through the real correction and approval APIs is selected, packaged, downloaded and re-verified, attached to
+  the "Cover Letter" input, and received by the fixture **byte for byte**: 11,595 bytes, SHA-256
+  `390a47cd…57515dc` expected and received. This is `CrossProcessAutonomousApplyE2EIT#phase91_A…G`, 7/7: happy path,
+  wrong kind and MIME spoof, tampered storage, cross-candidate substitution, field isolation, storage loss, and
+  retry/duplicate safety.
+- **P1 FOUND & FIXED — PDF letters could never be approved or submitted (UNIVERSAL):** approval preconditions and
+  standing authorisation re-verified every letter as the plain-text kind. They now verify the kind the package URL names
+  (`ExecutionPackageService.coverLetterArtifactKind`).
+- **P1 FOUND & FIXED — every file upload through the UNIVERSAL guard arrived with 0 bytes (CV and cover letter):**
+  replaying intercepted multipart bodies drops file contents. Same-origin file uploads now go natively (still behind the
+  egress proxy), and cross-origin file uploads are refused (`upload_fidelity.test.js`, 4 tests, with a negative control
+  and a mutation check).
+- **Residuals:**
+  - P2 — redirect hops on same-origin file uploads are no longer walked by the guard (the egress proxy still blocks
+    non-public addresses).
+  - P2 — raw-Blob uploads are untested.
+  - Robin's own evidence cannot observe step-1 file uploads.
+  - Local fixture only; no real employer portal.
+
+---
+
 ## P1 — Stage 3I Phase 9 Controlled External Validation Readiness (2026-11-28) — **EXTERNAL VALIDATION `NO-GO` (0 / 12 authorisation & provisioning items exist); 2 SAFE LOCAL FIXES; 3 OPERATOR DECISIONS OPEN**
 
 **Evidence:** `docs/STAGE_3I_PHASE_9_CONTROLLED_EXTERNAL_VALIDATION_READINESS.md` (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`).

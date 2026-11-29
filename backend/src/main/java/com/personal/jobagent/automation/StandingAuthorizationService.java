@@ -341,7 +341,9 @@ public class StandingAuthorizationService {
             return cvReason;
         }
         if ("GREENHOUSE".equals(planType) || "WORKDAY".equals(planType) || "UNIVERSAL".equals(planType)) {
-            return verifyArtifact(planId, profileId, applicationId, jobId, "cover-letter", pkg.get("coverLetter"), false);
+            // Stage 3I Phase 9.1: verify the kind the package points at (the PDF or the plain-text export).
+            return verifyArtifact(planId, profileId, applicationId, jobId,
+                    ExecutionPackageService.coverLetterArtifactKind(pkg.get("coverLetter")), pkg.get("coverLetter"), false);
         }
         return null;
     }

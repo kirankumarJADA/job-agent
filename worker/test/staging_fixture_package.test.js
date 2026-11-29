@@ -124,6 +124,58 @@ test('diagnostics expose counters and receipt ids only — never form values', a
   assert.doesNotMatch(d, /Synth|4 weeks|noticePeriod|firstName/);
 });
 
+test('Stage 3I Phase 9.1: multipart step 1 records the exact bytes of each attached file, per field', async (t) => {
+  noNetwork(t);
+  const app = createUniversalEmployerApp({ multipartUploads: true, includeCoverLetterField: true, coverLetterAccept: '.pdf' });
+  const { applyPath, step1ApiPath, step2Path, submitPath } = app.paths;
+  const page = await app.handle(new Request(`${ORIGIN}${applyPath}`));
+  const cookie = page.headers.get('set-cookie').split(';')[0];
+  const markup = await page.text();
+  assert.match(markup, /new FormData\(\)/, 'the page sends the attached File objects');
+  assert.match(markup, /id="f_cl" type="file" accept="\.pdf"/);
+  // Binary bytes that would not survive a UTF-8 round trip.
+  const cvBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0xff, 0xfe, 0x00, 0x80, 0x0a]);
+  const clBytes = new Uint8Array([0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x37, 0x0a, 0xc3, 0x28, 0x00, 0x9f, 0x0a]);
+  const fd = new FormData();
+  fd.append('firstName', 'Synth');
+  fd.append('cv', new File([cvBytes], 'cv-1.pdf', { type: 'application/pdf' }));
+  fd.append('coverLetter', new File([clBytes], 'cover-letter-1.pdf', { type: 'application/pdf' }));
+  const r = await app.handle(new Request(`${ORIGIN}${step1ApiPath}`, { method: 'POST', headers: { cookie }, body: fd }));
+  assert.equal(r.status, 200);
+  assert.equal(app.uploads.length, 2);
+  const byField = Object.fromEntries(app.uploads.map((u) => [u.field, u]));
+  assert.deepEqual([...byField.cv.bytes], [...cvBytes]);
+  assert.deepEqual([...byField.coverLetter.bytes], [...clBytes]);
+  assert.equal(byField.coverLetter.fileName, 'cover-letter-1.pdf');
+  assert.equal(byField.coverLetter.contentType, 'application/pdf');
+  const crypto = await import('node:crypto');
+  assert.equal(byField.coverLetter.sha256, crypto.createHash('sha256').update(clBytes).digest('hex'));
+  // The accepted submission carries the digests of the files its own session uploaded (never the bytes).
+  await app.handle(new Request(`${ORIGIN}${step2Path}`, { headers: { cookie } }));
+  await app.handle(new Request(`${ORIGIN}${submitPath}`, { method: 'POST', headers: { cookie, 'content-type': 'application/json' },
+    body: JSON.stringify({ noticePeriod: '4 weeks' }) }));
+  assert.deepEqual(app.submissions[0].step1.uploads.map((u) => u.field), ['cv', 'coverLetter']);
+  assert.ok(!JSON.stringify(app.submissions[0].step1.uploads).includes('bytes'));
+  // Diagnostics stay counters-only: nothing about the uploaded files is exposed there.
+  const d = await app.diagnostics();
+  assert.doesNotMatch(JSON.stringify(d), /cover-letter-1|Synth|upload/i);
+  await app.reset();
+  assert.equal(app.uploads.length, 0);
+});
+
+test('Stage 3I Phase 9.1: default fixtures keep the JSON step 1 and never record uploads', async () => {
+  const app = createUniversalEmployerApp({ includeCoverLetterField: true });
+  const markup = await (await app.handle(new Request(`${ORIGIN}${app.paths.applyPath}`))).text();
+  assert.doesNotMatch(markup, /new FormData/);
+  await flow(app);
+  assert.equal(app.uploads.length, 0);
+  assert.equal(app.submissions.length, 1);
+  // The cover-letter field can be placed first to catch positional mapping mistakes.
+  const reversed = createUniversalEmployerApp({ includeCoverLetterField: true, coverLetterFieldFirst: true });
+  const html = await (await reversed.handle(new Request(`${ORIGIN}${reversed.paths.applyPath}`))).text();
+  assert.ok(html.indexOf('id="f_cl"') < html.indexOf('id="f_cv"'));
+});
+
 // ── Cloudflare package: host gate, headers, admin auth, durable idempotency, expiry ──
 
 function fakeStorage() {

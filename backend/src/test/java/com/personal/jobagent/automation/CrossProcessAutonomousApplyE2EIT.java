@@ -135,15 +135,21 @@ class CrossProcessAutonomousApplyE2EIT {
     @BeforeEach
     void setUp() throws Exception {
         fixtureA.reset();
-        fixtureA.configure(Map.of(
-                "captchaMode", "none",
-                "securityMode", "none",
-                "includeProhibitedDeclaration", false,
-                "includeUnknownQuestion", true,
-                "postingClosedHttpStatus", 200,
-                "postingClosedBanner", false,
-                "loginWallOnGet", false,
-                "offOriginRedirect", ""
+        fixtureA.configure(Map.ofEntries(
+                Map.entry("captchaMode", "none"),
+                Map.entry("securityMode", "none"),
+                Map.entry("includeProhibitedDeclaration", false),
+                Map.entry("includeUnknownQuestion", true),
+                Map.entry("postingClosedHttpStatus", 200),
+                Map.entry("postingClosedBanner", false),
+                Map.entry("loginWallOnGet", false),
+                Map.entry("offOriginRedirect", ""),
+                // Stage 3I Phase 9.1 document-upload options: off unless a test turns them on (config persists).
+                Map.entry("includeCoverLetterField", false),
+                Map.entry("multipartUploads", false),
+                Map.entry("coverLetterFieldFirst", false),
+                Map.entry("coverLetterRequired", false),
+                Map.entry("coverLetterAccept", ".txt,.pdf")
         ));
         fixtureB.reset();
         fixtureB.configure(Map.of(
@@ -734,6 +740,437 @@ class CrossProcessAutonomousApplyE2EIT {
                 .isTrue();
     }
 
+    // ── Stage 3I Phase 9.1: PDF cover-letter selection → upload proof (Phase 9 gap #5) ──────
+    //
+    // Real Spring Boot + PostgreSQL 16 + spawned worker.js + real Chromium + local fixture. The cover letter is
+    // created through the real correction and approval APIs (CoverLetterService renders and stores the PDF), the
+    // real ApplyDocumentSelector chooses it, the real package names it, the real worker downloads and re-verifies
+    // it, Chromium attaches it, and the fixture page sends the actual File objects as multipart. The fixture only
+    // records what it received; it never reports success on its own.
+
+    /** No checkable claims (no dates, figures, degrees or credentials), so the real validator passes it. */
+    private static final String P91_LETTER_BODY = "Dear Hiring Team,\n\n"
+            + "I am writing to apply for the Software Engineer role. I enjoy building reliable backend services "
+            + "and would welcome the chance to discuss how I could contribute to your team.\n\n"
+            + "Kind regards,\nAda Lovelace\n";
+
+    private record StoredLetter(UUID letterId, UUID pdfFileId, String sha256, byte[] bytes) {}
+
+    private static String sha256Hex(byte[] bytes) throws Exception {
+        return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes));
+    }
+
+    /**
+     * An approved cover letter made through the real service path: a seeded draft (v1), then the candidate's
+     * correction API (a new version; CoverLetterService renders and stores its immutable PDF), then the
+     * approval API (re-validation by the current validator). Returns the PDF exactly as the owner-scoped PDF
+     * endpoint serves it, cross-checked against storage and its ownership binding.
+     */
+    private StoredLetter approvedCoverLetterThroughService(SeededApp app) throws Exception {
+        UUID draftId = UuidV7.generate();
+        String draftBody = "Dear Hiring Team, I would like to apply for this role. Kind regards, Ada Lovelace";
+        jdbc.update("""
+                insert into cover_letters (id, profile_id, job_id, application_id, version, title, body_markdown,
+                                           content_sha256, claims_validation, is_approved, created_at, updated_at)
+                values (?, ?, ?, ?, 1, 'Cover Letter v1 - Software Engineer', ?, ?, '{}'::jsonb, false, now(), now())
+                """, draftId, devProfileId, app.jobId(), app.appId(), draftBody,
+                sha256Hex(draftBody.getBytes(StandardCharsets.UTF_8)));
+        HttpResponse<String> corrected = candidatePost("/api/v1/cover-letters/" + draftId + "/corrections",
+                Map.of("bodyMarkdown", P91_LETTER_BODY));
+        assertThat(corrected.statusCode()).as("correction body=%s", corrected.body()).isEqualTo(201);
+        Map<?, ?> result = json.readValue(corrected.body(), Map.class);
+        assertThat(result.get("passedValidation")).as("validator findings=%s", result.get("issues")).isEqualTo(true);
+        UUID letterId = UUID.fromString(String.valueOf(((Map<?, ?>) result.get("coverLetter")).get("id")));
+        HttpResponse<String> approved = candidatePut("/api/v1/cover-letters/" + letterId + "/approval", Map.of("approved", true));
+        assertThat(approved.statusCode()).as("approval body=%s", approved.body()).isEqualTo(200);
+
+        HttpResponse<byte[]> pdf = candidateHttp.send(HttpRequest.newBuilder(URI.create(backendBaseUrl()
+                + "/api/v1/cover-letters/" + letterId + "/pdf")).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+        assertThat(pdf.statusCode()).isEqualTo(200);
+        byte[] bytes = pdf.body();
+        String sha = sha256Hex(bytes);
+        assertThat(pdf.headers().firstValue("X-Content-SHA256")).contains(sha);
+        assertThat(new String(bytes, 0, 5, StandardCharsets.US_ASCII)).isEqualTo("%PDF-");
+        Map<String, Object> stored = jdbc.queryForMap("""
+                select c.pdf_file_id, f.sha256, f.content, c.profile_id, c.application_id, c.job_id, c.is_approved
+                from cover_letters c join files f on f.id = c.pdf_file_id where c.id = ?
+                """, letterId);
+        assertThat(stored.get("sha256")).isEqualTo(sha);
+        assertThat((byte[]) stored.get("content")).isEqualTo(bytes);
+        assertThat(stored.get("profile_id")).isEqualTo(devProfileId);
+        assertThat(stored.get("application_id")).isEqualTo(app.appId());
+        assertThat(stored.get("job_id")).isEqualTo(app.jobId());
+        assertThat(stored.get("is_approved")).isEqualTo(true);
+        System.out.printf("P91_EVIDENCE letter=%s pdfFile=%s bytes=%d sha256=%s%n", letterId, stored.get("pdf_file_id"), bytes.length, sha);
+        return new StoredLetter(letterId, (UUID) stored.get("pdf_file_id"), sha, bytes);
+    }
+
+    private void configureDocumentFixture(Map<String, Object> extra) throws Exception {
+        Map<String, Object> cfg = new LinkedHashMap<>();
+        cfg.put("includeCoverLetterField", true);
+        cfg.put("multipartUploads", true);
+        cfg.put("coverLetterAccept", ".pdf");
+        cfg.put("includeProhibitedDeclaration", false);
+        cfg.put("includeUnknownQuestion", true);
+        cfg.putAll(extra);
+        fixtureA.reset();
+        fixtureA.configure(cfg);
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<Map<String, Object>> receivedFiles() throws Exception {
+        return (List<Map<String, Object>>) fixtureA.uploads().get("uploads");
+    }
+
+    private List<Map<String, Object>> receivedFiles(String field) throws Exception {
+        return receivedFiles().stream().filter(u -> field.equals(u.get("field"))).toList();
+    }
+
+    @SuppressWarnings("unchecked")
+    private Map<String, Object> planJson(UUID planId) throws Exception {
+        return json.readValue(jdbc.queryForObject("select plan::text from automation_plans where id = ?", String.class, planId), Map.class);
+    }
+
+    private String planResult(UUID planId) {
+        return jdbc.queryForObject("select coalesce(result::text, '') from automation_plans where id = ?", String.class, planId);
+    }
+
+    private HttpResponse<byte[]> workerGetBytes(String path) throws Exception {
+        return workerHttp.send(HttpRequest.newBuilder(URI.create(backendBaseUrl() + path))
+                .header("Authorization", "Bearer " + WORKER_TOKEN).GET().build(), HttpResponse.BodyHandlers.ofByteArray());
+    }
+
+    /** Simulates a tampered package: the plan names a different cover-letter artifact than the one Robin selected. */
+    @SuppressWarnings("unchecked")
+    private void rewritePackageCoverLetter(UUID planId, String versionId, String kindPath, String sha, long byteSize,
+                                           String fileName, String contentType) throws Exception {
+        Map<String, Object> plan = planJson(planId);
+        Map<String, Object> pkg = (Map<String, Object>) plan.get("package");
+        String url = "/api/v1/automation/plans/" + planId + "/artifacts/" + kindPath + "?versionId=" + versionId;
+        Map<String, Object> replacement = Map.of("versionId", versionId, "sha256", sha, "url", url, "byteSize", byteSize,
+                "fileName", fileName, "contentType", contentType);
+        Map<String, Object> letter = new LinkedHashMap<>((Map<String, Object>) pkg.get("coverLetter"));
+        letter.putAll(replacement);
+        pkg.put("coverLetter", letter);
+        List<Map<String, Object>> artifacts = new ArrayList<>();
+        for (Map<String, Object> artifact : (List<Map<String, Object>>) pkg.get("artifacts")) {
+            Map<String, Object> copy = new LinkedHashMap<>(artifact);
+            if ("coverLetter".equals(copy.get("kind"))) copy.putAll(replacement);
+            artifacts.add(copy);
+        }
+        pkg.put("artifacts", artifacts);
+        jdbc.update("update automation_plans set plan = ?::jsonb where id = ?", json.writeValueAsString(plan), planId);
+    }
+
+    /** Byte-for-byte: every cover-letter part the employer page received is exactly the selected stored PDF. */
+    private void assertCoverLetterReceivedExactly(StoredLetter letter, SeededApp app) throws Exception {
+        List<Map<String, Object>> letters = receivedFiles("coverLetter");
+        List<Map<String, Object>> cvs = receivedFiles("cv");
+        assertThat(letters).as("cover-letter parts received by the employer page").isNotEmpty();
+        for (Map<String, Object> u : letters) {
+            byte[] received = java.util.Base64.getDecoder().decode(String.valueOf(u.get("base64")));
+            assertThat(received).as("received cover-letter bytes").isEqualTo(letter.bytes());
+            assertThat(sha256Hex(received)).isEqualTo(letter.sha256());
+            assertThat(u.get("sha256")).isEqualTo(letter.sha256());
+            assertThat(u.get("fileName")).isEqualTo("cover-letter-" + letter.letterId() + ".pdf");
+            assertThat(u.get("contentType")).isEqualTo("application/pdf");
+            assertThat(((Number) u.get("size")).intValue()).isEqualTo(letter.bytes().length);
+        }
+        assertThat(cvs).as("CV parts").isNotEmpty();
+        for (Map<String, Object> u : cvs) {
+            assertThat(u.get("sha256")).isEqualTo(app.cvSha()).isNotEqualTo(letter.sha256());
+            assertThat(u.get("fileName")).isEqualTo("cv-" + app.cvVersionId() + ".pdf");
+        }
+        // Per request (browser session): exactly one CV part and one cover-letter part, never swapped.
+        Map<Object, List<Map<String, Object>>> bySession = new LinkedHashMap<>();
+        for (Map<String, Object> u : receivedFiles()) {
+            bySession.computeIfAbsent(u.get("sessionId"), k -> new ArrayList<>()).add(u);
+        }
+        for (List<Map<String, Object>> parts : bySession.values()) {
+            assertThat(parts).extracting(p -> p.get("field") + ":" + p.get("sha256"))
+                    .containsExactlyInAnyOrder("cv:" + app.cvSha(), "coverLetter:" + letter.sha256());
+        }
+        System.out.printf("P91_EVIDENCE received letter=%s expected=%s parts=%d received=%s%n", letter.letterId(),
+                letter.sha256(), letters.size(), letters.stream().map(u -> String.valueOf(u.get("sha256"))).distinct().toList());
+    }
+
+    private void assertNothingSubmitted(UUID planId, SeededApp app) throws Exception {
+        assertThat(jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId)).isNotEqualTo("SUBMITTED");
+        assertThat(jdbc.queryForObject("select status from applications where id = ?", String.class, app.appId()))
+                .isNotEqualTo("APPLICATION_SUBMITTED");
+        assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?", Integer.class, app.appId()))
+                .isZero();
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+    }
+
+    @Test
+    void phase91_A_selectedCoverLetterPdfIsUploadedByteForByteIntoTheCoverLetterFieldAndSubmittedOnce() throws Exception {
+        configureDocumentFixture(Map.of());
+        SeededApp app = seedEligibleApplication("p91-a", fixtureA.origin + "/careers/apply?role=p91-a", true);
+        StoredLetter letter = approvedCoverLetterThroughService(app);
+        UUID planId = createPackage(app.appId());
+
+        // The package names exactly this letter version, its checksum and the PDF artifact kind.
+        @SuppressWarnings("unchecked")
+        Map<String, Object> pkg = (Map<String, Object>) planJson(planId).get("package");
+        Map<?, ?> cl = (Map<?, ?>) pkg.get("coverLetter");
+        assertThat(cl.get("versionId")).isEqualTo(letter.letterId().toString());
+        assertThat(cl.get("sha256")).isEqualTo(letter.sha256());
+        assertThat(cl.get("contentType")).isEqualTo("application/pdf");
+        assertThat(cl.get("fileName")).isEqualTo("cover-letter-" + letter.letterId() + ".pdf");
+        assertThat(cl.get("url")).isEqualTo("/api/v1/automation/plans/" + planId + "/artifacts/cover-letter-pdf?versionId=" + letter.letterId());
+        assertThat(cl.get("applicationId")).isEqualTo(app.appId().toString());
+        assertThat(cl.get("jobId")).isEqualTo(app.jobId().toString());
+        assertThat(((Map<?, ?>) pkg.get("cv")).get("versionId")).isEqualTo(app.cvVersionId().toString());
+        assertThat(jdbc.queryForObject("select profile_id from automation_plans where id = ?", UUID.class, planId)).isEqualTo(devProfileId);
+
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(60));
+        awaitCondition(() -> "APPLICATION_SUBMITTED".equals(jdbc.queryForObject(
+                "select status from applications where id = ?", String.class, app.appId())), Duration.ofSeconds(5), "APPLICATION_SUBMITTED");
+        worker.destroyForcibly();
+
+        assertCoverLetterReceivedExactly(letter, app);
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        // The single accepted submission came from a session that uploaded exactly these two documents.
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        assertThat(submissions).hasSize(1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submitted = (List<Map<String, Object>>) submissions.get(0).get("uploads");
+        assertThat(submitted).extracting(u -> u.get("field") + ":" + u.get("sha256"))
+                .containsExactlyInAnyOrder("cv:" + app.cvSha(), "coverLetter:" + letter.sha256());
+        // Robin's own record stays browser-observed: an upload is never employer verification.
+        Map<?, ?> track = json.readValue(candidateGet("/api/v1/applications/" + app.appId() + "/track").body(), Map.class);
+        assertThat(((Map<?, ?>) track.get("submission")).get("verificationLevel")).isEqualTo("BROWSER_OBSERVED");
+    }
+
+    @Test
+    void phase91_B_aCvOrANonPdfIsNeverAcceptedOrUploadedAsTheCoverLetter() throws Exception {
+        configureDocumentFixture(Map.of("coverLetterRequired", true));
+        // B1: artifact kinds are not interchangeable at the backend boundary.
+        SeededApp kinds = seedEligibleApplication("p91-b1", fixtureA.origin + "/careers/apply?role=p91-b1", true);
+        StoredLetter letter = approvedCoverLetterThroughService(kinds);
+        UUID kindsPlan = createPackage(kinds.appId());
+        String artifacts = "/api/v1/automation/plans/" + kindsPlan + "/artifacts/";
+        assertThat(workerGetBytes(artifacts + "cover-letter-pdf?versionId=" + kinds.cvVersionId()).statusCode())
+                .as("a CV version is never served as the cover-letter PDF").isEqualTo(404);
+        assertThat(workerGetBytes(artifacts + "cv?versionId=" + letter.letterId()).statusCode())
+                .as("a cover letter is never served as the CV").isEqualTo(404);
+        HttpResponse<byte[]> genuine = workerGetBytes(artifacts + "cover-letter-pdf?versionId=" + letter.letterId());
+        assertThat(genuine.statusCode()).isEqualTo(200);
+        assertThat(genuine.body()).isEqualTo(letter.bytes());
+        assertThat(genuine.headers().firstValue("X-Artifact-Sha256")).contains(letter.sha256());
+        retirePlan(kindsPlan);
+
+        // B2: a stored "PDF" that is not a PDF (checksum made consistent). The package builder refuses to ship it as a
+        // PDF and falls back to the plain-text export, which the required PDF-only field refuses: the application
+        // stops for the candidate and no file is sent.
+        fixtureA.reset();
+        SeededApp spoofApp = seedEligibleApplication("p91-b2", fixtureA.origin + "/careers/apply?role=p91-b2", true);
+        StoredLetter spoof = approvedCoverLetterThroughService(spoofApp);
+        byte[] notPdf = "MZ this is not a PDF document\n".getBytes(StandardCharsets.UTF_8);
+        jdbc.update("update files set content = ?, sha256 = ?, byte_size = ? where id = ?",
+                notPdf, sha256Hex(notPdf), (long) notPdf.length, spoof.pdfFileId());
+        UUID spoofPlan = createPackage(spoofApp.appId());
+        Map<?, ?> spoofLetter = (Map<?, ?>) ((Map<?, ?>) planJson(spoofPlan).get("package")).get("coverLetter");
+        assertThat(spoofLetter.get("contentType")).as("not packaged as a PDF").isEqualTo("text/plain; charset=utf-8");
+        assertThat(String.valueOf(spoofLetter.get("fileName"))).endsWith(".txt");
+        Process spoofWorker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(spoofPlan, "AWAITING_APPROVAL", Duration.ofSeconds(30));
+        spoofWorker.destroyForcibly();
+        assertThat(planResult(spoofPlan)).contains("does not match accepted format");
+        assertThat(receivedFiles()).as("no file of any kind was sent").isEmpty();
+        assertNothingSubmitted(spoofPlan, spoofApp);
+        retirePlan(spoofPlan);
+
+        // B3: a tampered package that declares the plain-text export as application/pdf is refused by the worker's
+        // own magic-byte check before the browser is opened.
+        fixtureA.reset();
+        SeededApp tampered = seedEligibleApplication("p91-b3", fixtureA.origin + "/careers/apply?role=p91-b3", true);
+        StoredLetter real = approvedCoverLetterThroughService(tampered);
+        UUID tamperedPlan = createPackage(tampered.appId());
+        byte[] markdown = jdbc.queryForObject("select body_markdown from cover_letters where id = ?", String.class, real.letterId())
+                .getBytes(StandardCharsets.UTF_8);
+        rewritePackageCoverLetter(tamperedPlan, real.letterId().toString(), "cover-letter", sha256Hex(markdown), markdown.length,
+                "cover-letter-" + real.letterId() + ".pdf", "application/pdf");
+        Process tamperedWorker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(tamperedPlan, "FAILED", Duration.ofSeconds(30));
+        tamperedWorker.destroyForcibly();
+        assertThat(planResult(tamperedPlan)).contains("ARTIFACT_SIGNATURE_MISMATCH:coverLetter");
+        assertThat(receivedFiles()).isEmpty();
+        assertNothingSubmitted(tamperedPlan, tampered);
+    }
+
+    @Test
+    void phase91_C_aTamperedStoredPdfIsRefusedByChecksumBeforeAnyUpload() throws Exception {
+        configureDocumentFixture(Map.of());
+        // C1: stored bytes changed after the package was built; the recorded checksum no longer matches.
+        SeededApp c1 = seedEligibleApplication("p91-c1", fixtureA.origin + "/careers/apply?role=p91-c1", true);
+        StoredLetter l1 = approvedCoverLetterThroughService(c1);
+        UUID p1 = createPackage(c1.appId());
+        byte[] mutated = l1.bytes().clone();
+        mutated[mutated.length - 3] ^= 0x01;
+        jdbc.update("update files set content = ? where id = ?", mutated, l1.pdfFileId());
+        Process w1 = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(p1, "FAILED", Duration.ofSeconds(30));
+        w1.destroyForcibly();
+        assertThat(planResult(p1)).contains("ARTIFACT_DOWNLOAD_FAILED:coverLetter:409");
+        assertThat(receivedFiles()).isEmpty();
+        assertNothingSubmitted(p1, c1);
+
+        // C2: bytes AND recorded checksum replaced consistently (a storage-level substitution): the backend serves the
+        // new bytes, but they do not match the checksum the package was built with, so the worker refuses them.
+        fixtureA.reset();
+        SeededApp c2 = seedEligibleApplication("p91-c2", fixtureA.origin + "/careers/apply?role=p91-c2", true);
+        StoredLetter l2 = approvedCoverLetterThroughService(c2);
+        UUID p2 = createPackage(c2.appId());
+        byte[] substitute = "%PDF-1.4\n% a different letter\n%%EOF\n".getBytes(StandardCharsets.UTF_8);
+        jdbc.update("update files set content = ?, sha256 = ?, byte_size = ? where id = ?",
+                substitute, sha256Hex(substitute), (long) substitute.length, l2.pdfFileId());
+        Process w2 = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(p2, "FAILED", Duration.ofSeconds(30));
+        w2.destroyForcibly();
+        assertThat(planResult(p2)).contains("ARTIFACT_CHECKSUM_MISMATCH:coverLetter");
+        assertThat(receivedFiles()).isEmpty();
+        assertNothingSubmitted(p2, c2);
+    }
+
+    @Test
+    void phase91_D_anotherCandidatesCoverLetterCanNeverBeObtainedOrUploaded() throws Exception {
+        configureDocumentFixture(Map.of());
+        // Candidate B owns an intact, approved PDF cover letter for B's own application.
+        UUID userB = UUID.randomUUID();
+        UUID profileB = UUID.randomUUID();
+        jdbc.update("insert into users (id, email, password_hash, display_name, auth_provider) values (?, ?, null, 'Candidate B', 'LOCAL')",
+                userB, "p91-b-" + userB + "@example.local");
+        jdbc.update("insert into profiles (id, user_id) values (?, ?)", profileB, userB);
+        UUID jobB = UUID.randomUUID();
+        jdbc.update("""
+                insert into jobs (id, source_id, external_id, dedup_key, company_name_raw, title, location_raw, description_text,
+                                  skills_extracted, status, content_hash, application_url)
+                values (?, ?, ?, ?, 'Other Co', 'Engineer', 'Remote', 'x', '{}'::text[], 'DISCOVERED', ?, ?)
+                """, jobB, GENERIC_SOURCE, "p91-d-b-" + jobB, "dedup-p91-d-b-" + jobB, "hash-p91-d-b-" + jobB,
+                fixtureA.origin + "/careers/apply?role=p91-d-b");
+        UUID appB = UUID.randomUUID();
+        jdbc.update("insert into applications (id, job_id, profile_id, mode, identity_key, status) values (?, ?, ?, 'ASSISTED', ?, 'READY_TO_APPLY')",
+                appB, jobB, profileB, "identity-" + appB);
+        byte[] pdfB = "%PDF-1.4\n% candidate B private letter\n%%EOF\n".getBytes(StandardCharsets.UTF_8);
+        String shaB = sha256Hex(pdfB);
+        UUID fileB = UuidV7.generate();
+        jdbc.update("insert into files(id, object_key, sha256, content_type, byte_size, purpose, content) values (?, ?, ?, 'application/pdf', ?, 'COVER_LETTER', ?)",
+                fileB, "cover-letters/" + fileB + ".pdf", shaB, (long) pdfB.length, pdfB);
+        UUID letterB = UuidV7.generate();
+        jdbc.update("""
+                insert into cover_letters (id, profile_id, job_id, application_id, version, title, body_markdown,
+                                           content_sha256, claims_validation, is_approved, created_at, updated_at)
+                values (?, ?, ?, ?, 1, 'B letter', 'B private body', ?, '{}'::jsonb, true, now(), now())
+                """, letterB, profileB, jobB, appB, sha256Hex("B private body".getBytes(StandardCharsets.UTF_8)));
+        jdbc.update("update cover_letters set pdf_file_id = ? where id = ?", fileB, letterB);
+
+        SeededApp a = seedEligibleApplication("p91-d", fixtureA.origin + "/careers/apply?role=p91-d", true);
+        approvedCoverLetterThroughService(a);
+        UUID planA = createPackage(a.appId());
+        // D1: candidate A's plan can never fetch B's letter, whatever version id is asked for.
+        assertThat(workerGetBytes("/api/v1/automation/plans/" + planA + "/artifacts/cover-letter-pdf?versionId=" + letterB).statusCode())
+                .isEqualTo(404);
+        // D2: even a package rewritten to name B's letter (and B's true checksum) cannot obtain or upload it.
+        rewritePackageCoverLetter(planA, letterB.toString(), "cover-letter-pdf", shaB, pdfB.length,
+                "cover-letter-" + letterB + ".pdf", "application/pdf");
+        Process w = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(planA, "FAILED", Duration.ofSeconds(30));
+        w.destroyForcibly();
+        assertThat(planResult(planA)).contains("ARTIFACT_DOWNLOAD_FAILED:coverLetter:404");
+        assertThat(receivedFiles()).isEmpty();
+        assertThat(receivedFiles()).noneMatch(u -> shaB.equals(u.get("sha256")));
+        assertNothingSubmitted(planA, a);
+    }
+
+    @Test
+    void phase91_E_coverLetterAndCvNeverCrossFieldsEvenWhenTheCoverLetterFieldComesFirst() throws Exception {
+        // Both inputs accept PDF and the cover-letter input is rendered first, so neither the accept attribute nor
+        // field order can be what keeps the documents apart: only the field's own label.
+        configureDocumentFixture(Map.of("coverLetterFieldFirst", true, "cvAccept", ".pdf", "coverLetterAccept", ".pdf"));
+        // This scenario uses the candidate's own two-step approval instead of standing authorisation, so the human
+        // approve-submit path is proven with a PDF letter too (before Phase 9.1 it refused every PDF letter).
+        HttpResponse<String> rules = candidatePut("/api/v1/approval-rules", Map.of(
+                "autoApproveEnabled", true, "minScore", 80, "standingAutoSubmitEnabled", false, "standingMinScore", 85,
+                "dailySubmitCap", 10, "allowedCountries", List.of("United Kingdom", "UK"),
+                "permittedRoles", List.of("Software Engineer", "Platform Engineer")));
+        assertThat(rules.statusCode()).isEqualTo(200);
+        SeededApp app = seedEligibleApplication("p91-e", fixtureA.origin + "/careers/apply?role=p91-e", true);
+        StoredLetter letter = approvedCoverLetterThroughService(app);
+        UUID planId = createPackage(app.appId());
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(40));
+        HttpResponse<String> approve = candidatePost("/api/v1/automation/plans/" + planId + "/approve-submit", Map.of());
+        assertThat(approve.statusCode()).as("approve-submit body=%s", approve.body()).isEqualTo(200);
+        HttpResponse<String> queue = candidatePost("/api/v1/automation/plans/" + planId + "/prepare-submit", Map.of());
+        assertThat(queue.statusCode()).as("prepare-submit body=%s", queue.body()).isEqualTo(200);
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(60));
+        worker.destroyForcibly();
+        assertThat(jdbc.queryForObject("select count(*) from audit_logs where entity_id = ? and action = 'UNIVERSAL_SUBMIT_APPROVED'",
+                Integer.class, planId)).isEqualTo(1);
+        assertCoverLetterReceivedExactly(letter, app);
+        assertThat(receivedFiles("cv")).noneMatch(u -> letter.sha256().equals(u.get("sha256")));
+        assertThat(receivedFiles("coverLetter")).noneMatch(u -> app.cvSha().equals(u.get("sha256")));
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+    }
+
+    @Test
+    void phase91_F_anUnavailableStoredPdfFailsClosedWithoutUploadOrSubmission() throws Exception {
+        configureDocumentFixture(Map.of());
+        SeededApp app = seedEligibleApplication("p91-f", fixtureA.origin + "/careers/apply?role=p91-f", true);
+        StoredLetter letter = approvedCoverLetterThroughService(app);
+        UUID planId = createPackage(app.appId());
+        jdbc.update("update files set content = null where id = ?", letter.pdfFileId()); // storage lost the bytes
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(planId, "FAILED", Duration.ofSeconds(30));
+        worker.destroyForcibly();
+        assertThat(planResult(planId)).contains("ARTIFACT_DOWNLOAD_FAILED:coverLetter:404");
+        assertThat(receivedFiles()).isEmpty();
+        assertNothingSubmitted(planId, app);
+        Map<?, ?> track = json.readValue(candidateGet("/api/v1/applications/" + app.appId() + "/track").body(), Map.class);
+        assertThat(track.get("status")).isNotEqualTo("APPLIED");
+    }
+
+    @Test
+    void phase91_G_anInterruptedCoverLetterTransferIsRetriedWithTheSameBytesAndSubmittedExactlyOnce() throws Exception {
+        configureDocumentFixture(Map.of());
+        SeededApp app = seedEligibleApplication("p91-g", fixtureA.origin + "/careers/apply?role=p91-g", true);
+        StoredLetter letter = approvedCoverLetterThroughService(app);
+        UUID planId = createPackage(app.appId());
+        java.util.concurrent.atomic.AtomicInteger letterRequests = new java.util.concurrent.atomic.AtomicInteger();
+        AtomicBoolean dropped = new AtomicBoolean(false);
+        try (ProxyServer proxy = ProxyServer.start(serverPort, req -> {
+            if ("GET".equals(req.method()) && req.path().endsWith("/artifacts/cover-letter-pdf")) {
+                letterRequests.incrementAndGet();
+                if (dropped.compareAndSet(false, true)) return ProxyServer.Action.dropConnection();
+            }
+            return ProxyServer.Action.forward();
+        })) {
+            Process worker = startWorkerProcess("http://127.0.0.1:" + proxy.port() + "/api/v1/automation/plans/claim-next");
+            awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(75));
+            worker.destroyForcibly();
+        }
+        assertThat(dropped.get()).as("the first cover-letter transfer was interrupted").isTrue();
+        assertThat(letterRequests.get()).as("the worker's own retry fetched it again").isGreaterThanOrEqualTo(2);
+        assertCoverLetterReceivedExactly(letter, app);
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+
+        // Repeated execution after the submission: a fresh worker finds nothing to run, sends nothing, submits nothing.
+        int partsBefore = receivedFiles().size();
+        Process again = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        Thread.sleep(3000);
+        again.destroyForcibly();
+        assertThat(receivedFiles()).hasSize(partsBefore);
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select count(*) from automation_plans where application_id = ? and status = 'SUBMITTED'",
+                Integer.class, app.appId())).isEqualTo(1);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private record SeededApp(UUID jobId, UUID appId, UUID cvVersionId, String cvSha) {}
@@ -962,10 +1399,24 @@ class CrossProcessAutonomousApplyE2EIT {
     }
 
     private void awaitPlanStatus(UUID planId, String expectedStatus, Duration timeout) throws Exception {
-        awaitCondition(() -> {
-            String st = jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId);
-            return expectedStatus.equals(st);
-        }, timeout, "plan " + planId + " to reach " + expectedStatus);
+        try {
+            awaitCondition(() -> {
+                String st = jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId);
+                return expectedStatus.equals(st);
+            }, timeout, "plan " + planId + " to reach " + expectedStatus);
+        } catch (AssertionError timedOut) {
+            // Say where the plan actually stopped, so a timeout is diagnosable without the worker's own output.
+            Map<String, Object> row = jdbc.queryForMap("select status, submit_approved, coalesce(result::text, '') as result from automation_plans where id = ?", planId);
+            List<String> audit = jdbc.queryForList("""
+                    select action || coalesce(' ' || after_state::text, '') from audit_logs
+                    where entity_id = ? order by created_at desc limit 6
+                    """, String.class, planId);
+            String result = String.valueOf(row.get("result"));
+            throw new AssertionError(timedOut.getMessage() + " — actual status=" + row.get("status")
+                    + " submitApproved=" + row.get("submit_approved")
+                    + " result=" + (result.length() > 1500 ? result.substring(0, 1500) + "…" : result)
+                    + " recentAudit=" + audit);
+        }
     }
 
     private void awaitCondition(Callable<Boolean> check, Duration timeout, String desc) throws Exception {
@@ -1032,6 +1483,14 @@ class CrossProcessAutonomousApplyE2EIT {
         @SuppressWarnings("unchecked")
         Map<String, Object> diagnostics() throws Exception {
             HttpResponse<String> res = http.send(HttpRequest.newBuilder(URI.create(origin + "/__test/diagnostics"))
+                    .GET().build(), HttpResponse.BodyHandlers.ofString());
+            return json.readValue(res.body(), Map.class);
+        }
+
+        /** Stage 3I Phase 9.1: every file the employer page received (with bytes) and each accepted submission's uploads. */
+        @SuppressWarnings("unchecked")
+        Map<String, Object> uploads() throws Exception {
+            HttpResponse<String> res = http.send(HttpRequest.newBuilder(URI.create(origin + "/__test/uploads"))
                     .GET().build(), HttpResponse.BodyHandlers.ofString());
             return json.readValue(res.body(), Map.class);
         }

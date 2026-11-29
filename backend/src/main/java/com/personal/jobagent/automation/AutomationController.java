@@ -1131,7 +1131,8 @@ public class AutomationController {
         }
         String cvReason = verifyArtifact(plan.id(), profileId, applicationId, jobId, "cv", pkg.get("cv"), true);
         if (cvReason != null) return cvReason;
-        String coverReason = verifyArtifact(plan.id(), profileId, applicationId, jobId, "cover-letter", pkg.get("coverLetter"), false);
+        String coverReason = verifyArtifact(plan.id(), profileId, applicationId, jobId,
+                ExecutionPackageService.coverLetterArtifactKind(pkg.get("coverLetter")), pkg.get("coverLetter"), false);
         return coverReason != null ? coverReason : null;
     }
 
@@ -1214,7 +1215,8 @@ public class AutomationController {
         if (!pkg.isEmpty()) {
             String cvReason = verifyArtifact(plan.id(), profileId, applicationId, jobId, "cv", pkg.get("cv"), false);
             if (cvReason != null) return cvReason;
-            String clReason = verifyArtifact(plan.id(), profileId, applicationId, jobId, "cover-letter", pkg.get("coverLetter"), false);
+            String clReason = verifyArtifact(plan.id(), profileId, applicationId, jobId,
+                ExecutionPackageService.coverLetterArtifactKind(pkg.get("coverLetter")), pkg.get("coverLetter"), false);
             if (clReason != null) return clReason;
         }
         return null;
@@ -1259,7 +1261,8 @@ public class AutomationController {
         Map<String, Object> pkg = asObjectMap(stored.get("package"));
         String cvReason = verifyArtifact(plan.id(), profileId, applicationId, jobId, "cv", pkg.get("cv"), true);
         if (cvReason != null) return cvReason;
-        return verifyArtifact(plan.id(), profileId, applicationId, jobId, "cover-letter", pkg.get("coverLetter"), false);
+        return verifyArtifact(plan.id(), profileId, applicationId, jobId,
+                ExecutionPackageService.coverLetterArtifactKind(pkg.get("coverLetter")), pkg.get("coverLetter"), false);
     }
 
     /** Verifies one artifact precondition; null when satisfied, else the reason. */

@@ -348,6 +348,19 @@ public class ExecutionPackageService {
         return true;
     }
 
+    /**
+     * Stage 3I Phase 9.1: the artifact kind a package's cover-letter entry actually points at, i.e. the bytes the
+     * worker will download: the letter's immutable PDF ({@code cover-letter-pdf}, Stage 3F) or its plain-text
+     * export ({@code cover-letter}). Approval and standing-authorisation checks used to re-verify every cover
+     * letter as the plain-text kind, so a PDF letter's checksum could never match and such an application could
+     * never be approved or submitted. Deriving the kind from the URL keeps both directions fail-closed: a URL
+     * naming the wrong kind for the stored letter still fails the checksum comparison.
+     */
+    public static String coverLetterArtifactKind(Object coverLetterMeta) {
+        Object url = coverLetterMeta instanceof Map<?, ?> meta ? meta.get("url") : null;
+        return url instanceof String u && u.contains("/artifacts/cover-letter-pdf?") ? "cover-letter-pdf" : "cover-letter";
+    }
+
     /** Returns only the exact, application-linked version named in the package. */
     public ArtifactBytes artifactBytes(UUID planId, UUID profileId, UUID applicationId, UUID jobId,
                                        String kind, UUID versionId) {

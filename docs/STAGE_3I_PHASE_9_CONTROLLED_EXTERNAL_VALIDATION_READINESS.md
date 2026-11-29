@@ -137,17 +137,16 @@ external scenario was run. No placeholder was treated as valid, and no gate was 
   - LLM and Gmail clients reach fixed vendor hosts.
   - None of these is pinned, but none takes an arbitrary destination. Moving them onto `SafeHttpClient` is a follow-up.
 
-### 5.5 PDF cover-letter selection → upload end-to-end proof — **OPEN · completable locally**
+### 5.5 PDF cover-letter selection → upload end-to-end proof — **CLOSED locally in Stage 3I Phase 9.1 (§13); two P1 defects found and fixed on the way**
 
-- **Exists:** `CoverLetterService` immutable PDF, `cover-letter-pdf` artifact kind with checksum re-verification
-  (Stage 3F); the worker refuses `.txt` against PDF-only inputs.
-- **Proven:** unit level only, in `Stage3FBackendHardeningTest` (serving + tamper refusal). Every `pdf_file_id` match in
-  the ITs (`CrossProcessAutonomousApplyE2EIT`, `UniversalBrowserE2EIT`, `AutomationLifecycleIT`) is a **CV** version, not a
-  cover letter.
-- **Unproven:** approved letter with stored PDF → package selection → worker download (SHA-256) → upload into a PDF-only
-  cover-letter input → evidence upload proof.
-- **Without authorisation:** completable. Extend the cross-process E2E with a seeded approved cover letter + PDF and a
-  PDF-only cover-letter fixture field. Not done in this phase; it is a new scenario rather than a fix (§12).
+- **At Phase 9:** unit level only (`Stage3FBackendHardeningTest`); every `pdf_file_id` match in the ITs was a CV.
+- **Phase 9.1:** proven with real processes, byte for byte, in seven scenarios (§13). Getting there exposed two defects
+  that made the PDF path impossible or silently corrupting:
+  1. approval and standing authorisation always re-verified the letter as the plain-text kind, so a UNIVERSAL application
+     with a PDF letter could **never be approved or submitted**;
+  2. the worker's navigation guard replayed intercepted multipart bodies, so employers received every uploaded file
+     (**CV and cover letter**) with **zero bytes**, while Robin recorded it as attached.
+- **Still not proven:** behaviour on any real employer portal (local fixture only).
 
 ### 5.6 `ROBIN_WORKER_SESSION_KEY` staging provisioning — **OPEN · operator; contract drift fixed**
 
@@ -355,6 +354,147 @@ Entry criteria, all required:
 3. Host-level egress rules verified on the staging worker.
 4. Decisions D1–D3 recorded.
 
-**Local work that may start before then (no authorisation needed):** the PDF cover-letter cross-process E2E (§5.5), and
-moving the remaining fixed-host fetchers onto `SafeHttpClient` (§5.4 residual). Neither is external validation, and
-neither changes the NO-GO above.
+**Local work that may start before then (no authorisation needed):** the PDF cover-letter cross-process E2E (§5.5;
+done in Phase 9.1, §13), and moving the remaining fixed-host fetchers onto `SafeHttpClient` (§5.4 residual). Neither
+is external validation, and neither changes the NO-GO above.
+
+---
+
+## 13. Stage 3I Phase 9.1 — PDF cover-letter selection → upload proof
+
+**Starting HEAD:** `73dbf5e3dbc91f3fc6559a90031023f39a827797` (PR #21 OPEN / DRAFT / unmerged; clean tree). The final
+commits and their CI runs are recorded in §13.8. **External validation remains NO-GO** (§4); nothing here touched an
+external host.
+
+### 13.1 Call path proven (all real, no mocked service boundary)
+
+| Step | Component | Evidence in the test |
+|---|---|---|
+| 1. Candidate and application | `seedEligibleApplication` (existing E2E seeding) | real PostgreSQL 16 rows |
+| 2. Cover letter created | a seeded draft, then `POST /api/v1/cover-letters/{id}/corrections` → `CoverLetterService.correct` (new version, PDF rendered by `PdfDocumentRenderer`, stored with its SHA-256), then `PUT /{id}/approval` (re-validated by the current `DocumentFactValidator`) | validation passed; approved |
+| 3. Identifier and checksum recorded | `GET /api/v1/cover-letters/{id}/pdf` (owner-scoped) | bytes start `%PDF-`; `X-Content-SHA256` = SHA-256(bytes) = `files.sha256`; letter bound to the same profile, application and job |
+| 4. Selected | `ApplyDocumentSelector` (newest approved, integrity-checked version) | — |
+| 5. Package built | `POST /api/v1/apply/applications/{id}/package` → `UniversalBrowserPlanService` | package `coverLetter`: exact `versionId`, `sha256`, `application/pdf`, `cover-letter-<id>.pdf`, `/artifacts/cover-letter-pdf?versionId=<id>`, same `applicationId`/`jobId`; CV is the reviewed version |
+| 6. Worker | spawned `node src/worker.js`; `materializeArtifacts` → `GET /plans/{id}/artifacts/cover-letter-pdf` (`ExecutionPackageService.artifactBytes`: ownership, application and job binding, stored-checksum check) → SHA-256, size and magic-byte check | — |
+| 7. Browser | real headless Chromium behind the egress proxy and the navigation guard | — |
+| 8. Employer page | fixture with a real `<input type=file>` labelled "Cover Letter" (`includeCoverLetterField`) plus the CV input | — |
+| 9. Upload | Robin's `applyUniversalControlActions`: label-based field mapping, re-hash of the local file, then `setInputFiles` | `coverLetterUploadState: ATTACHED` |
+| 10. Received | the fixture page sends the real `File` objects as multipart (`multipartUploads`); the fixture records each part's field, name, browser MIME type, size, SHA-256 and bytes | compared byte for byte (below) |
+
+### 13.2 Scenarios
+
+All in `CrossProcessAutonomousApplyE2EIT` (Spring Boot `RANDOM_PORT`, PostgreSQL 16 Testcontainers, spawned worker,
+headless Chromium, local fixture process).
+
+| # | Method | Outcome |
+|---|---|---|
+| A | `phase91_A_selectedCoverLetterPdfIsUploadedByteForByteIntoTheCoverLetterFieldAndSubmittedOnce` | **PASS.** The cover-letter part received is byte-identical to the stored PDF: same SHA-256, `cover-letter-<id>.pdf`, `application/pdf`, same size. The CV part carries the CV. The plan is SUBMITTED via standing authorisation; exactly 1 fixture submission and 1 fence; the accepted submission's session uploaded exactly `{cv, coverLetter}`; TRACK stays `BROWSER_OBSERVED` |
+| B | `phase91_B_aCvOrANonPdfIsNeverAcceptedOrUploadedAsTheCoverLetter` | **PASS.** B1: the artifact endpoint returns 404 for a CV version requested as `cover-letter-pdf`, and for the letter requested as `cv`. B2: a stored "PDF" that is not a PDF (checksum made consistent) is not packaged as a PDF, and the plain-text fallback is refused by the required PDF-only field, so the plan goes to `AWAITING_APPROVAL` with 0 files sent. B3: a tampered package declaring the text export as `application/pdf` is refused by the worker's `ARTIFACT_SIGNATURE_MISMATCH:coverLetter`, so the plan FAILS with 0 files sent |
+| C | `phase91_C_aTamperedStoredPdfIsRefusedByChecksumBeforeAnyUpload` | **PASS.** C1: bytes changed after packaging gives `ARTIFACT_DOWNLOAD_FAILED:coverLetter:409`. C2: bytes and recorded checksum replaced consistently gives `ARTIFACT_CHECKSUM_MISMATCH:coverLetter`. Both FAIL with 0 files and no submission |
+| D | `phase91_D_anotherCandidatesCoverLetterCanNeverBeObtainedOrUploaded` | **PASS.** Candidate A's plan gets 404 for candidate B's letter id. A package rewritten to name B's letter (with B's true checksum) FAILS with `ARTIFACT_DOWNLOAD_FAILED:coverLetter:404`; B's bytes never appear; no submission |
+| E | `phase91_E_coverLetterAndCvNeverCrossFieldsEvenWhenTheCoverLetterFieldComesFirst` | **PASS.** The cover-letter input is rendered first and both inputs accept `.pdf`, so only labels can separate them. Each request carries exactly one CV part (CV hash) and one cover-letter part (letter hash). Uses the **human** two-step path: `approve-submit` is 200 (it was 409 for any PDF letter before 13.3), then `prepare-submit`, then SUBMITTED once |
+| F | `phase91_F_anUnavailableStoredPdfFailsClosedWithoutUploadOrSubmission` | **PASS.** Stored bytes removed (`files.content = null`) gives `ARTIFACT_DOWNLOAD_FAILED:coverLetter:404`; plan FAILED, 0 files sent, no `submission_evidence`, TRACK not APPLIED |
+| G | `phase91_G_anInterruptedCoverLetterTransferIsRetriedWithTheSameBytesAndSubmittedExactlyOnce` | **PASS.** An intercept proxy drops the first cover-letter download; the worker's own retry fetches it again (≥ 2 requests), and the received part is still byte-identical. SUBMITTED once, 1 fence. A second worker started afterwards sends nothing and submits nothing; exactly 1 SUBMITTED plan |
+
+**Hashes.** The real renderer is deterministic for the same profile and body. Every scenario's stored letter was
+**11,595 bytes**, SHA-256 `390a47cd4eccb891551e539eb8f554493e70cf1a75e7c3a4298214f5a57515dc`. The fixture received
+exactly that SHA-256 (and identical bytes) in A, E and G (`P91_EVIDENCE` lines in the test output).
+
+### 13.3 Defect 1 (P1, fixed): a PDF cover letter could never be approved or submitted (UNIVERSAL)
+
+`AutomationController` (Greenhouse, Workday and **UNIVERSAL** approval preconditions) and
+`StandingAuthorizationService.verifyPackageArtifacts` re-verified every cover letter as the plain-text kind
+(`"cover-letter"`). A UNIVERSAL package carrying the letter's immutable PDF records the **PDF's** checksum, so the
+comparison could never match. `approve-submit` answered 409 ("checksum does not match the stored version"), and
+standing authorisation deferred with `ARTIFACT_VERIFICATION_FAILED`. This was found when scenario A stopped at
+`AWAITING_APPROVAL`.
+
+**Fix:** `ExecutionPackageService.coverLetterArtifactKind(meta)` derives the kind from the package's own artifact URL,
+which is what the worker downloads. All four call sites use it. Greenhouse and Workday packages never carry a
+`cover-letter-pdf` URL, so their behaviour is unchanged. A URL naming the wrong kind still fails the checksum comparison.
+`CoverLetterArtifactKindTest` (2 tests) covers the helper.
+
+### 13.4 Defect 2 (P1, fixed): every file upload through the UNIVERSAL guard arrived empty
+
+`installUniversalNavigationGuard` re-issued every request with `route.fetch({ postData: request.postDataBuffer() })`,
+so it could walk redirects hop by hop. Chromium's request interception does not expose the bytes of file parts in a
+multipart body. The employer therefore received the CV and cover-letter parts with their names and **0 bytes**, while
+Robin's DOM check said `ATTACHED`. This was found when scenario A received an empty part.
+
+Before the fix was written, the cause was proven in isolation:
+
+- the fixture server alone handled binary multipart correctly;
+- plain Chromium delivered the bytes;
+- a negative-control test shows the `route.fetch` replay loses them.
+
+**Fix:** `carriesFileParts(request)` detects multipart bodies with file parts, or with a body that isn't exposed.
+
+- **Same origin as the application:** `route.fallback()`, so Chromium sends the real bytes natively, still through the
+  egress proxy.
+- **Any other origin:** refused, and recorded as `CROSS_ORIGIN_FILE_UPLOAD`.
+
+The destination policy still runs first, so a file upload to a private or metadata address is refused before anything
+else. Replayable bodies (JSON, URL-encoded, multipart without files) keep the manual redirect walk.
+
+**Tests:** `worker/test/upload_fidelity.test.js` (4).
+
+- Decision logic through the real guard.
+- Real hardened Chromium (egress proxy and guard) delivers byte-identical CV and cover-letter files for both a
+  `fetch(FormData)` upload and a native multipart form submit.
+- The negative control described above.
+- **Mutation check:** with the fix disabled, the fidelity test fails (`/upload: CV bytes identical`).
+
+**Disclosed residuals of this fix:**
+
+1. **Redirects on uploads.** A same-origin upload request is no longer redirect-walked by the guard. A 307/308 from the
+   employer's own upload endpoint to another **public** origin would be followed by Chromium. Private, loopback and
+   metadata destinations stay blocked by the egress proxy. The employer page could already send its own files to a
+   public origin through script, so this adds no capability beyond what that page has.
+2. **Raw-Blob uploads.** Uploads sent as a raw Blob body (not multipart, e.g. a presigned `PUT`) are not detected, and
+   may still be affected. They are untested.
+
+### 13.5 Test-infrastructure changes (no production behaviour)
+
+- `staging/universal-employer-fixture/src/app.js` gains three **opt-in** options, all off by default, so existing
+  fixtures, tests and the undeployed staging package behave identically:
+  - `multipartUploads`: send the attached files as multipart and record the bytes in memory, never in diagnostics;
+  - `coverLetterFieldFirst`;
+  - `coverLetterRequired`.
+
+  Two new tests cover it in `staging_fixture_package.test.js`.
+- `worker/test/fixtures/cross_process_fixture_server.mjs`:
+  - request bodies stay binary (UTF-8 decoding would have corrupted file bytes);
+  - the new options pass through;
+  - a test-only `GET /__test/uploads` returns what the page received.
+- `CrossProcessAutonomousApplyE2EIT`:
+  - the seven scenarios and their helpers;
+  - `setUp` resets the new fixture options, because fixture config persists between tests;
+  - a timeout in `awaitPlanStatus` now reports the plan's actual status, result and recent audit actions.
+
+### 13.6 Limitations (honest scope)
+
+- **Local fixture proof only.** This is not proof of compatibility with any real employer portal, and it is not an
+  employer-confirmed submission. TRACK stays `BROWSER_OBSERVED`.
+- **Robin's own evidence vs the byte proof.** Robin's v2 evidence records a document as file-part-observed only when the
+  file travels in the **final submit** request (`summarizeDocumentUploads` only sees the submit click's captured
+  requests). This fixture, like many portals, uploads on step 1, so Robin's own receipt never reports
+  `FILE_PART_OBSERVED` for these files. The byte-for-byte proof here is the fixture's, not Robin's.
+- **Optional-field fallback.** With an *optional* PDF-only cover-letter field and no usable PDF, the worker refuses the
+  text fallback and the application can proceed without the letter. Scenario B2 covers the *required* case only. This
+  is existing behaviour, not changed here.
+
+### 13.7 Verification (local: Windows 11, Docker Desktop 29.0.1, final Phase 9.1 code)
+
+| Suite | Result |
+|---|---|
+| Focused: the 7 Phase 9.1 scenarios | 7/7 pass (`-Dit.test=CrossProcessAutonomousApplyE2EIT#phase91*`, about 61 s). Before the two fixes, A, E and G failed: first at `AWAITING_APPROVAL` (Defect 1), then with an empty received part (Defect 2). B, C, D and F passed from the start |
+| Backend unit (Surefire), `mvn -B clean verify` | **2,160 run, 0 failures, 0 errors, 6 skipped** (Redis diagnostics that need a real Redis) |
+| Backend integration (Failsafe, PostgreSQL 16 Testcontainers) | **521 run, 0 failures, 0 errors, 7 skipped** (external-database and live-provider ITs). `BUILD SUCCESS` in 20:29; 61 `postgres:16` containers. Includes `CrossProcessAutonomousApplyE2EIT` **16/16** (9 Phase 8 + 7 Phase 9.1), `PreSubmitFenceParityIT` 22/22, `AutomationLifecycleIT` 22/22, `UniversalBrowserE2EIT` 9/9, `ApplyWorkflowIT` 11/11, `Stage3FBackendHardeningTest` 6/6, `CoverLetterArtifactKindTest` 2/2 |
+| Worker `npm test` | **422 tests: 421 passed, 0 failed, 1 skipped** (the POSIX SIGTERM test, which runs on Linux CI). Includes `upload_fidelity` 4/4 and the 2 new fixture tests |
+| Frontend, Cloudflare email worker | not re-run: no file in either changed in Phase 9.1 (CI runs them on the pushed commit) |
+| Mutation checks | guard fix disabled: the fidelity test fails (`/upload: CV bytes identical`). Without either backend fix, A, E and G fail as described above |
+| Migrations | `V001`–`V073` unchanged; no `V074` |
+
+### 13.8 Commits and CI
+
+The Phase 9.1 implementation commit and its GitHub Actions run are recorded here by a follow-up documentation commit, because a commit cannot cite its own SHA. CI on the final HEAD is the remaining gate.

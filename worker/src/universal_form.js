@@ -204,6 +204,25 @@ export function evaluateUniversalResourceRequest({
  * sees). This is the policy layer; connection-level IP enforcement (DNS
  * rebinding) is egress_proxy.js, which Chromium is launched behind.
  */
+/**
+ * True when a request's body is multipart and carries at least one file part (or its body is not exposed at
+ * all), i.e. when it cannot be replayed faithfully from the intercepted post data.
+ */
+export function carriesFileParts(request) {
+  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase();
+  if (!contentType.startsWith('multipart/form-data')) return false;
+  const body = request.postDataBuffer();
+  return !body || /filename\*?=/i.test(body.toString('latin1'));
+}
+
+function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return false;
+  }
+}
+
 export async function installUniversalNavigationGuard(target, expectedUrl, { allowLocalTestHosts = false } = {}) {
   const page = target;
   try {
@@ -249,6 +268,24 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
     }
 
     if (reqUrl.startsWith('data:') || reqUrl.startsWith('blob:')) {
+      await route.fallback();
+      return;
+    }
+
+    // Stage 3I Phase 9.1: Chromium's request interception does not expose the bytes of files inside a
+    // multipart body: the parts keep their names but lose their content. Re-issuing such a request through
+    // route.fetch() below therefore delivered EMPTY CV / cover-letter files to the employer while the page
+    // showed them attached. A file-bearing request to the employer's own origin is let through natively
+    // instead, so Chromium sends the real bytes. Its connection still goes through the egress proxy, which
+    // resolves, validates and pins every destination (loopback, private and metadata stay unreachable); only
+    // the manual redirect walk below is not applied to it. A file-bearing request to any other origin is
+    // refused outright, so the candidate's documents are never sent anywhere but the employer's own site.
+    if (carriesFileParts(request)) {
+      if (!sameOrigin(reqUrl, expectedUrl)) {
+        recordBlocked(reqUrl, resourceType, 'CROSS_ORIGIN_FILE_UPLOAD');
+        await route.abort('blockedbyclient');
+        return;
+      }
       await route.fallback();
       return;
     }
