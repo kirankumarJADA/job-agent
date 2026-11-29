@@ -6,6 +6,25 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Stage 3G Operator Decision & Provisioning Pack (2026-11-29) — **NO-GO; DECISIONS AND 12-ITEM TRACKER READY FOR SIGNATURE; STARTUP REAL-EMPLOYER SEED GATED**
+
+**Evidence:** `docs/STAGE_3G_OPERATOR_DECISION_AND_PROVISIONING_PACK.md` (baseline `f3d15ba`, CI run `46280565866` 4/4).
+
+- **Decision sheet:** D1, D2, D3, P1 and P2, each with authority, approval evidence and what it unblocks. None is signed.
+- **Tracker:** the 12 checklist items with their original wording. All 12 are `Open` (no evidence); items 7 and 8 are
+  not required for the first test. There are eight evidence conditions for GO.
+- **P1 FOUND & FIXED (staging contract):** `JobSeedService` inserts 25 real-employer postings at startup on a fresh
+  database (`app.seed.uk-jobs.enabled` defaults to true), so staging could not be attested synthetic-only. The
+  contract now requires `APP_SEED_UK_JOBS_ENABLED=false`, and the seed SQL refuses a database the seed has touched.
+  Test plus mutation check.
+- **P1 OPEN (not fixed; production too):** `POST /api/v1/jobs/seed-uk` lets any signed-in user insert those
+  real-employer postings, ignoring the flag. On-demand discovery endpoints are not stopped by configuration; in
+  Stage 3G they are controlled by procedure only.
+- **Missing information:** the people in each role, the hostname, the window, the hosting provider, the
+  production-fingerprint holder, the persona.
+
+---
+
 ## P1 — Stage 3G Execution Package (2026-11-29) — **OPERATOR INPUTS DEFINED; ONE STAGING-CONTRACT GAP FIXED; EXTERNAL VALIDATION STILL `NO-GO`**
 
 **Evidence:** `docs/STAGE_3G_EXECUTION_PACKAGE.md` (`integration/wave-3`, baseline `75f6f86`, PR `#21` `OPEN` / `DRAFT`).

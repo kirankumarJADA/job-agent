@@ -181,6 +181,7 @@ function stagingEnv(overrides = {}) {
     APP_SANDBOX_ALLOW_LOCAL_TEST_HOSTS: 'false',
     APP_SANDBOX_REQUIRE_HTTPS: 'true',
     APP_DISCOVERY_SCHEDULER_ENABLED: 'false',
+    APP_SEED_UK_JOBS_ENABLED: 'false',
     SPRING_DATASOURCE_URL: 'jdbc:postgresql://staging-db.ops-test-zone.net:5432/robin_staging',
     APP_SECRETS_KEY: 'staging-only-secrets-key-0123456789abcdef',
     WORKER_EVENT_TOKEN: 'staging-only-worker-token-0123456789abcdef',
@@ -234,6 +235,19 @@ test('Stage 3G: the discovery scheduler must be explicitly off, so no seeded pub
     assert.ok(result.violations.includes('DISCOVERY_SCHEDULER_NOT_DISABLED'));
   }
   const off = validateStagingConfig(stagingEnv({ APP_DISCOVERY_SCHEDULER_ENABLED: 'false' }), validRecord(),
+    { productionSecretFingerprints: PROD_FPS });
+  assert.deepEqual(off.violations, []);
+});
+
+test('Stage 3G: the real-employer startup job seed must be explicitly off, so staging stays synthetic-only', () => {
+  // JobSeedService inserts 25 real-employer postings at startup on a fresh database unless set to false.
+  for (const value of [undefined, '', 'true', 'FALSE', '0', 'no']) {
+    const result = validateStagingConfig(stagingEnv({ APP_SEED_UK_JOBS_ENABLED: value }), validRecord(),
+      { productionSecretFingerprints: PROD_FPS });
+    assert.equal(result.ok, false, `seed value ${JSON.stringify(value)} must not pass`);
+    assert.ok(result.violations.includes('REAL_EMPLOYER_JOB_SEED_NOT_DISABLED'));
+  }
+  const off = validateStagingConfig(stagingEnv({ APP_SEED_UK_JOBS_ENABLED: 'false' }), validRecord(),
     { productionSecretFingerprints: PROD_FPS });
   assert.deepEqual(off.violations, []);
 });

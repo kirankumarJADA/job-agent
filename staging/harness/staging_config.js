@@ -77,6 +77,11 @@ export function validateStagingConfig(env, record, { productionSecretFingerprint
   // Only an explicit "false" is accepted (Spring resolves APP_DISCOVERY_SCHEDULER_ENABLED for that property).
   if (env.APP_DISCOVERY_SCHEDULER_ENABLED !== 'false') violations.push('DISCOVERY_SCHEDULER_NOT_DISABLED');
 
+  // Stage 3G decision pack: JobSeedService runs at startup (app.seed.uk-jobs.enabled defaults to true) and, on a
+  // database holding <= 2 jobs (a fresh migration holds V002's two), inserts 25 postings and 10 sources for real
+  // employers. Staging could then not truthfully be attested synthetic-only. Only an explicit "false" is accepted.
+  if (env.APP_SEED_UK_JOBS_ENABLED !== 'false') violations.push('REAL_EMPLOYER_JOB_SEED_NOT_DISABLED');
+
   // The worker egress proxy has no off switch; any of these would indicate an attempt to bypass it.
   for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK']) {
     if (env[name]) violations.push(`${name}_SET_ON_WORKER`);

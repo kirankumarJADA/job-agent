@@ -15,6 +15,20 @@ begin
   end if;
 end $$;
 
+-- 0. Synthetic-only. If the backend ever started with APP_SEED_UK_JOBS_ENABLED unset, JobSeedService has
+--    written postings and sources for real employers: recreate the database instead of cleaning it.
+do $$
+begin
+  if exists (select 1 from job_sources where org_identifier in ('monzo', 'deliveroo', 'skyscanner', 'gocardless',
+             'revolut', 'wise', 'starlingbank', 'snyk', 'synthesia', 'improbable')) then
+    raise exception 'refusing: the real-employer startup job seed ran; recreate the staging database with APP_SEED_UK_JOBS_ENABLED=false';
+  end if;
+end $$;
+--    V002 seeds two example jobs for fictional companies whose URLs sit on real ATS hosts
+--    (boards.greenhouse.io, jobs.lever.co). Remove them; on a fresh database nothing references them, and if
+--    anything does the delete fails and the whole script rolls back.
+delete from jobs where source_id in (select id from job_sources where org_identifier in ('examplefintech', 'examplecloud'));
+
 -- 1. No real-board polling, second layer beside APP_DISCOVERY_SCHEDULER_ENABLED=false.
 --    Disables every source the migrations seeded (V002, V028, V044, V045, V048).
 update job_sources set enabled = false, schedule_cron = '' where enabled = true;

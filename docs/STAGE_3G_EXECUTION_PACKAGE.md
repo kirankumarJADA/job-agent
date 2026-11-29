@@ -59,6 +59,9 @@ account, never a code change.
   schedule, and `app.discovery.scheduler-enabled` defaults to `true`. A fresh staging backend would poll a real
   employer's job board and push real postings into the same pipeline where §5 turns standing auto-apply on. Fixed in
   the contract (§8). The seed SQL also disables every seeded source.
+- **Item 9: no real-employer startup seed.** `JobSeedService` inserts 25 real-employer postings at startup on a fresh
+  database unless `APP_SEED_UK_JOBS_ENABLED=false`. This was added to the contract by the decision and provisioning pack
+  (`STAGE_3G_OPERATOR_DECISION_AND_PROVISIONING_PACK.md` §7).
 - **Item 9: accounts.** Registration is Firebase-only, and the migration-seeded `dev@example.local` has a placeholder
   hash that matches no password. The operator account and the candidate account are created with Argon2id hashes in
   the seed SQL. Ingest runs only as the operator; the candidate never holds the operator role.
