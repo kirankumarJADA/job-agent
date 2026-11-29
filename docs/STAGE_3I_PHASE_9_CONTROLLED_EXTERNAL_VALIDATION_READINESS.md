@@ -637,4 +637,15 @@ Local: Windows 11, Docker Desktop 29.0.1, final Phase 9.2 code.
 
 ### 14.8 Commits and CI
 
-The Phase 9.2 implementation commit and its GitHub Actions run are recorded here by a follow-up documentation commit, because a commit cannot cite its own SHA. CI on the final HEAD is the remaining gate.
+| Item | Value |
+|---|---|
+| Starting HEAD | `60924587b317c9b3bf557c55ef5af17f94ff79a2` |
+| Phase 9.2 implementation commit | `524dc3fea67f35dd74e1f8dbdbb78b7aa8e232e9` |
+| GitHub Actions run on it | [46237327644](https://github.com/kirankumarJADA/job-agent/actions/runs/46237327644): **all 4 jobs succeeded** |
+| `backend` (job 141266138277) | Surefire **2,160 run, 0 failures, 0 errors, 6 skipped**; Failsafe **522 run, 0 failures, 0 errors, 7 skipped**, including `CrossProcessAutonomousApplyE2EIT` **17/17**; `BUILD SUCCESS` |
+| `worker` (job 141266138063) | **434 tests, 434 passed, 0 failed, 0 skipped** (on Linux the POSIX SIGTERM test runs too) |
+| `frontend` (job 141266138085) | **492 passed** |
+| `cloudflare-email-worker` (job 141266138194) | **25 + 8 passed, 0 failed** |
+
+This table was added by a documentation-only follow-up commit, because a commit cannot cite its own SHA. That
+commit changes only this report and `docs/ROBIN_GAP_REGISTER.md`; its own CI run is reported with the phase result.

@@ -33,6 +33,9 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
   - dedicated-ATS 302/303 cross-origin redirects are allowed (the body is dropped);
   - non-document bodies are unchanged;
   - local fixture proof only.
+- **CI:** implementation commit `524dc3f`, run
+  [46237327644](https://github.com/kirankumarJADA/job-agent/actions/runs/46237327644), all 4 jobs succeeded (backend
+  Surefire 2,160 / Failsafe 522, 0 failures; worker 434/434; frontend 492; Cloudflare email worker 25 + 8).
 
 ---
 
