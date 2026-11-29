@@ -6,6 +6,37 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — `POST /api/v1/jobs/seed-uk` Operator-Only and Flag-Bound (2026-11-29) — **CLOSED; MUTATION-VERIFIED**
+
+**Closes:** the "P1 OPEN — `POST /api/v1/jobs/seed-uk`" item in the Stage 3G Operator Decision & Provisioning Pack entry below.
+**Branch:** `fix/wave3-seed-uk-endpoint-guard` (from `integration/wave-3` `82ef2c0`).
+
+- **Defect (reproduced):** any signed-in user, candidates included, could call `JobSeedService.seedRealUkJobs()`, which
+  inserts 25 postings, 10 `job_sources` and 10 companies attributed to real employers with made-up board URLs. The
+  endpoint ignored `app.seed.uk-jobs.enabled`, which only the startup path checked.
+- **Scope correction:** `JobSeedService` is `@Profile("local")`. Under `SPRING_PROFILES_ACTIVE=prod` (the Dockerfile
+  default and the staging template) the bean does not exist, so the endpoint answered `200 SEEDER_NOT_AVAILABLE` and
+  wrote nothing. The exposure was any deployment running the `local` profile, where the flag defaults to `true`.
+- **Fix:** `SecurityConfig` restricts `/api/v1/jobs/seed-uk` to `OPERATOR`/`ADMIN` (403 for candidates and
+  workers). `seedRealUkJobs()` now refuses with `SeedingDisabledException` when the flag is false, before any
+  database access, so every caller is bound. The controller maps that refusal to `409 SEED_UK_JOBS_DISABLED`.
+- **Tests:** `JobSeedServiceFlagGateTest` (2), `SeedUkEndpointAuthorizationIT` (4, flag on: candidate 403, worker 403,
+  unauthenticated 401, all with row counts unchanged; operator 200 inserts 25/10/10 as the positive control), and
+  `SeedUkEndpointDisabledFlagIT` (3, flag off: startup wrote nothing, operator 409, candidate 403, nothing inserted).
+  Both ITs run under the real `local` profile so the seeder exists.
+- **Mutation:** M1, role rule removed → 3 failed. M2, flag guard removed → 2 failed. Both removed (the original
+  behaviour) → 5 failed, including a candidate seeding with the flag off. All were restored cleanly.
+- **Verification:** full backend `mvn -B verify` **BUILD SUCCESS**: Surefire **2165** run, 0 failed, 6 skipped;
+  Failsafe **530** run, 0 failed, 7 skipped (PostgreSQL 16 Testcontainers, cross-process worker and Chromium E2E
+  18/18). Two earlier attempts failed for reasons outside this change. One had no `worker/node_modules`, so 13
+  cross-process E2E tests failed. The other stopped on a `PostingLivenessServiceTest` timing flake, which then
+  passed 3 out of 3 times in isolation.
+- **Recommendation (not done; needs owner approval):** remove the endpoint. The frontend never calls it, the startup
+  path already seeds a local database, and it puts made-up URLs for real employers into the shared catalogue.
+- **Still open (P2):** the on-demand path does not check maintenance mode; only the startup path does.
+
+---
+
 ## P1 — Stage 3G Operator Decision & Provisioning Pack (2026-11-29) — **NO-GO; DECISIONS AND 12-ITEM TRACKER READY FOR SIGNATURE; STARTUP REAL-EMPLOYER SEED GATED**
 
 **Evidence:** `docs/STAGE_3G_OPERATOR_DECISION_AND_PROVISIONING_PACK.md` (baseline `f3d15ba`, CI run `46280565866` 4/4).

@@ -222,6 +222,10 @@ public class SecurityConfig {
                                 "/api/v1/discovery/maintenance",
                                 "/api/v1/discovery/linkedin/**"
                         ).hasAnyRole("OPERATOR", "ADMIN")
+                        // Inserts real-employer postings into the shared catalogue
+                        // (local profile only). Never a candidate operation; the
+                        // seeder also refuses when app.seed.uk-jobs.enabled=false.
+                        .requestMatchers("/api/v1/jobs/seed-uk").hasAnyRole("OPERATOR", "ADMIN")
                         .anyRequest().authenticated()
                 );
         return http.build();

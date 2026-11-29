@@ -62,8 +62,29 @@ public class JobSeedService {
         }
     }
 
+    /**
+     * Refusal raised by {@link #seedRealUkJobs()} when {@code app.seed.uk-jobs.enabled} is false.
+     * Thrown before any database access, so a refused call writes nothing.
+     */
+    public static final class SeedingDisabledException extends RuntimeException {
+        SeedingDisabledException() {
+            super("UK job seeding is disabled (app.seed.uk-jobs.enabled=false)");
+        }
+    }
+
+    /**
+     * Inserts the real-employer postings, sources and companies. The configuration flag is
+     * checked HERE, not only by {@link #onStartup()}, so that every caller is bound by it,
+     * including {@code POST /api/v1/jobs/seed-uk}. Before this check existed the on-demand
+     * endpoint seeded even when the flag was off.
+     *
+     * @throws SeedingDisabledException when {@code app.seed.uk-jobs.enabled} is false
+     */
     @Transactional
     public int seedRealUkJobs() {
+        if (!seedEnabled) {
+            throw new SeedingDisabledException();
+        }
         int inserted = 0;
 
         // 1. Ensure Companies Exist
