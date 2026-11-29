@@ -1372,6 +1372,13 @@ public class AutomationController {
         if (!kind.equals("cv") && !kind.equals("cover-letter") && !kind.equals("cover-letter-pdf")) {
             return ResponseEntity.badRequest().body(Map.of("error", "unknown artifact kind"));
         }
+        // Stage 3I Phase 9.2: only the exact version (and kind) pinned in this plan's package is served. Before,
+        // any version bound to the same application could be fetched (an older CV, an unapproved draft letter).
+        if (!versionId.toString().equals(pinnedArtifactVersion(plan, profileId, jobId, kind))) {
+            return ResponseEntity.status(404).body(Map.of(
+                    "error", "the requested artifact version is not the one pinned in this plan's package",
+                    "code", "ARTIFACT_VERSION_NOT_PINNED"));
+        }
         ExecutionPackageService.ArtifactBytes bytes;
         try {
             bytes = executionPackages.artifactBytes(id, profileId, plan.applicationId(), jobId, kind, versionId);
@@ -1388,6 +1395,38 @@ public class AutomationController {
                 .header("Content-Disposition", "attachment; filename=\"" + bytes.fileName() + "\"")
                 .header("X-Artifact-Sha256", bytes.sha256())
                 .body(bytes.content());
+    }
+
+    /**
+     * Stage 3I Phase 9.2: the version of {@code kind} this plan may download. Every submit-capable plan type
+     * embeds its package in the stored plan; the cover letter must also be requested as the kind its package URL
+     * names (the immutable PDF or the plain-text export). A plan stored without a package (legacy) falls back to
+     * the application's current document selection, which is what its package would be built from. Null means
+     * nothing may be served.
+     */
+    private String pinnedArtifactVersion(AutomationPlanRepository.PlanRow plan, UUID profileId, UUID jobId, String kind) {
+        Map<String, Object> stored = plan.plan() == null ? Map.of() : plan.plan();
+        Map<String, Object> pkg = asObjectMap(stored.get("package"));
+        boolean cv = kind.equals("cv");
+        if (!pkg.isEmpty()) {
+            Map<String, Object> entry = asObjectMap(pkg.get(cv ? "cv" : "coverLetter"));
+            if (entry.isEmpty()) return null;
+            if (!cv && !kind.equals(ExecutionPackageService.coverLetterArtifactKind(entry))) return null;
+            Object version = entry.get("versionId");
+            return version == null ? null : String.valueOf(version);
+        }
+        if (documentSelector == null) return null;
+        ApplyDocumentSelector.DocumentSelection selection;
+        try {
+            selection = documentSelector.select(profileId, jobId, plan.applicationId());
+        } catch (RuntimeException e) {
+            return null;
+        }
+        if (cv) return selection.cv() == null ? null : selection.cv().versionId().toString();
+        var letter = selection.coverLetter();
+        if (letter == null) return null;
+        if (kind.equals("cover-letter-pdf") && !letter.pdfStored()) return null;
+        return letter.versionId().toString();
     }
 
     @PostMapping("/plans/recover-stale")

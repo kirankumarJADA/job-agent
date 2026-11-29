@@ -18,6 +18,7 @@ import {
 } from './universal_form.js';
 import { executeAndVerifyUniversalSubmit, identityValuesOf, UniversalSubmitCategory } from './universal_confirmation.js';
 import { startEgressProxy } from './egress_proxy.js';
+import { installUploadRedirectSentinel, SentinelMode } from './upload_redirect_sentinel.js';
 import { assertArtifactAcceptable, ArtifactPolicyError, MAX_UNIVERSAL_UPLOAD_BYTES } from './artifact_policy.js';
 import { SessionVault } from './session_vault.js';
 
@@ -279,14 +280,32 @@ export class BrowserWorker {
       storageState: savedSession,
     });
     this.lastUniversalNavGuard = null;
+    let uploadSentinel = null;
     if (plan.planType === 'UNIVERSAL') {
       // Context-level guard: covers popups, new tabs and frames from their
-      // first request, and WebSocket handshakes (routeWebSocket).
+      // first request, and WebSocket handshakes (routeWebSocket). It installs its own STRICT_ORIGIN upload
+      // redirect sentinel and refuses native uploads on any page where that sentinel is not active.
       this.lastUniversalNavGuard = await installUniversalNavigationGuard(context, plan.targetUrl, {
         allowLocalTestHosts: Boolean(plan.package?.allowLocalTestHosts),
       });
+    } else {
+      // Stage 3I Phase 9.2: dedicated ATS plans run without the navigation guard, so Chromium sends and
+      // redirects everything natively. Refuse any 307/308 that would re-send a request body (a CV or cover
+      // letter upload) to another origin; 301/302/303 drop the body and are left to the ATS flow.
+      uploadSentinel = installUploadRedirectSentinel(context, plan.targetUrl, {
+        mode: SentinelMode.NO_BODY_FORWARDING,
+        onBlocked: (d) => this.#emit(plan, { type: 'UPLOAD_REDIRECT_BLOCKED', reason: d.reason, target: sanitizeUrl(d.next || '') }),
+      });
     }
     const page = await context.newPage();
+    // Fail closed when a real Chromium context could not arm the sentinel for the page that will upload.
+    // (Contexts without CDP at all are only test doubles; they have no network to redirect.)
+    if (uploadSentinel?.supported && !(await uploadSentinel.ready(page))) {
+      await context.close().catch(() => {});
+      await browser.close().catch(() => {});
+      await egress.close().catch(() => {});
+      throw new HardStopError('UPLOAD_REDIRECT_GUARD_UNAVAILABLE');
+    }
     if (plan.planType === 'UNIVERSAL') {
       // Automation never needs a second page: popups and new tabs are closed and recorded.
       closeUnexpectedPages(context, page,

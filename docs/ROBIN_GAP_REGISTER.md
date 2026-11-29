@@ -6,6 +6,36 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Stage 3I Phase 9.2 Secure Native Upload Redirects (2026-11-29) — **UPLOAD-REDIRECT LEAK FIXED & PROVEN; ARTIFACT VERSION PINNING FIXED; RAW-BLOB SUPPORTED; EXTERNAL VALIDATION STILL `NO-GO`**
+
+**Evidence:** `docs/STAGE_3I_PHASE_9_CONTROLLED_EXTERNAL_VALIDATION_READINESS.md` §14 (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`).
+
+- **P1 FOUND & FIXED — documents could be forwarded off the employer's site by an upload redirect:**
+  - **Measured first:** a natively sent upload answered by 307/308 delivered the whole document to another origin,
+    because Playwright never routes the redirect.
+  - **Fix:** the upload redirect sentinel (`upload_redirect_sentinel.js`) intercepts every response at the Response
+    stage over CDP and judges each redirect hop before Chromium follows it.
+    - UNIVERSAL plans (`STRICT_ORIGIN`): no 3xx off the employer origin.
+    - Dedicated ATS plans (`NO_BODY_FORWARDING`): no 307/308 that changes origin.
+  - **Fail-closed rules:** native uploads are refused without an armed sentinel, and raw document bodies are pinned to
+    the employer origin at every hop.
+  - **Proof:** `upload_fidelity.test.js`, 16 tests, real Chromium, three origins. Every redirect scenario (307, 308,
+    302, 303, a form navigation, the A→B→C and A→A→B chains, metadata and private addresses) sends B and C zero bytes;
+    native and raw-Blob uploads stay byte-identical. A control proves the leak without the sentinel; the mutation check
+    fails all 8 redirect tests.
+- **P2 FOUND & FIXED — the artifact endpoint did not enforce the package-pinned version:** an older CV or an
+  unapproved draft letter for the same application could be served. It now serves only the pinned version and kind
+  (404 `ARTIFACT_VERSION_NOT_PINNED`). Covered by `CrossProcessAutonomousApplyE2EIT#phase92_…`, with a mutation check.
+- **Raw-Blob uploads:** supported (the body is exposed in full and replayed byte for byte), now origin-pinned, and
+  tested.
+- **Residuals:**
+  - P2 — dedicated-ATS uploads from cross-origin iframes or workers are outside the sentinel's CDP session;
+  - dedicated-ATS 302/303 cross-origin redirects are allowed (the body is dropped);
+  - non-document bodies are unchanged;
+  - local fixture proof only.
+
+---
+
 ## P1 — Stage 3I Phase 9.1 PDF Cover-Letter Selection → Upload Proof (2026-11-29) — **GAP #5 CLOSED LOCALLY; 2 P1 DEFECTS FOUND & FIXED; EXTERNAL VALIDATION STILL `NO-GO`**
 
 **Evidence:** `docs/STAGE_3I_PHASE_9_CONTROLLED_EXTERNAL_VALIDATION_READINESS.md` §13 (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`).

@@ -448,10 +448,10 @@ else. Replayable bodies (JSON, URL-encoded, multipart without files) keep the ma
 
 1. **Redirects on uploads.** A same-origin upload request is no longer redirect-walked by the guard. A 307/308 from the
    employer's own upload endpoint to another **public** origin would be followed by Chromium. Private, loopback and
-   metadata destinations stay blocked by the egress proxy. The employer page could already send its own files to a
-   public origin through script, so this adds no capability beyond what that page has.
-2. **Raw-Blob uploads.** Uploads sent as a raw Blob body (not multipart, e.g. a presigned `PUT`) are not detected, and
-   may still be affected. They are untested.
+   metadata destinations stay blocked by the egress proxy. **Resolved in Phase 9.2 (§14):** measured with real
+   Chromium, the second origin did receive the full document. That is now prevented and proven.
+2. **Raw-Blob uploads.** Uploads sent as a raw Blob body (not multipart, e.g. a presigned `PUT`) were untested.
+   **Resolved in Phase 9.2 (§14):** they are supported byte for byte and are pinned to the employer's origin.
 
 ### 13.5 Test-infrastructure changes (no production behaviour)
 
@@ -511,3 +511,130 @@ else. Replayable bodies (JSON, URL-encoded, multipart without files) keep the ma
 | `cloudflare-email-worker` | **success**. **25 / 25** plus Phase 20 probes **8 / 8** (unchanged code) |
 
 The commit that adds this table is documentation-only. Its own CI run is the final-HEAD check, recorded in the hand-off.
+
+---
+
+## 14. Stage 3I Phase 9.2 — Secure native upload redirects
+
+**Starting HEAD:** `60924587b317c9b3bf557c55ef5af17f94ff79a2` (PR #21 OPEN / DRAFT / unmerged; clean tree). The final
+commits and CI are recorded in §14.8. **External validation remains NO-GO** (§4).
+
+### 14.1 The vulnerability, measured first
+
+With real Chromium and two local origins, an upload sent natively (as the Phase 9.1 guard does) and answered by:
+
+- a **307 or 308** to origin B: **B received the whole 5,183-byte body**;
+- a **302**: B received a body-less GET.
+
+Playwright never called the route handler for those redirects, and the guard saw only the first URL. An egress-proxy
+"upload lock" was rejected as the fix: over HTTPS, Chromium can reuse an already-open tunnel to B, which the proxy
+never sees.
+
+### 14.2 The fix: an upload redirect sentinel (`worker/src/upload_redirect_sentinel.js`)
+
+A dedicated CDP session per page enables `Fetch` interception at the **Response stage**. Every response is paused
+before Chromium acts on a redirect, so each hop of a body-bearing request's redirect chain is judged before it is
+followed: over HTTPS, on reused connections, and for every subsequent hop. The body is never read, replayed or
+reconstructed. A refused hop is failed with `BlockedByClient`, so the next origin receives nothing.
+
+| Mode | Used for | Rule |
+|---|---|---|
+| `STRICT_ORIGIN` | UNIVERSAL plans (inside `installUniversalNavigationGuard`) | A body-bearing request may be redirected only within the authorised employer origin (the plan's target URL); **any** 3xx to another origin is refused (`UPLOAD_REDIRECT_CROSS_ORIGIN`). Missing or unparseable origin or `Location`: refused |
+| `NO_BODY_FORWARDING` | dedicated ATS plans, which run without the guard (`browser_worker.js`) | A **307/308** (which re-sends the body) may not change origin (`UPLOAD_REDIRECT_BODY_FORWARDING`). 301/302/303 drop the body, so ATS confirmation redirects are unaffected |
+
+The guard now handles the three upload shapes like this:
+
+| Upload | Original request | Redirects |
+|---|---|---|
+| Multipart with files | Employer origin only (`CROSS_ORIGIN_FILE_UPLOAD`); sent natively **only on a page whose sentinel is active**, otherwise refused (`UPLOAD_REDIRECT_GUARD_UNAVAILABLE`, including worker requests with no page) | Every hop judged by the sentinel |
+| Raw document body (a File or Blob as the whole body, e.g. `PUT`; any non-textual content type) | Employer origin only (`CROSS_ORIGIN_FILE_UPLOAD`); Chromium exposes these bodies in full, so the existing replay path sends them byte for byte | Every hop of the manual redirect walk is pinned to the employer origin (`UPLOAD_REDIRECT_CROSS_ORIGIN`) |
+| JSON, URL-encoded, text, multipart without files | Unchanged | Unchanged (the existing per-hop policy) |
+
+Dedicated-ATS plans fail closed (`UPLOAD_REDIRECT_GUARD_UNAVAILABLE`) when real Chromium cannot arm the sentinel for
+the page. Contexts without CDP at all exist only as test doubles.
+
+**Chosen same-origin behaviour (scenario E):** a redirect that stays within the employer's origin is followed, and a
+307/308 re-sends the bytes to that same authorised origin. Each further hop is judged again.
+
+### 14.3 Tests (`worker/test/upload_fidelity.test.js`, 16 tests; real Chromium wherever a browser is involved)
+
+Three independent local origins are used. A is the employer; B and C are separate servers that the egress proxy is told
+to **allow**, so they stand in for public hosts that would receive the bytes if a redirect were followed.
+
+| # | Test | Result |
+|---|---|---|
+| A + H | native multipart upload (fetch and native form) to the employer origin | CV and cover letter byte-identical (SHA-256) |
+| B | 307 to B | B receives **no request**; the employer received the upload intact; `UPLOAD_REDIRECT_CROSS_ORIGIN` |
+| C | 308 to B | same |
+| D | 302 and 303 to B, plus a native multipart **form navigation** 307 to B | B receives nothing (not even the body-less GET) |
+| E | same-origin 307 | followed; `/upload2` receives byte-identical CV and cover letter |
+| F | chains A → B → C, and A → A → B | B and C receive nothing; the second hop off the origin is refused |
+| G | 307 to `169.254.169.254`, `10.0.0.1` and `localhost` | refused |
+| raw-Blob | same-origin `PUT` of a File, and the same redirected to B, and sent directly to B | first is byte-identical; the other two refused; B receives nothing |
+| dedicated | `NO_BODY_FORWARDING`: 307 to B refused; 303 to B only a body-less GET | B receives no body |
+| control | the native send without the sentinel, 307 to B | B **does** receive the whole document, proving the harness and the threat are real |
+| I | negative control: `route.fetch` replay loses multipart file bytes | the bytes are lost (the reason native send is needed) |
+| decision | classification, `redirectDecision` (all statuses, both modes, unknown and unparseable origin fail closed), guard routing with and without an armed sentinel | pass |
+
+**Mutation check:** with `redirectDecision` forced to never block, **all 8 redirect tests fail** (B, C, D ×3, F, G,
+dedicated).
+
+### 14.4 Version-binding audit (`artifactBytes`)
+
+**Not fixed before this phase** (verified): `ExecutionPackageService.artifactBytes` checks ownership, application,
+job, kind and the stored checksum, but not that the requested `versionId` is the one the plan's package pins. Any
+version bound to the same application could be served, such as an older CV or an unapproved draft letter.
+
+**Fixed:** `AutomationController.artifact` now serves only the version pinned in the plan's stored package, and for the
+cover letter only in the kind that package's URL names (PDF or text). Every submit-capable plan type embeds its
+package; a legacy plan without one falls back to the application's current document selection. A mismatch returns
+**404 `ARTIFACT_VERSION_NOT_PINNED`**. Ownership, application, candidate, kind and checksum checks run unchanged after
+it.
+
+**Regression test:**
+`CrossProcessAutonomousApplyE2EIT#phase92_theArtifactEndpointServesOnlyTheVersionAndKindPinnedInThePlansPackage`.
+
+- The pinned CV and the pinned cover-letter PDF are served byte for byte.
+- These are each refused with 404:
+  - an older CV version bound to the same application;
+  - the unapproved draft letter;
+  - the pinned letter requested as its text export;
+  - the draft requested as a PDF.
+- **Mutation check:** without the pin check, the older CV is served (`expected: 404 but was: 200`).
+
+### 14.5 Raw-Blob support status
+
+**Supported.** Measured with real Chromium, the guard sees raw File and Blob bodies in full (5,000 of 5,000 bytes for
+both `PUT` and `POST`), so the replay path sends them byte for byte. Phase 9.2 adds the origin pin to the request and to
+every redirect hop, and a real-Chromium fidelity test. No new upload mechanism was added.
+
+### 14.6 Remaining limitations
+
+- **Dedicated-ATS plans (no guard):**
+  - a 302/303 after an upload may move to another origin, but its body is dropped, so no document is forwarded;
+  - uploads made from a cross-origin iframe or from a dedicated worker run outside the page's CDP session and are not
+    covered by the sentinel.
+
+  UNIVERSAL plans are not affected by either: the guard refuses cross-origin frames, a same-origin frame runs in the
+  page's process, and an upload from a worker has no page and is refused.
+- **Non-document bodies.** JSON and other non-document request bodies keep their existing redirect policy (outside this
+  phase's document scope).
+- **Local proof only.** Everything here is proven on local fixtures, not against any real employer portal.
+
+### 14.7 Verification
+
+Local: Windows 11, Docker Desktop 29.0.1, final Phase 9.2 code.
+
+| Suite | Result |
+|---|---|
+| Focused worker: `node --test test/upload_fidelity.test.js` | **16/16** (real Chromium). Mutation (sentinel never blocks): all 8 redirect tests fail |
+| Focused backend: `CrossProcessAutonomousApplyE2EIT#phase9*` | **8/8** (7 Phase 9.1 scenarios plus the version-pin test). Mutation (pin check disabled): the pin test fails |
+| Worker `npm test` | **434 tests: 433 passed, 0 failed, 1 skipped** (the POSIX SIGTERM test, which runs on Linux CI). The dedicated-ATS browser suites (Greenhouse, Ashby, Workday, Lever, Zoho) pass with the `NO_BODY_FORWARDING` sentinel installed |
+| Backend unit (Surefire), `mvn -B clean verify` | **2,160 run, 0 failures, 0 errors, 6 skipped** (Redis diagnostics that need a real Redis) |
+| Backend integration (Failsafe, PostgreSQL 16 Testcontainers) | **522 run, 0 failures, 0 errors, 7 skipped** (external-database and live-provider ITs). `BUILD SUCCESS` in 22:25; 61 `postgres:16` containers. Includes `CrossProcessAutonomousApplyE2EIT` **17/17**, `PreSubmitFenceParityIT` 22/22, `AutomationLifecycleIT` 22/22, `UniversalBrowserE2EIT` 9/9, `ApplyWorkflowIT` 11/11, `AshbyExecutionPlanServiceIT` 7/7, `WorkdayExecutionPlanServiceIT` 6/6 |
+| Frontend, Cloudflare email worker | not re-run: no file in either changed (CI runs them on the pushed commit) |
+| Migrations | `V001`–`V073` unchanged; no `V074` |
+
+### 14.8 Commits and CI
+
+The Phase 9.2 implementation commit and its GitHub Actions run are recorded here by a follow-up documentation commit, because a commit cannot cite its own SHA. CI on the final HEAD is the remaining gate.

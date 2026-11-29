@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalHost, evaluateHostName, EGRESS_BLOCKED_HEADER } from './egress_proxy.js';
+import { installUploadRedirectSentinel, SentinelMode } from './upload_redirect_sentinel.js';
 
 class UniversalHardStopError extends Error {
   constructor(reason, details = {}) {
@@ -215,6 +216,26 @@ export function carriesFileParts(request) {
   return !body || /filename\*?=/i.test(body.toString('latin1'));
 }
 
+// Body types that are form data or text, never a document upload (they keep the existing replay path).
+const TEXTUAL_BODY_TYPE_RE = /^(text\/|application\/(json|[a-z0-9.+-]*\+json|x-www-form-urlencoded|graphql|xml|[a-z0-9.+-]*\+xml)(;|\s|$))/;
+
+/**
+ * Stage 3I Phase 9.2: true when a request sends a raw document body (a File/Blob as the whole body, e.g.
+ * `fetch(url, { method: 'PUT', body: file })`). Chromium exposes such bodies in full, so they are replayed
+ * byte for byte by the manual path, but they are candidate documents: they are pinned to the employer's origin
+ * for the original request and for every redirect hop, like multipart uploads.
+ */
+export function carriesRawDocument(request) {
+  if (BODYLESS_UPLOAD_METHODS.has(String(request.method?.() ?? 'GET').toUpperCase())) return false;
+  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase().trim();
+  if (contentType.startsWith('multipart/form-data')) return false;
+  const body = request.postDataBuffer();
+  if (!body || body.length === 0) return false;
+  return !TEXTUAL_BODY_TYPE_RE.test(contentType);
+}
+
+const BODYLESS_UPLOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 function sameOrigin(a, b) {
   try {
     return new URL(a).origin === new URL(b).origin;
@@ -240,6 +261,13 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
       });
     }
   };
+
+  // Stage 3I Phase 9.2: native uploads are only allowed on pages whose redirect sentinel is active.
+  const allowedOrigin = new URL(expectedUrl).origin;
+  const sentinel = installUploadRedirectSentinel(page, expectedUrl, {
+    mode: SentinelMode.STRICT_ORIGIN,
+    onBlocked: (d) => recordBlocked(d.next || '', 'upload-redirect', d.reason),
+  });
 
   await page.route('**/*', async (route) => {
     const request = route.request();
@@ -280,9 +308,30 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
     // resolves, validates and pins every destination (loopback, private and metadata stay unreachable); only
     // the manual redirect walk below is not applied to it. A file-bearing request to any other origin is
     // refused outright, so the candidate's documents are never sent anywhere but the employer's own site.
-    if (carriesFileParts(request)) {
-      if (!sameOrigin(reqUrl, expectedUrl)) {
-        recordBlocked(reqUrl, resourceType, 'CROSS_ORIGIN_FILE_UPLOAD');
+    //
+    // Stage 3I Phase 9.2: Playwright never calls this handler for the redirects of a natively sent request,
+    // so a 307/308 could otherwise forward the documents to another origin. A native upload is therefore only
+    // allowed on a page whose upload redirect sentinel is active (upload_redirect_sentinel.js): it judges every
+    // redirect hop at the browser level and refuses any hop off the employer's origin. Without it, refused.
+    // Raw document bodies (a File/Blob as the whole body) are exposed in full and keep the manual path below,
+    // with the same origin pin applied to the request and to every redirect hop.
+    const fileParts = carriesFileParts(request);
+    const rawDocument = !fileParts && carriesRawDocument(request);
+    if ((fileParts || rawDocument) && !sameOrigin(reqUrl, expectedUrl)) {
+      recordBlocked(reqUrl, resourceType, 'CROSS_ORIGIN_FILE_UPLOAD');
+      await route.abort('blockedbyclient');
+      return;
+    }
+    if (fileParts) {
+      let ownerPage = null;
+      try {
+        ownerPage = request.frame()?.page?.() ?? null;
+      } catch {
+        ownerPage = null; // worker / service-worker requests have no page and therefore no sentinel
+      }
+      const guarded = ownerPage ? await sentinel.ready(ownerPage) : false;
+      if (!guarded) {
+        recordBlocked(reqUrl, resourceType, 'UPLOAD_REDIRECT_GUARD_UNAVAILABLE');
         await route.abort('blockedbyclient');
         return;
       }
@@ -343,6 +392,12 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
           });
           if (!hopDecision.allowed) {
             recordBlocked(nextUrl, resourceType, `REDIRECT_${hopDecision.reason}`);
+            await route.abort('blockedbyclient');
+            return;
+          }
+          // Stage 3I Phase 9.2: a raw document upload never leaves the employer's origin, at any hop.
+          if (rawDocument && new URL(nextUrl).origin !== allowedOrigin) {
+            recordBlocked(nextUrl, resourceType, 'UPLOAD_REDIRECT_CROSS_ORIGIN');
             await route.abort('blockedbyclient');
             return;
           }

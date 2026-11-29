@@ -1171,6 +1171,48 @@ class CrossProcessAutonomousApplyE2EIT {
                 Integer.class, app.appId())).isEqualTo(1);
     }
 
+    // ── Stage 3I Phase 9.2: the artifact endpoint serves only the version pinned in the plan's package ──
+
+    @Test
+    void phase92_theArtifactEndpointServesOnlyTheVersionAndKindPinnedInThePlansPackage() throws Exception {
+        SeededApp app = seedEligibleApplication("p92-pin", fixtureA.origin + "/careers/apply?role=p92-pin", true);
+        StoredLetter letter = approvedCoverLetterThroughService(app); // v2: approved, PDF; v1: an unapproved draft
+        UUID draftV1 = jdbc.queryForObject("select id from cover_letters where application_id = ? and version = 1",
+                UUID.class, app.appId());
+        // An older CV version bound to the same application, owner and job (immutable, with its own PDF).
+        byte[] olderPdf = "%PDF-1.4\n% an older CV version\n%%EOF\n".getBytes(StandardCharsets.UTF_8);
+        UUID olderFile = UuidV7.generate();
+        UUID olderCv = UuidV7.generate();
+        jdbc.update("insert into files(id, object_key, sha256, content_type, byte_size, purpose, content) values(?,?,?,?,?,?,?)",
+                olderFile, "cv/" + olderCv + ".pdf", sha256Hex(olderPdf), "application/pdf", (long) olderPdf.length, "TAILORED_CV", olderPdf);
+        jdbc.update("""
+                insert into cv_versions (id, job_id, application_id, profile_id, kind, title, body_markdown,
+                                         claims_validation, approved, profile_revision, profile_snapshot_hash,
+                                         content_sha256, immutable, pdf_file_id, created_at)
+                values (?, ?, ?, ?, 'TAILORED', 'Older CV', 'Older CV text', '{}', false, 1, 'snap', ?, true, ?, now() - interval '1 day')
+                """, olderCv, app.jobId(), app.appId(), devProfileId, sha256Hex(olderPdf), olderFile);
+        UUID planId = createPackage(app.appId());
+        String base = "/api/v1/automation/plans/" + planId + "/artifacts/";
+
+        // The pinned versions, in their pinned kinds, are served byte for byte.
+        HttpResponse<byte[]> cv = workerGetBytes(base + "cv?versionId=" + app.cvVersionId());
+        assertThat(cv.statusCode()).isEqualTo(200);
+        assertThat(sha256Hex(cv.body())).isEqualTo(app.cvSha());
+        HttpResponse<byte[]> pdf = workerGetBytes(base + "cover-letter-pdf?versionId=" + letter.letterId());
+        assertThat(pdf.statusCode()).isEqualTo(200);
+        assertThat(pdf.body()).isEqualTo(letter.bytes());
+
+        // Everything else bound to the same application is refused: an older CV, the unapproved draft letter, the
+        // pinned letter in the wrong kind (its text export), and the draft as a PDF.
+        for (String other : List.of("cv?versionId=" + olderCv, "cover-letter?versionId=" + draftV1,
+                "cover-letter?versionId=" + letter.letterId(), "cover-letter-pdf?versionId=" + draftV1)) {
+            HttpResponse<byte[]> refused = workerGetBytes(base + other);
+            assertThat(refused.statusCode()).as(other).isEqualTo(404);
+            assertThat(new String(refused.body(), StandardCharsets.UTF_8)).as(other).contains("ARTIFACT_VERSION_NOT_PINNED");
+        }
+        retirePlan(planId);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private record SeededApp(UUID jobId, UUID appId, UUID cvVersionId, String cvSha) {}
