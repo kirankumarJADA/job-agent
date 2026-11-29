@@ -1,0 +1,45 @@
+-- Robin Stage 3G — STAGING DATABASE seed for the first controlled journey (recommended D1 option (a)).
+--
+-- TEMPLATE ONLY. Run by the operator, against the STAGING database only (the one whose URL
+-- fingerprint is in the authorisation record), inside the authorised window, after Flyway has
+-- migrated it. Every <...> is a placeholder; the script aborts if one is left in place.
+-- Never run against production. Record the time it ran and its row counts in the run log.
+-- Passwords never appear here: only Argon2id hashes generated on the operator's machine.
+
+begin;
+
+do $$
+begin
+  if current_database() !~ 'staging' then
+    raise exception 'refusing: database name does not contain "staging"';
+  end if;
+end $$;
+
+-- 1. No real-board polling, second layer beside APP_DISCOVERY_SCHEDULER_ENABLED=false.
+--    Disables every source the migrations seeded (V002, V028, V044, V045, V048).
+update job_sources set enabled = false, schedule_cron = '' where enabled = true;
+
+-- 2. D1 (a): register the authorised synthetic fixture as one discovery source.
+--    COMPANY_SITE is not a scheduler kind, so it is only ever used by the operator's ingest call.
+insert into job_sources (id, kind, org_identifier, display_name, capabilities, policy, enabled)
+values ('<new uuid for the fixture source>', 'COMPANY_SITE', 'robin-stage3g-fixture',
+        'Robin Stage 3G synthetic fixture (<record.hostname>)', '{}'::jsonb, 'DISCOVERY_ONLY', true);
+
+-- 3. Two password accounts: the operator (ingest only) and the synthetic candidate.
+--    Password accounts cannot be created through the API (registration is Firebase-only), and the
+--    migration-seeded dev@example.local has a placeholder hash that matches no password.
+insert into users (id, email, password_hash, display_name, role)
+values ('<new uuid>', '<operator email, also in ROBIN_OPERATOR_EMAILS>', '<argon2id hash>', 'Stage 3G Operator', 'OPERATOR');
+insert into users (id, email, password_hash, display_name)
+values ('<new uuid>', '<synthetic candidate email on a domain the operator controls>', '<argon2id hash>',
+        '<synthetic candidate display name>');
+
+do $$
+begin
+  if exists (select 1 from job_sources where display_name like '%<%' or org_identifier like '%<%')
+     or exists (select 1 from users where email like '%<%' or password_hash like '%<%') then
+    raise exception 'refusing: a template placeholder was left in place';
+  end if;
+end $$;
+
+commit;

@@ -71,6 +71,12 @@ export function validateStagingConfig(env, record, { productionSecretFingerprint
     if (denyList.includes(fingerprint(sessionKey))) violations.push('ROBIN_WORKER_SESSION_KEY_REUSES_A_PRODUCTION_SECRET');
   }
 
+  // Stage 3G execution package: migration V028 seeds an ENABLED public Greenhouse board on a 15-minute cron, and
+  // app.discovery.scheduler-enabled defaults to true. A fresh staging backend would therefore poll a real
+  // employer's board and feed real postings into the same pipeline the test turns standing auto-apply on for.
+  // Only an explicit "false" is accepted (Spring resolves APP_DISCOVERY_SCHEDULER_ENABLED for that property).
+  if (env.APP_DISCOVERY_SCHEDULER_ENABLED !== 'false') violations.push('DISCOVERY_SCHEDULER_NOT_DISABLED');
+
   // The worker egress proxy has no off switch; any of these would indicate an attempt to bypass it.
   for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'PLAYWRIGHT_DISABLE_FORCED_CHROMIUM_PROXIED_LOOPBACK']) {
     if (env[name]) violations.push(`${name}_SET_ON_WORKER`);

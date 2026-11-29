@@ -6,6 +6,24 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Stage 3G Execution Package (2026-11-29) — **OPERATOR INPUTS DEFINED; ONE STAGING-CONTRACT GAP FIXED; EXTERNAL VALIDATION STILL `NO-GO`**
+
+**Evidence:** `docs/STAGE_3G_EXECUTION_PACKAGE.md` (`integration/wave-3`, baseline `75f6f86`, PR `#21` `OPEN` / `DRAFT`).
+
+- **Operator items:** 10 of the 12 checklist items are needed for the first journey. Items 7 (portal account) and 8
+  (mailbox) are not. None exists yet. Each item now has a named owner and a template where one applies.
+- **P1 FOUND & FIXED (staging contract):** migration V028 seeds an enabled public Greenhouse board on a 15-minute cron,
+  and the discovery scheduler is on by default. A staging backend would therefore have polled a real employer's board
+  into the pipeline where the journey enables standing auto-apply. `staging_config.js` now requires
+  `APP_DISCOVERY_SCHEDULER_ENABLED=false` (`DISCOVERY_SCHEDULER_NOT_DISABLED`), with a test and a mutation check.
+- **Decisions:** D1 → operator SQL source row (recommended); D2 → defer, Track stays `Unverified`; D3 → exact host only.
+  Two new sign-offs: P1 (no language-model key on staging) and P2 (build the scenario driver locally before
+  authorisation). All five await a human.
+- **Journey:** four synthetic vacancies on the fixture and at most two submissions (scenario rows 8, 9, 13, 15).
+- **Still open:** the staging scenario driver (proven missing; gated on D1 and P2); every external step.
+
+---
+
 ## P1 — Stage 3I Phase 9.4 Dedicated ATS Upload Boundary Hardening (2026-11-29) — **CLOSED PHASE 9.3 DEDICATED-ATS RESIDUALS; MUTATION-VERIFIED; EXTERNAL VALIDATION STILL `NO-GO`**
 
 **Evidence:** `docs/STAGE_3I_PHASE_9_4_DEDICATED_ATS_UPLOAD_BOUNDARY_HARDENING.md` (`integration/wave-3`, PR `#21` `OPEN` / `DRAFT`, applied above `6764b93f1eca88ccadaa631827010f69607bf53c`).

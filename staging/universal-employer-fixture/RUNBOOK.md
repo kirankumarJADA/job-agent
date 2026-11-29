@@ -55,6 +55,7 @@ APP_SANDBOX_ALLOWED_DOMAINS=<record.hostname>            # exactly one host
 APP_SANDBOX_ALLOWED_PATH_PREFIXES=<record.pathPrefix>    # exactly one prefix
 APP_SANDBOX_ALLOW_LOCAL_TEST_HOSTS=false
 APP_SANDBOX_REQUIRE_HTTPS=true
+APP_DISCOVERY_SCHEDULER_ENABLED=false                    # V028 seeds an enabled public board; never poll it
 SPRING_DATASOURCE_URL=<staging database only>            # fingerprint recorded in the authorisation record
 APP_SECRETS_KEY=<new, staging-only>                      # never a production key
 WORKER_EVENT_TOKEN=<new, staging-only>
