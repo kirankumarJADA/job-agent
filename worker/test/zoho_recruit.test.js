@@ -265,8 +265,9 @@ test('a phone value the live form rejects as invalid is reported as a gap, never
 test('a résumé is uploaded only once its artifact correlation, type and checksum all verify', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zoho-resume-upload-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'exact-cv-bytes');
-  const digest = hash('exact-cv-bytes');
+  const cvBytes = '%PDF-1.4\nexact-cv-bytes\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
+  const digest = hash(cvBytes);
   const html = `<!doctype html><html><body>
     ${FIELD('First Name *', { input: '<input type="text">' })}
     ${FIELD('Resume *', { input: '<input type="file" accept="application/pdf,.pdf,.doc,.docx">' })}
@@ -306,8 +307,9 @@ test('résumé upload is skipped, honestly, when no reviewed artifact is availab
 test('résumé upload is refused when the field does not accept PDFs', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zoho-resume-wrong-type-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'exact-cv-bytes');
-  const digest = hash('exact-cv-bytes');
+  const cvBytes = '%PDF-1.4\nexact-cv-bytes\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
+  const digest = hash(cvBytes);
   const html = `<!doctype html><html><body>
     ${FIELD('First Name *', { input: '<input type="text">' })}
     ${FIELD('Resume *', { input: '<input type="file" accept="image/png,image/jpeg">' })}
@@ -347,8 +349,9 @@ test('résumé upload is refused when the file no longer matches its reviewed ch
 test('résumé upload hard-stops on a cross-application artifact correlation mismatch', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zoho-resume-wrong-app-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'exact-cv-bytes');
-  const digest = hash('exact-cv-bytes');
+  const cvBytes = '%PDF-1.4\nexact-cv-bytes\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
+  const digest = hash(cvBytes);
   const html = `<!doctype html><html><body>
     ${FIELD('First Name *', { input: '<input type="text">' })}
     ${FIELD('Resume *', { input: '<input type="file">' })}
@@ -483,7 +486,8 @@ test('cover letter upload hard-stops on a cross-application artifact correlation
 test('both résumé and cover letter upload independently in the same run', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'zoho-both-uploads-'));
   const cvFile = path.join(root, 'cv.pdf');
-  fs.writeFileSync(cvFile, 'exact-cv-bytes');
+  const cvBytes = '%PDF-1.4\nexact-cv-bytes\n%%EOF\n';
+  fs.writeFileSync(cvFile, cvBytes);
   const clFile = path.join(root, 'cover-letter.txt');
   fs.writeFileSync(clFile, 'exact-cover-letter-bytes');
   const html = `<!doctype html><html><body>
@@ -494,7 +498,7 @@ test('both résumé and cover letter upload independently in the same run', asyn
   const plan = zohoPlan(root, {
     extraSteps: [applyStep({ firstName: 'Ada' })],
     pkg: {
-      cv: { path: cvFile, versionId: 'cv-v1', sha256: hash('exact-cv-bytes'), jobId: 'job-1', applicationId: 'app-1' },
+      cv: { path: cvFile, versionId: 'cv-v1', sha256: hash(cvBytes), jobId: 'job-1', applicationId: 'app-1' },
       coverLetter: { path: clFile, versionId: 'cl-v1', sha256: hash('exact-cover-letter-bytes'), jobId: 'job-1', applicationId: 'app-1' },
     },
   });

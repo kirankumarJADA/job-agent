@@ -7,6 +7,7 @@
  *   renamed or corrupted file is rejected before it is ever attached.
  * - File names used on disk are reduced to a safe basename.
  */
+import fs from 'node:fs';
 import path from 'node:path';
 
 export const MAX_UNIVERSAL_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -96,4 +97,161 @@ export function safeArtifactFileName(raw, fallback = 'document') {
   const base = path.basename(String(raw ?? '').replace(/\\/g, '/'));
   const cleaned = base.replace(/[\u0000-\u001f\u007f<>:"/\\|?*]/g, '_').replace(/^\.+/, '').slice(0, 120);
   return cleaned && cleaned !== '.' && cleaned !== '..' ? cleaned : fallback;
+}
+
+// Body types that are form data or text, never an opaque binary blob; protected documents and
+// binary signatures are still caught regardless of Content-Type.
+const TEXTUAL_BODY_TYPE_RE = /^(text\/|application\/(json|[a-z0-9.+-]*\+json|x-www-form-urlencoded|graphql|xml|[a-z0-9.+-]*\+xml)(;|\s|$))/;
+const BODYLESS_UPLOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function headerValue(headers, name) {
+  if (!headers || typeof headers !== 'object') return '';
+  const target = name.toLowerCase();
+  if (Array.isArray(headers)) {
+    const match = headers.find((h) => String(h?.name ?? '').toLowerCase() === target);
+    return String(match?.value ?? '');
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    if (String(k).toLowerCase() === target) return String(v ?? '');
+  }
+  return '';
+}
+
+export function collectProtectedDocumentsFromPackage(pkg, artifactDir = null) {
+  if (!pkg || typeof pkg !== 'object') return [];
+  const candidates = [pkg.cv, pkg.coverLetter, pkg.coverLetterPdf].filter((a) => a?.path);
+  const docs = [];
+  for (const artifact of candidates) {
+    try {
+      const resolved = path.resolve(artifact.path);
+      if (artifactDir && !isPathWithinRoot(resolved, artifactDir)) continue;
+      if (!fs.existsSync(resolved)) continue;
+      const bytes = fs.readFileSync(resolved);
+      if (bytes.length > 0 && bytes.length <= MAX_UNIVERSAL_UPLOAD_BYTES) {
+        docs.push(bytes);
+      }
+    } catch {
+      // Missing or unreadable optional fixture
+    }
+  }
+  return docs;
+}
+
+export function normalizeDocumentMatchers(protectedDocuments = []) {
+  const list = Array.isArray(protectedDocuments) ? protectedDocuments : [...(protectedDocuments ?? [])];
+  const matchers = [];
+  for (const item of list) {
+    if (item && Buffer.isBuffer(item.raw) && typeof item.text === 'string') {
+      matchers.push(item);
+      continue;
+    }
+    const raw = Buffer.isBuffer(item)
+      ? item
+      : (typeof item === 'string' ? Buffer.from(item, 'utf8')
+        : (item && Buffer.isBuffer(item.bytes) ? item.bytes : null));
+    if (!raw || raw.length === 0) continue;
+    const text = !raw.includes(0) ? raw.toString('utf8').replace(/\r\n/g, '\n').trim() : '';
+    const jsonEscaped = text.length >= 16 ? JSON.stringify(text).slice(1, -1) : '';
+    const b64 = raw.length >= 16 ? raw.toString('base64') : '';
+    matchers.push({ raw, text, jsonEscaped, b64 });
+  }
+  return matchers;
+}
+
+export function matchesProtectedDocument(body, matchers = []) {
+  if (!body || !matchers || matchers.length === 0) return false;
+  let bodyText = null;
+  let normalizedText = null;
+  for (const m of matchers) {
+    if (body.equals(m.raw)) return true;
+    if (m.raw.length >= 16 && body.includes(m.raw)) return true;
+    if (m.b64 || m.text.length >= 16) {
+      if (bodyText === null) {
+        bodyText = body.toString('utf8');
+        normalizedText = bodyText.replace(/\r\n/g, '\n');
+      }
+      if (m.text.length >= 16 && normalizedText.includes(m.text)) return true;
+      if (m.jsonEscaped && bodyText.includes(m.jsonEscaped)) return true;
+      if (m.b64 && bodyText.includes(m.b64)) return true;
+    }
+  }
+  return false;
+}
+
+export function carriesFilePartsFromHeadersAndBody(headers, body, { hasOpaqueBody = false } = {}) {
+  const contentType = headerValue(headers, 'content-type').toLowerCase().trim();
+  if (!contentType.startsWith('multipart/form-data')) return false;
+  return hasOpaqueBody || !body || body.length === 0 || /filename\*?=/i.test(body.toString('latin1'));
+}
+
+export function carriesRawDocumentFromHeadersAndBody({
+  method = 'GET',
+  headers = {},
+  body = null,
+  hasOpaqueBody = false,
+  hasPostData = false,
+  protectedDocuments = [],
+} = {}) {
+  if (BODYLESS_UPLOAD_METHODS.has(String(method ?? 'GET').toUpperCase())) return false;
+  const contentType = headerValue(headers, 'content-type').toLowerCase().trim();
+  if (contentType.startsWith('multipart/form-data')) return false;
+  if (hasOpaqueBody || (hasPostData && (!body || body.length === 0))) {
+    return !TEXTUAL_BODY_TYPE_RE.test(contentType);
+  }
+  if (!body || body.length === 0) return false;
+  if (hasBinaryDocumentSignature(body)) return true;
+  if (matchesProtectedDocument(body, normalizeDocumentMatchers(protectedDocuments))) return true;
+  return !TEXTUAL_BODY_TYPE_RE.test(contentType);
+}
+
+/**
+ * Shared Stage 3I Phase 9.4 document-upload classifier used by both UNIVERSAL
+ * navigation guard and dedicated-ATS upload protection. Catches multipart file
+ * parts, opaque/unreadable file bodies, binary signatures (ignoring spoofed MIME),
+ * and protected document payloads (including in multipart text fields or URL-encoded forms).
+ */
+export function classifyDocumentUploadRequest({
+  method = 'GET',
+  headers = {},
+  body = null,
+  hasOpaqueBody = false,
+  hasPostData = false,
+  protectedDocuments = [],
+} = {}) {
+  if (BODYLESS_UPLOAD_METHODS.has(String(method ?? 'GET').toUpperCase())) {
+    return { isUpload: false, fileParts: false, rawDocument: false };
+  }
+  const matchers = normalizeDocumentMatchers(protectedDocuments);
+  const fileParts = carriesFilePartsFromHeadersAndBody(headers, body, { hasOpaqueBody });
+  if (fileParts) return { isUpload: true, fileParts: true, rawDocument: false };
+
+  const contentType = headerValue(headers, 'content-type').toLowerCase().trim();
+  if (contentType.startsWith('multipart/form-data')) {
+    if (body && matchers.length > 0 && matchesProtectedDocument(body, matchers)) {
+      return { isUpload: true, fileParts: false, rawDocument: true };
+    }
+    return { isUpload: false, fileParts: false, rawDocument: false };
+  }
+
+  if (hasOpaqueBody || (hasPostData && (!body || body.length === 0))) {
+    return { isUpload: true, fileParts: false, rawDocument: true };
+  }
+
+  if (carriesRawDocumentFromHeadersAndBody({ method, headers, body, hasOpaqueBody, hasPostData, protectedDocuments: matchers })) {
+    return { isUpload: true, fileParts: false, rawDocument: true };
+  }
+
+  if (contentType.startsWith('application/x-www-form-urlencoded') && body && body.length > 0 && matchers.length > 0) {
+    try {
+      const params = new URLSearchParams(body.toString('utf8'));
+      for (const [, val] of params.entries()) {
+        if (matchesProtectedDocument(Buffer.from(val, 'utf8'), matchers)) {
+          return { isUpload: true, fileParts: false, rawDocument: true };
+        }
+      }
+    } catch {
+      // Ignore malformed form-urlencoded values beyond raw body check above
+    }
+  }
+  return { isUpload: false, fileParts: false, rawDocument: false };
 }

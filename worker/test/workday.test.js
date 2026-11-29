@@ -576,7 +576,7 @@ const APPLICATION_FORM_HTML = `<!doctype html><html><body>
 test('WORKDAY_APPLY fills candidate identity fields, attaches CV, and never touches honeypot', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'workday-apply-exec-'));
   const cvPath = path.join(root, 'cv.pdf');
-  fs.writeFileSync(cvPath, 'sample cv pdf content');
+  fs.writeFileSync(cvPath, '%PDF-1.4\nsample cv pdf content\n%%EOF\n');
   const cvSha = crypto.createHash('sha256').update(fs.readFileSync(cvPath)).digest('hex');
 
   const plan = workdayPlan(root, {

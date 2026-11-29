@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import path from 'node:path';
 import { chromium } from '@playwright/test';
-import { StepType, Policy, assertSafeSelector, evaluatePolicy, validatePackage, planFingerprint, greenhousePageIdentityMatches, greenhouseConfirmationPageMatches, zohoRecruitPageIdentityMatches, leverPageIdentityMatches, workdayPageIdentityMatches, ashbyPageIdentityMatches } from './plan.js';
+import { StepType, Policy, assertSafeSelector, evaluatePolicy, validatePackage, planFingerprint, resolveAuthorizedUploadOrigins, greenhousePageIdentityMatches, greenhouseConfirmationPageMatches, zohoRecruitPageIdentityMatches, leverPageIdentityMatches, workdayPageIdentityMatches, ashbyPageIdentityMatches } from './plan.js';
 import { classifySubmissionAttempt, ConfirmationCategory } from './confirmation.js';
 import { planZohoFormActions, ZohoFieldCategory, ZohoDocumentUploadState } from './zoho_recruit.js';
 import { planLeverFormActions, LeverFieldAction } from './lever.js';
@@ -257,6 +257,16 @@ export class BrowserWorker {
       validatePackage(plan.package);
     }
     if (plan.planType === 'GREENHOUSE') this.#validateGreenhouseArtifacts(plan);
+    let authorizedUploadOrigins = [];
+    try {
+      authorizedUploadOrigins = resolveAuthorizedUploadOrigins(plan, {
+        allowLocalTestHosts: this.localTestNetwork || Boolean(plan.package?.allowLocalTestHosts),
+      });
+    } catch (error) {
+      throw new HardStopError(String(error?.message || 'INVALID_AUTHORIZED_UPLOAD_ORIGIN').split(':')[0], {
+        reason: error?.message ?? 'INVALID_AUTHORIZED_UPLOAD_ORIGIN',
+      });
+    }
     plan.planFingerprint = planFingerprint(plan);
     const state = this.store.begin(plan);
     if (state.status === 'COMPLETED') return { status: 'COMPLETED', recovered: true, state };
@@ -281,6 +291,7 @@ export class BrowserWorker {
       storageState: savedSession,
     });
     this.lastUniversalNavGuard = null;
+    this.lastUploadGuardDiagnostics = null;
     this.activeUploadSentinel = null;
     let uploadSentinel = null;
     if (plan.planType === 'UNIVERSAL') {
@@ -292,12 +303,28 @@ export class BrowserWorker {
         protectedDocuments: collectProtectedDocumentsFromPackage(plan.package, this.artifactDir),
       });
     } else {
-      // Stage 3I Phase 9.2: dedicated ATS plans run without the navigation guard, so Chromium sends and
-      // redirects everything natively. Refuse any 307/308 that would re-send a request body (a CV or cover
-      // letter upload) to another origin; 301/302/303 drop the body and are left to the ATS flow.
-      uploadSentinel = installUploadRedirectSentinel(context, plan.targetUrl, {
+      // Stage 3I Phase 9.2 / 9.4: dedicated ATS plans run without the UNIVERSAL navigation guard,
+      // so the browser-level CDP sentinel blocks both direct cross-origin document uploads targeting
+      // unrecognized origins and 307/308 off-origin body forwarding, while allowing explicitly
+      // authorized ATS upload endpoints and bodyless 301/302/303 confirmation redirects.
+      const blockedUploadRequests = [];
+      this.lastUploadGuardDiagnostics = { allowedOrigins: authorizedUploadOrigins, blockedRequests: blockedUploadRequests };
+      uploadSentinel = installUploadRedirectSentinel(context, plan.targetUrl ?? plan.package?.expectedUrl ?? '', {
         mode: SentinelMode.NO_BODY_FORWARDING,
-        onBlocked: (d) => this.#emit(plan, { type: 'UPLOAD_REDIRECT_BLOCKED', reason: d.reason, target: sanitizeUrl(d.next || '') }),
+        allowedOrigins: authorizedUploadOrigins,
+        blockCrossOriginUploads: true,
+        protectedDocuments: collectProtectedDocumentsFromPackage(plan.package, this.artifactDir),
+        onBlocked: (d) => {
+          const sanitizedTarget = sanitizeUrl(d.next || '');
+          if (blockedUploadRequests.length < 50) {
+            blockedUploadRequests.push({ url: sanitizedTarget, stage: d.stage ?? 'unknown', reason: d.reason });
+          }
+          this.#emit(plan, {
+            type: d.stage === 'request' ? 'UPLOAD_DESTINATION_BLOCKED' : 'UPLOAD_REDIRECT_BLOCKED',
+            reason: d.reason,
+            target: sanitizedTarget,
+          });
+        },
       });
       this.activeUploadSentinel = uploadSentinel;
     }
@@ -729,10 +756,15 @@ export class BrowserWorker {
         if (!fs.existsSync(filePath)) {
           throw new Error(`FILE_NOT_FOUND:${path.basename(String(filePath))}`);
         }
+        const bytes = fs.readFileSync(filePath);
         if (artifact.sha256) {
-          const actual = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+          const actual = crypto.createHash('sha256').update(bytes).digest('hex');
           if (actual !== artifact.sha256) throw new HardStopError('PACKAGE_CHECKSUM_MISMATCH', { stepId: step.id });
         }
+        this.#assertDedicatedArtifactAcceptable(bytes, {
+          contentType: artifact.contentType,
+          fileName: artifact.fileName ?? filePath,
+        }, { stepId: step.id });
         await this.#assertUploadSentinelReady(page);
         await page.locator(p.selector).setInputFiles(filePath);
         break;
@@ -1476,6 +1508,11 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: ZohoDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    this.#assertDedicatedArtifactAcceptable(bytes, {
+      contentType: artifact.contentType,
+      fileName: artifact.fileName ?? artifact.path,
+      maxBytes: config.maxBytes,
+    });
     await this.#assertUploadSentinelReady(page);
     await locator.setInputFiles(artifact.path);
     return { state: ZohoDocumentUploadState.ATTACHED, reason: null, label };
@@ -1627,6 +1664,11 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: AshbyDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    this.#assertDedicatedArtifactAcceptable(bytes, {
+      contentType: artifact.contentType,
+      fileName: artifact.fileName ?? artifact.path,
+      maxBytes: MAX_ASHBY_UPLOAD_BYTES,
+    });
     await this.#assertUploadSentinelReady(page);
     await locator.setInputFiles(artifact.path);
     return { state: AshbyDocumentUploadState.ATTACHED, reason: null, label };
@@ -1901,6 +1943,10 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: 'REJECTED', reason: 'the file no longer matches its reviewed checksum' };
     }
+    this.#assertDedicatedArtifactAcceptable(bytes, {
+      contentType: artifact.contentType,
+      fileName: artifact.fileName ?? artifact.path,
+    });
     assertSafeSelector(selector);
     await this.#assertUploadSentinelReady(page);
     await page.locator(selector).setInputFiles(artifact.path);
@@ -2177,6 +2223,11 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: WorkdayDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    this.#assertDedicatedArtifactAcceptable(bytes, {
+      contentType: artifact.contentType,
+      fileName: artifact.fileName ?? artifact.path,
+      maxBytes: config.maxBytes,
+    });
     await this.#assertUploadSentinelReady(page);
     await locator.first().setInputFiles(artifact.path);
     return { state: WorkdayDocumentUploadState.ATTACHED, reason: null, label };
@@ -2742,6 +2793,10 @@ export class BrowserWorker {
     if (!plan.correlation?.applicationId || !plan.correlation?.jobId || !Array.isArray(plan.steps) || !plan.package) {
       throw new HardStopError('INVALID_UNIVERSAL_PLAN_CORRELATION');
     }
+    if ((plan.package?.authorizedUploadOrigins !== undefined && (!Array.isArray(plan.package.authorizedUploadOrigins) || plan.package.authorizedUploadOrigins.length > 0))
+        || (plan.authorizedUploadOrigins !== undefined && (!Array.isArray(plan.authorizedUploadOrigins) || plan.authorizedUploadOrigins.length > 0))) {
+      throw new HardStopError('INVALID_AUTHORIZED_UPLOAD_ORIGIN');
+    }
     const allowLocalTestHosts = Boolean(plan.package?.allowLocalTestHosts);
     const navigations = plan.steps.filter((step) => step.type === StepType.NAVIGATE);
     const targetUrl = plan.targetUrl ?? navigations[0]?.params?.url;
@@ -2786,15 +2841,10 @@ export class BrowserWorker {
       if (actual !== artifact.sha256) throw new HardStopError('UNIVERSAL_ARTIFACT_CHECKSUM_MISMATCH');
       // Stage 3F (Workstream D): one 10 MiB cap, and the bytes must really be the declared type.
       if (bytes.length > MAX_UNIVERSAL_UPLOAD_BYTES) throw new HardStopError('UNIVERSAL_ARTIFACT_TOO_LARGE');
-      try {
-        assertArtifactAcceptable(bytes, {
-          contentType: artifact.contentType ?? expected.contentType,
-          fileName: artifact.fileName ?? expected.fileName ?? expected.path,
-        });
-      } catch (error) {
-        if (error instanceof ArtifactPolicyError) throw new HardStopError(`UNIVERSAL_${error.reason}`);
-        throw error;
-      }
+      this.#assertDedicatedArtifactAcceptable(bytes, {
+        contentType: artifact.contentType ?? expected.contentType,
+        fileName: artifact.fileName ?? expected.fileName ?? expected.path,
+      }, { prefix: 'UNIVERSAL_' });
       seen.add(artifact.kind);
     }
   }
@@ -3515,8 +3565,14 @@ export class BrowserWorker {
           || !expected.path || !fs.existsSync(expected.path)) {
         throw new HardStopError('GREENHOUSE_ARTIFACT_CORRELATION_MISMATCH');
       }
-      const actual = crypto.createHash('sha256').update(fs.readFileSync(expected.path)).digest('hex');
+      this.#assertArtifactWithinSandbox(expected.path);
+      const bytes = fs.readFileSync(expected.path);
+      const actual = crypto.createHash('sha256').update(bytes).digest('hex');
       if (actual !== artifact.sha256) throw new HardStopError('GREENHOUSE_ARTIFACT_CHECKSUM_MISMATCH');
+      this.#assertDedicatedArtifactAcceptable(bytes, {
+        contentType: artifact.contentType ?? expected.contentType,
+        fileName: artifact.fileName ?? expected.fileName ?? expected.path,
+      }, { prefix: 'GREENHOUSE_' });
       seen.add(artifact.kind);
     }
     for (const step of plan.steps) {
@@ -3557,6 +3613,17 @@ export class BrowserWorker {
   #assertArtifactWithinSandbox(filePath, stepId = null) {
     if (this.artifactDir && filePath && !isPathWithinRoot(filePath, this.artifactDir)) {
       throw new HardStopError('ARTIFACT_PATH_OUTSIDE_SANDBOX_DIR', stepId ? { stepId } : {});
+    }
+  }
+
+  #assertDedicatedArtifactAcceptable(bytes, { contentType = null, fileName = null, maxBytes = MAX_UNIVERSAL_UPLOAD_BYTES } = {}, { stepId = null, prefix = '' } = {}) {
+    try {
+      return assertArtifactAcceptable(bytes, { contentType, fileName, maxBytes });
+    } catch (error) {
+      if (error instanceof ArtifactPolicyError) {
+        throw new HardStopError(`${prefix}${error.reason}`, stepId ? { stepId } : {});
+      }
+      throw error;
     }
   }
 

@@ -468,7 +468,7 @@ export async function sendHeartbeat(planId, { apiCallFn = apiCall, heartbeatUrlV
   await apiCallFn(target.replace('{id}', encodeURIComponent(planId)));
 }
 
-async function downloadArtifact(baseUrl, artifact, destination, { enforceSignature = false } = {}) {
+async function downloadArtifact(baseUrl, artifact, destination, { enforceSignature = true } = {}) {
   const url = new URL(artifact.url, baseUrl);
   if (url.origin !== new URL(baseUrl).origin || !url.pathname.startsWith('/api/v1/automation/plans/')) {
     throw new Error(`ARTIFACT_URL_REJECTED:${artifact.kind}`);
@@ -569,7 +569,7 @@ export async function materializeArtifacts(plan, backendBase) {
     const safeName = path.basename(artifact.fileName ?? '');
     if (!safeName || safeName !== artifact.fileName) throw new Error('UNSAFE_ARTIFACT_FILENAME');
     const destination = path.join(artifactDir, 'package', plan.correlation.applicationId, safeName);
-    await downloadArtifact(backendBase, artifact, destination, { enforceSignature: plan.planType === 'UNIVERSAL' });
+    await downloadArtifact(backendBase, artifact, destination, { enforceSignature: true });
     plan.package[artifact.kind === 'cv' ? 'cv' : 'coverLetter'].path = destination;
   }
 }

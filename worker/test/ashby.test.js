@@ -302,8 +302,9 @@ test('a missing application form is reported as a genuine failure, never fabrica
 test('a reviewed résumé is uploaded only once its artifact correlation, type and checksum all verify', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashby-resume-'));
   const cvPath = path.join(root, 'cv.pdf');
-  fs.writeFileSync(cvPath, 'reviewed cv bytes');
-  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash('reviewed cv bytes'), jobId: 'job-1', applicationId: 'app-1' } };
+  const cvBytes = '%PDF-1.4\nreviewed cv bytes\n%%EOF\n';
+  fs.writeFileSync(cvPath, cvBytes);
+  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash(cvBytes), jobId: 'job-1', applicationId: 'app-1' } };
   const plan = ashbyPlan(root, { extraSteps: [applyStep({ name: 'Ada' })], pkg });
   const instance = routedWorker(root, (route) => route.fulfill({ contentType: 'text/html', body: applicationFormHtml() }));
   const result = await instance.execute(plan);
@@ -315,7 +316,7 @@ test('résumé upload is refused when the file no longer matches its reviewed ch
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashby-resume-bad-checksum-'));
   const cvPath = path.join(root, 'cv.pdf');
   fs.writeFileSync(cvPath, 'tampered bytes');
-  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash('reviewed cv bytes'), jobId: 'job-1', applicationId: 'app-1' } };
+  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash('%PDF-1.4\nreviewed cv bytes\n%%EOF\n'), jobId: 'job-1', applicationId: 'app-1' } };
   const plan = ashbyPlan(root, { extraSteps: [applyStep({ name: 'Ada' })], pkg });
   const instance = routedWorker(root, (route) => route.fulfill({ contentType: 'text/html', body: applicationFormHtml() }));
   const result = await instance.execute(plan);
@@ -326,8 +327,9 @@ test('résumé upload is refused when the file no longer matches its reviewed ch
 test('résumé upload hard-stops on a cross-application artifact correlation mismatch', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ashby-resume-mismatch-'));
   const cvPath = path.join(root, 'cv.pdf');
-  fs.writeFileSync(cvPath, 'bytes');
-  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash('bytes'), jobId: 'WRONG-job', applicationId: 'app-1' } };
+  const cvBytes = '%PDF-1.4\ncross-app bytes\n%%EOF\n';
+  fs.writeFileSync(cvPath, cvBytes);
+  const pkg = { cv: { path: cvPath, versionId: 'v1', sha256: hash(cvBytes), jobId: 'WRONG-job', applicationId: 'app-1' } };
   const plan = ashbyPlan(root, { extraSteps: [applyStep({ name: 'Ada' })], pkg });
   const instance = routedWorker(root, (route) => route.fulfill({ contentType: 'text/html', body: applicationFormHtml() }));
   await assert.rejects(() => instance.execute(plan), (error) => error instanceof HardStopError

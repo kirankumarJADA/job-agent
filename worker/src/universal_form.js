@@ -8,7 +8,17 @@ import {
   extractLocationHeader,
   validateRedirectLocation,
 } from './upload_redirect_sentinel.js';
-import { hasBinaryDocumentSignature, isPathWithinRoot } from './artifact_policy.js';
+import {
+  hasBinaryDocumentSignature,
+  isPathWithinRoot,
+  collectProtectedDocumentsFromPackage,
+  normalizeDocumentMatchers,
+  matchesProtectedDocument,
+  carriesFilePartsFromHeadersAndBody,
+  carriesRawDocumentFromHeadersAndBody,
+} from './artifact_policy.js';
+
+export { collectProtectedDocumentsFromPackage };
 
 class UniversalHardStopError extends Error {
   constructor(reason, details = {}) {
@@ -220,94 +230,24 @@ export function evaluateUniversalResourceRequest({
  * all), i.e. when it cannot be replayed faithfully from the intercepted post data.
  */
 export function carriesFileParts(request) {
-  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase().trim();
-  if (!contentType.startsWith('multipart/form-data')) return false;
-  const body = request.postDataBuffer();
-  return !body || /filename\*?=/i.test(body.toString('latin1'));
+  return carriesFilePartsFromHeadersAndBody(request.headers?.(), request.postDataBuffer?.());
 }
 
-// Body types that are form data or text, never an opaque binary blob; protected documents and
-// binary signatures are still caught regardless of Content-Type.
-const TEXTUAL_BODY_TYPE_RE = /^(text\/|application\/(json|[a-z0-9.+-]*\+json|x-www-form-urlencoded|graphql|xml|[a-z0-9.+-]*\+xml)(;|\s|$))/;
-const BODYLESS_UPLOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 const DISABLE_SHARED_WORKER_SCRIPT = `(() => {
   try { Object.defineProperty(globalThis, 'SharedWorker', { value: undefined, configurable: false, writable: false }); } catch (e) {}
 })();`;
-
-export function collectProtectedDocumentsFromPackage(pkg, artifactDir = null) {
-  if (!pkg || typeof pkg !== 'object') return [];
-  const candidates = [pkg.cv, pkg.coverLetter, pkg.coverLetterPdf].filter((a) => a?.path);
-  const docs = [];
-  for (const artifact of candidates) {
-    try {
-      const resolved = path.resolve(artifact.path);
-      if (artifactDir && !isPathWithinRoot(resolved, artifactDir)) continue;
-      if (!fs.existsSync(resolved)) continue;
-      const bytes = fs.readFileSync(resolved);
-      if (bytes.length > 0 && bytes.length <= 10 * 1024 * 1024) {
-        docs.push(bytes);
-      }
-    } catch {
-      // Missing or unreadable optional fixture
-    }
-  }
-  return docs;
-}
-
-function normalizeDocumentMatchers(protectedDocuments = []) {
-  const list = Array.isArray(protectedDocuments) ? protectedDocuments : [protectedDocuments];
-  const matchers = [];
-  for (const item of list) {
-    if (item && Buffer.isBuffer(item.raw) && typeof item.text === 'string') {
-      matchers.push(item);
-      continue;
-    }
-    const raw = Buffer.isBuffer(item)
-      ? item
-      : (typeof item === 'string' ? Buffer.from(item, 'utf8')
-        : (item && Buffer.isBuffer(item.bytes) ? item.bytes : null));
-    if (!raw || raw.length === 0) continue;
-    const text = !raw.includes(0) ? raw.toString('utf8').replace(/\r\n/g, '\n').trim() : '';
-    const jsonEscaped = text.length >= 16 ? JSON.stringify(text).slice(1, -1) : '';
-    const b64 = raw.length >= 16 ? raw.toString('base64') : '';
-    matchers.push({ raw, text, jsonEscaped, b64 });
-  }
-  return matchers;
-}
-
-function matchesProtectedDocument(body, matchers) {
-  if (!matchers || matchers.length === 0) return false;
-  let bodyText = null;
-  let normalizedText = null;
-  for (const m of matchers) {
-    if (body.equals(m.raw)) return true;
-    if (m.raw.length >= 16 && body.includes(m.raw)) return true;
-    if (m.b64 || m.text.length >= 16) {
-      if (bodyText === null) {
-        bodyText = body.toString('utf8');
-        normalizedText = bodyText.replace(/\r\n/g, '\n');
-      }
-      if (m.text.length >= 16 && normalizedText.includes(m.text)) return true;
-      if (m.jsonEscaped && bodyText.includes(m.jsonEscaped)) return true;
-      if (m.b64 && bodyText.includes(m.b64)) return true;
-    }
-  }
-  return false;
-}
 
 /**
  * Stage 3I Phase 9.2 / 9.3: true when a request carries a document body, whether opaque binary,
  * signature-sniffed (ignoring spoofed Content-Type), or matching materialized CV / cover letter artifacts.
  */
 export function carriesRawDocument(request, protectedDocuments = []) {
-  if (BODYLESS_UPLOAD_METHODS.has(String(request.method?.() ?? 'GET').toUpperCase())) return false;
-  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase().trim();
-  if (contentType.startsWith('multipart/form-data')) return false;
-  const body = request.postDataBuffer();
-  if (!body || body.length === 0) return false;
-  if (hasBinaryDocumentSignature(body)) return true;
-  if (matchesProtectedDocument(body, normalizeDocumentMatchers(protectedDocuments))) return true;
-  return !TEXTUAL_BODY_TYPE_RE.test(contentType);
+  return carriesRawDocumentFromHeadersAndBody({
+    method: request.method?.() ?? 'GET',
+    headers: request.headers?.(),
+    body: request.postDataBuffer?.(),
+    protectedDocuments,
+  });
 }
 
 function sameOrigin(a, b) {

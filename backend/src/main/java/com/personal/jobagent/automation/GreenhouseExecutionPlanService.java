@@ -179,6 +179,7 @@ public class GreenhouseExecutionPlanService {
             workerPlan.put("version", 1);
             workerPlan.put("correlation", Map.of("jobId", jobId.toString(), "applicationId", applicationId.toString()));
             workerPlan.put("targetUrl", targetUrl);
+            workerPlan.put("authorizedUploadOrigins", List.of("https://boards.greenhouse.io", "https://job-boards.greenhouse.io"));
             workerPlan.put("steps", steps.stream().map(step -> Map.of(
                     "id", step.id(), "type", step.type(), "policy", step.policy(), "params", step.params())).toList());
             workerPlan.put("fields", executionPackage.fields());

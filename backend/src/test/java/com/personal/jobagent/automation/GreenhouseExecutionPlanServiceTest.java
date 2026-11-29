@@ -71,6 +71,8 @@ class GreenhouseExecutionPlanServiceTest {
         assertThat(steps.get(3)).containsEntry("id", "validate-form");
         assertThat(workerPlan.get("requiredGaps")).isEqualTo(List.of(Map.of(
                 "key", "question_42", "label", "Why this role?", "classification", "REQUIRES_HUMAN", "reason", "user review")));
+        assertThat(workerPlan.get("authorizedUploadOrigins")).isEqualTo(
+                List.of("https://boards.greenhouse.io", "https://job-boards.greenhouse.io"));
     }
 
     @Test
