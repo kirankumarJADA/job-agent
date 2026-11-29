@@ -497,4 +497,17 @@ else. Replayable bodies (JSON, URL-encoded, multipart without files) keep the ma
 
 ### 13.8 Commits and CI
 
-The Phase 9.1 implementation commit and its GitHub Actions run are recorded here by a follow-up documentation commit, because a commit cannot cite its own SHA. CI on the final HEAD is the remaining gate.
+| Item | Value |
+|---|---|
+| Starting HEAD | `73dbf5e3dbc91f3fc6559a90031023f39a827797` |
+| **Phase 9.1 implementation commit** | `2522283b831d2d561a6e38786debdfb965c2882a`: the two fixes, seven E2E scenarios, upload-fidelity tests, fixture options, this section and the gap register |
+| CI on `2522283` | run [46232096234](https://github.com/kirankumarJADA/job-agent/actions/runs/46232096234), `ubuntu-latest`, **completed / success** |
+
+| Job | Result on `2522283` (GitHub Actions) |
+|---|---|
+| `backend` | **success**. Surefire **2,160 run, 0 failures, 0 errors, 6 skipped**; Failsafe **521 run, 0 failures, 0 errors, 7 skipped**; `CrossProcessAutonomousApplyE2EIT` **16/16** (including the 7 Phase 9.1 scenarios); `CoverLetterArtifactKindTest` 2/2; `BUILD SUCCESS` |
+| `worker` | **success**. **422 / 422 passed, 0 failed, 0 skipped** (the POSIX SIGTERM test runs on Linux), including `upload_fidelity` |
+| `frontend` | **success**. 49 files, **492 / 492** (unchanged code) |
+| `cloudflare-email-worker` | **success**. **25 / 25** plus Phase 20 probes **8 / 8** (unchanged code) |
+
+The commit that adds this table is documentation-only. Its own CI run is the final-HEAD check, recorded in the hand-off.
