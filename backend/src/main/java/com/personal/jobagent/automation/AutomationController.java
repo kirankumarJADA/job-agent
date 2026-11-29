@@ -1342,6 +1342,28 @@ public class AutomationController {
         if (jobId == null) {
             return notFound();
         }
+        Map<String, Object> stored = plan.plan() == null ? Map.of() : plan.plan();
+        Map<String, Object> storedPkg = asObjectMap(stored.get("package"));
+        if (!storedPkg.isEmpty()) {
+            if (documentSelector != null && executionPackages != null) {
+                String drift = PreSubmitAuthorizationService.detectPackageDrift(
+                        profileId, plan.applicationId(), jobId, stored, documentSelector, executionPackages);
+                if (drift != null) {
+                    return ResponseEntity.status(409).body(Map.of("error", drift, "code", "PACKAGE_DRIFT"));
+                }
+                String cvReason = verifyArtifact(id, profileId, plan.applicationId(), jobId, "cv", storedPkg.get("cv"), false);
+                if (cvReason != null) {
+                    return ResponseEntity.status(409).body(Map.of("error", cvReason, "code", "PACKAGE_DRIFT"));
+                }
+                String clReason = verifyArtifact(id, profileId, plan.applicationId(), jobId,
+                        ExecutionPackageService.coverLetterArtifactKind(storedPkg.get("coverLetter")),
+                        storedPkg.get("coverLetter"), false);
+                if (clReason != null) {
+                    return ResponseEntity.status(409).body(Map.of("error", clReason, "code", "PACKAGE_DRIFT"));
+                }
+            }
+            return ResponseEntity.ok(storedPkg);
+        }
         try {
             return ResponseEntity.ok(executionPackages.build(id, profileId, plan.applicationId(), jobId));
         } catch (IllegalStateException e) {
@@ -1406,14 +1428,25 @@ public class AutomationController {
      */
     private String pinnedArtifactVersion(AutomationPlanRepository.PlanRow plan, UUID profileId, UUID jobId, String kind) {
         Map<String, Object> stored = plan.plan() == null ? Map.of() : plan.plan();
-        Map<String, Object> pkg = asObjectMap(stored.get("package"));
+        String planType = stored.get("planType") instanceof String pt ? pt : "";
         boolean cv = kind.equals("cv");
+        if ("INSPECTION".equals(planType) || ("ASHBY".equals(planType) && !cv)) {
+            return null;
+        }
+        Map<String, Object> pkg = asObjectMap(stored.get("package"));
         if (!pkg.isEmpty()) {
             Map<String, Object> entry = asObjectMap(pkg.get(cv ? "cv" : "coverLetter"));
             if (entry.isEmpty()) return null;
             if (!cv && !kind.equals(ExecutionPackageService.coverLetterArtifactKind(entry))) return null;
             Object version = entry.get("versionId");
             return version == null ? null : String.valueOf(version);
+        }
+        if ("GREENHOUSE".equals(planType) || "UNIVERSAL".equals(planType)
+                || "ASHBY".equals(planType) || "WORKDAY".equals(planType)
+                || "ZOHO_RECRUIT".equals(planType) || "LEVER".equals(planType)) {
+            // Structured plan types embed their package whenever artifacts are bound;
+            // omitting "package" means selection was blocked or no artifacts apply (e.g. WORKDAY account creation).
+            return null;
         }
         if (documentSelector == null) return null;
         ApplyDocumentSelector.DocumentSelection selection;
@@ -1422,6 +1455,7 @@ public class AutomationController {
         } catch (RuntimeException e) {
             return null;
         }
+        if (selection == null || selection.blocked()) return null;
         if (cv) return selection.cv() == null ? null : selection.cv().versionId().toString();
         var letter = selection.coverLetter();
         if (letter == null) return null;

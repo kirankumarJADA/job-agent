@@ -66,6 +66,17 @@ class Stage3FBackendHardeningTest {
     }
 
     @Test
+    void tamperedPlainTextCoverLetterIsRefused() {
+        JdbcTemplate db = mock(JdbcTemplate.class);
+        when(db.queryForList(contains("from cover_letters"), eq(versionId), eq(profileId), eq(jobId), eq(applicationId)))
+                .thenReturn(List.of(Map.of("body_markdown", "Tampered cover letter body", "content_sha256", "0".repeat(64))));
+
+        assertThatThrownBy(() -> serviceWith(db).artifactBytes(planId, profileId, applicationId, jobId, "cover-letter", versionId))
+                .isInstanceOf(IllegalStateException.class)
+                .hasMessageContaining("COVER_LETTER_CHECKSUM_MISMATCH");
+    }
+
+    @Test
     void artifactsOverTheTenMebibyteCapAreRefusedServerSide() throws Exception {
         JdbcTemplate db = mock(JdbcTemplate.class);
         byte[] huge = new byte[ExecutionPackageService.MAX_ARTIFACT_BYTES + 1];

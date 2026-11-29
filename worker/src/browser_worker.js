@@ -11,6 +11,7 @@ import { classifyWorkdayField, planWorkdayFormActions, detectWorkdayStep, classi
 import {
   universalPageIdentityMatches,
   installUniversalNavigationGuard,
+  collectProtectedDocumentsFromPackage,
   inspectLiveFormDom,
   hydrateDynamicComboboxOptions,
   planUniversalControls,
@@ -19,7 +20,7 @@ import {
 import { executeAndVerifyUniversalSubmit, identityValuesOf, UniversalSubmitCategory } from './universal_confirmation.js';
 import { startEgressProxy } from './egress_proxy.js';
 import { installUploadRedirectSentinel, SentinelMode } from './upload_redirect_sentinel.js';
-import { assertArtifactAcceptable, ArtifactPolicyError, MAX_UNIVERSAL_UPLOAD_BYTES } from './artifact_policy.js';
+import { assertArtifactAcceptable, ArtifactPolicyError, MAX_UNIVERSAL_UPLOAD_BYTES, isPathWithinRoot } from './artifact_policy.js';
 import { SessionVault } from './session_vault.js';
 
 const MAX_WORKDAY_UPLOAD_BYTES = 10 * 1024 * 1024;
@@ -56,9 +57,9 @@ const EGRESS_CHROMIUM_ARGS = Object.freeze([
   '--disable-features=WebRtcHideLocalIpsWithMdns,DnsOverHttps',
 ]);
 
-/** Stage 3F: removes WebRTC peer connections from every page before any page script runs. */
+/** Stage 3F / 9.3: removes unmonitored direct-network APIs (WebRTC & SharedWorker) before any page script runs. */
 const DISABLE_WEBRTC_INIT_SCRIPT = `(() => {
-  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel']) {
+  for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'RTCDataChannel', 'SharedWorker']) {
     try { Object.defineProperty(window, name, { value: undefined, configurable: false, writable: false }); } catch (e) {}
   }
 })();`;
@@ -280,6 +281,7 @@ export class BrowserWorker {
       storageState: savedSession,
     });
     this.lastUniversalNavGuard = null;
+    this.activeUploadSentinel = null;
     let uploadSentinel = null;
     if (plan.planType === 'UNIVERSAL') {
       // Context-level guard: covers popups, new tabs and frames from their
@@ -287,6 +289,7 @@ export class BrowserWorker {
       // redirect sentinel and refuses native uploads on any page where that sentinel is not active.
       this.lastUniversalNavGuard = await installUniversalNavigationGuard(context, plan.targetUrl, {
         allowLocalTestHosts: Boolean(plan.package?.allowLocalTestHosts),
+        protectedDocuments: collectProtectedDocumentsFromPackage(plan.package, this.artifactDir),
       });
     } else {
       // Stage 3I Phase 9.2: dedicated ATS plans run without the navigation guard, so Chromium sends and
@@ -296,6 +299,7 @@ export class BrowserWorker {
         mode: SentinelMode.NO_BODY_FORWARDING,
         onBlocked: (d) => this.#emit(plan, { type: 'UPLOAD_REDIRECT_BLOCKED', reason: d.reason, target: sanitizeUrl(d.next || '') }),
       });
+      this.activeUploadSentinel = uploadSentinel;
     }
     const page = await context.newPage();
     // Fail closed when a real Chromium context could not arm the sentinel for the page that will upload.
@@ -581,6 +585,7 @@ export class BrowserWorker {
       }
       throw error;
     } finally {
+      this.activeUploadSentinel = null;
       try {
         this.lastEgressDiagnostics = egress.getDiagnostics();
       } catch { /* diagnostics are best effort */ }
@@ -720,13 +725,7 @@ export class BrowserWorker {
         }
         const filePath = artifact?.path ?? p.path;
         if (!filePath) throw new Error('FILE_NOT_FOUND:missing');
-        if (this.artifactDir && artifact?.path) {
-          const allowedRoot = path.resolve(this.artifactDir);
-          const resolved = path.resolve(filePath);
-          if (!resolved.startsWith(allowedRoot + path.sep) && resolved !== allowedRoot) {
-            throw new HardStopError('ARTIFACT_PATH_OUTSIDE_SANDBOX_DIR', { stepId: step.id });
-          }
-        }
+        this.#assertArtifactWithinSandbox(filePath, step.id);
         if (!fs.existsSync(filePath)) {
           throw new Error(`FILE_NOT_FOUND:${path.basename(String(filePath))}`);
         }
@@ -734,6 +733,7 @@ export class BrowserWorker {
           const actual = crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
           if (actual !== artifact.sha256) throw new HardStopError('PACKAGE_CHECKSUM_MISMATCH', { stepId: step.id });
         }
+        await this.#assertUploadSentinelReady(page);
         await page.locator(p.selector).setInputFiles(filePath);
         break;
       }
@@ -1127,6 +1127,8 @@ export class BrowserWorker {
       return fence.result;
     }
 
+    await this.#assertUploadSentinelReady(page);
+
     // Durable marker BEFORE the one real external side effect this codebase
     // ever performs: once this is written, a crash anywhere from here
     // through "outcome durably COMPLETED" leaves the step at this status
@@ -1140,7 +1142,7 @@ export class BrowserWorker {
 
     const urlBeforeClick = page.url();
     const networkCapture = await this.#captureGreenhouseSubmissionDuringClick(
-      page, plan, () => this.#retry(() => page.locator(p.selector).click()),
+      page, plan, () => page.locator(p.selector).click(),
     );
     if (networkCapture.confirmed) {
       await page.waitForURL((url) => url.href !== urlBeforeClick, { timeout: 2000 }).catch(() => {});
@@ -1456,6 +1458,7 @@ export class BrowserWorker {
     if (artifact.jobId !== plan.correlation.jobId || artifact.applicationId !== plan.correlation.applicationId) {
       throw new HardStopError(config.correlationMismatchReason, { jobId: artifact.jobId, applicationId: artifact.applicationId });
     }
+    this.#assertArtifactWithinSandbox(artifact.path);
     if (!fs.existsSync(artifact.path)) {
       return { state: ZohoDocumentUploadState.REJECTED, reason: 'the file was not available to upload', label };
     }
@@ -1473,6 +1476,7 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: ZohoDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    await this.#assertUploadSentinelReady(page);
     await locator.setInputFiles(artifact.path);
     return { state: ZohoDocumentUploadState.ATTACHED, reason: null, label };
   }
@@ -1605,6 +1609,7 @@ export class BrowserWorker {
     if (artifact.jobId !== plan.correlation.jobId || artifact.applicationId !== plan.correlation.applicationId) {
       throw new HardStopError('ASHBY_RESUME_CORRELATION_MISMATCH', { jobId: artifact.jobId, applicationId: artifact.applicationId });
     }
+    this.#assertArtifactWithinSandbox(artifact.path);
     if (!fs.existsSync(artifact.path)) {
       return { state: AshbyDocumentUploadState.REJECTED, reason: 'the file was not available to upload', label };
     }
@@ -1622,6 +1627,7 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: AshbyDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    await this.#assertUploadSentinelReady(page);
     await locator.setInputFiles(artifact.path);
     return { state: AshbyDocumentUploadState.ATTACHED, reason: null, label };
   }
@@ -1663,6 +1669,8 @@ export class BrowserWorker {
       return fence.result;
     }
 
+    await this.#assertUploadSentinelReady(page);
+
     // Durable marker BEFORE the one real external side effect this step
     // ever performs: once this is written, a crash anywhere from here
     // through "outcome durably COMPLETED" leaves the step at this status
@@ -1676,7 +1684,7 @@ export class BrowserWorker {
     }
 
     const { networkSuccess, networkBlocked } = await this.#captureAshbySubmissionDuringClick(
-      page, () => this.#retry(() => submitButton.click()),
+      page, () => submitButton.click(),
     );
     await page.waitForLoadState('domcontentloaded').catch(() => {});
     await page.waitForTimeout(500);
@@ -1884,6 +1892,7 @@ export class BrowserWorker {
     if (artifact.jobId !== plan.correlation.jobId || artifact.applicationId !== plan.correlation.applicationId) {
       throw new HardStopError('LEVER_RESUME_CORRELATION_MISMATCH', { jobId: artifact.jobId, applicationId: artifact.applicationId });
     }
+    this.#assertArtifactWithinSandbox(artifact.path);
     if (!fs.existsSync(artifact.path)) {
       return { state: 'REJECTED', reason: 'the file was not available to upload' };
     }
@@ -1893,6 +1902,7 @@ export class BrowserWorker {
       return { state: 'REJECTED', reason: 'the file no longer matches its reviewed checksum' };
     }
     assertSafeSelector(selector);
+    await this.#assertUploadSentinelReady(page);
     await page.locator(selector).setInputFiles(artifact.path);
     return { state: 'ATTACHED', reason: null };
   }
@@ -2145,6 +2155,7 @@ export class BrowserWorker {
     if (artifact.jobId !== plan.correlation.jobId || artifact.applicationId !== plan.correlation.applicationId) {
       throw new HardStopError(config.correlationMismatchReason, { jobId: artifact.jobId, applicationId: artifact.applicationId });
     }
+    this.#assertArtifactWithinSandbox(artifact.path);
     if (!fs.existsSync(artifact.path)) {
       return { state: WorkdayDocumentUploadState.REJECTED, reason: 'the file was not available to upload', label };
     }
@@ -2166,6 +2177,7 @@ export class BrowserWorker {
     if (actualSha256 !== artifact.sha256) {
       return { state: WorkdayDocumentUploadState.REJECTED, reason: 'the file no longer matches its reviewed checksum', label };
     }
+    await this.#assertUploadSentinelReady(page);
     await locator.first().setInputFiles(artifact.path);
     return { state: WorkdayDocumentUploadState.ATTACHED, reason: null, label };
   }
@@ -2188,12 +2200,14 @@ export class BrowserWorker {
       return fence.result;
     }
 
+    await this.#assertUploadSentinelReady(page);
+
     this.store.markStep(plan.planId, step.id, REAL_SUBMIT_ATTEMPTING, { currentUrl: sanitizeUrl(page.url()) });
     if (this.failAfterAttemptMarker === step.id) {
       throw new Error(`SIMULATED_WORKER_CRASH_BEFORE_CLICK:${step.id}`);
     }
 
-    await this.#retry(() => submitButton.first().click());
+    await submitButton.first().click();
     await page.waitForLoadState('domcontentloaded').catch(() => {});
     await page.waitForTimeout(500);
 
@@ -3222,11 +3236,13 @@ export class BrowserWorker {
       const pageAlreadyCompleted = completedPages.has(pageLoop);
       let planned = null;
       const appliedControlSignatures = new Set();
+      const handledUploadSignatures = new Set();
 
       for (let revealPass = 1; revealPass <= maxRevealPassesPerPage; revealPass += 1) {
         await hydrateDynamicComboboxOptions(page, inspected);
         planned = planUniversalControls(inspected, pkg);
         recordUnsupported(inspected, planned);
+        const docToken = await this.#universalDocToken(page);
 
         if (!pageAlreadyCompleted) {
           const freshActions = (planned.actions ?? []).filter((a) => {
@@ -3236,7 +3252,11 @@ export class BrowserWorker {
             appliedControlSignatures.add(sig);
             return true;
           });
-          const freshUploads = (planned.uploads ?? []).filter((u) => u.filesAttached === 0 || u.rejectedByAccept);
+          const freshUploads = (planned.uploads ?? []).filter((u) => {
+            if (u.filesAttached !== 0 && !u.rejectedByAccept) return false;
+            const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
+            return !handledUploadSignatures.has(this.#universalUploadSig(docToken, ctrl, u));
+          });
           if (freshActions.length > 0 || freshUploads.length > 0) {
             const upStates = await applyUniversalControlActions(
               page,
@@ -3244,6 +3264,12 @@ export class BrowserWorker {
               pkg,
               { artifactDir: this.artifactDir }
             );
+            for (const u of freshUploads) {
+              const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
+              if (upStates[u.artifactKind] === 'ATTACHED' || upStates[u.artifactKind] === 'REJECTED') {
+                handledUploadSignatures.add(this.#universalUploadSig(docToken, ctrl, u));
+              }
+            }
             for (const label of planned.filled) allFilled.add(label);
             if (upStates.cv !== 'NO_FIELD') resumeUploadState = upStates.cv;
             if (upStates.coverLetter !== 'NO_FIELD') coverLetterUploadState = upStates.coverLetter;
@@ -3275,9 +3301,22 @@ export class BrowserWorker {
         } else {
           // On resumed passes, never overwrite already completed text inputs,
           // only re-attach missing file inputs that browsers drop across reloads.
-          const missingFileUploads = { actions: [], uploads: planned.uploads.filter((u) => u.filesAttached === 0) };
+          const missingFileUploads = {
+            actions: [],
+            uploads: planned.uploads.filter((u) => {
+              if (u.filesAttached !== 0) return false;
+              const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
+              return !handledUploadSignatures.has(this.#universalUploadSig(docToken, ctrl, u));
+            }),
+          };
           if (missingFileUploads.uploads.length > 0) {
             const upStates = await applyUniversalControlActions(page, missingFileUploads, pkg, { artifactDir: this.artifactDir });
+            for (const u of missingFileUploads.uploads) {
+              const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
+              if (upStates[u.artifactKind] === 'ATTACHED' || upStates[u.artifactKind] === 'REJECTED') {
+                handledUploadSignatures.add(this.#universalUploadSig(docToken, ctrl, u));
+              }
+            }
             if (upStates.cv !== 'NO_FIELD') resumeUploadState = upStates.cv;
             if (upStates.coverLetter !== 'NO_FIELD') coverLetterUploadState = upStates.coverLetter;
           }
@@ -3318,6 +3357,7 @@ export class BrowserWorker {
           unsupported: Array.from(allUnsupported.values()),
           resumeUploadState,
           coverLetterUploadState,
+          handledUploadSignatures: [...handledUploadSignatures],
           currentUrl: sanitizeUrl(page.url()),
           blockedResources: navBlockedResources(),
           closedShadowHosts: Array.from(allClosedShadowHosts),
@@ -3357,6 +3397,7 @@ export class BrowserWorker {
         unsupported: Array.from(allUnsupported.values()),
         resumeUploadState,
         coverLetterUploadState,
+        handledUploadSignatures: [...handledUploadSignatures],
         currentUrl: sanitizeUrl(page.url()),
         blockedResources: navBlockedResources(),
         closedShadowHosts: Array.from(allClosedShadowHosts),
@@ -3396,12 +3437,18 @@ export class BrowserWorker {
         evidence: `Required fields remain unresolved before submit (${planned.requiredGaps.length})`,
       };
     }
+    const docToken = await this.#universalDocToken(page);
+    const priorHandledUploads = new Set(this.lastUniversalResult?.handledUploadSignatures ?? []);
     const missingInputs = {
       actions: planned.actions.filter((a) => {
         const ctrl = inspected.controls.find((c) => c.controlId === a.controlId);
         return !ctrl?.currentValue;
       }),
-      uploads: planned.uploads.filter((u) => u.filesAttached === 0),
+      uploads: planned.uploads.filter((u) => {
+        if (u.filesAttached !== 0) return false;
+        const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
+        return !priorHandledUploads.has(this.#universalUploadSig(docToken, ctrl, u));
+      }),
     };
     // Stage 3I Phase 2: upload states recorded when the documents were attached (apply pass), refined
     // by anything attached now; the evidence reports them without ever claiming an upload.
@@ -3451,7 +3498,6 @@ export class BrowserWorker {
       jobId: plan?.correlation?.jobId ?? null,
       applicationId: plan?.correlation?.applicationId ?? null,
       planId: plan?.planId ?? null,
-      retryFn: (fn) => this.#retry(fn),
       pkg,
       uploadStates,
       identityValues: identityValuesOf(pkg),
@@ -3487,6 +3533,30 @@ export class BrowserWorker {
     }
     for (const kind of ['cv', 'coverLetter']) {
       if (plan.package[kind] && !seen.has(kind)) throw new HardStopError('GREENHOUSE_ARTIFACT_NOT_MATERIALIZED', { kind });
+    }
+  }
+
+  async #universalDocToken(page) {
+    return page.evaluate(() => {
+      const sym = Symbol.for('robin.docToken');
+      if (!window[sym]) window[sym] = Math.random().toString(36).slice(2);
+      return window[sym];
+    }).catch(() => page.url());
+  }
+
+  #universalUploadSig(docToken, ctrl, upload) {
+    return `${docToken}::${ctrl?.nameAttr || ctrl?.idAttr || ctrl?.label || upload.artifactKind}::${upload.artifactKind}`;
+  }
+
+  async #assertUploadSentinelReady(page) {
+    if (this.activeUploadSentinel?.supported && !(await this.activeUploadSentinel.ready(page))) {
+      throw new HardStopError('UPLOAD_REDIRECT_GUARD_UNAVAILABLE');
+    }
+  }
+
+  #assertArtifactWithinSandbox(filePath, stepId = null) {
+    if (this.artifactDir && filePath && !isPathWithinRoot(filePath, this.artifactDir)) {
+      throw new HardStopError('ARTIFACT_PATH_OUTSIDE_SANDBOX_DIR', stepId ? { stepId } : {});
     }
   }
 

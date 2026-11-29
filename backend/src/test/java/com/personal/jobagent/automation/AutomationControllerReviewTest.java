@@ -1029,6 +1029,57 @@ class AutomationControllerReviewTest {
         verify(plans, never()).prepareRealSubmission(any());
     }
 
+    @Test
+    void artifactEndpointRefusesCoverLetterForAshbyOrBlockedOrPackagelessPlans() {
+        when(plans.ownerOfPlan(planId)).thenReturn(Optional.of(profileId));
+        when(plans.jobIdOf(planId)).thenReturn(Optional.of(jobId));
+        when(executionPackages.artifactBytes(any(), any(), any(), any(), any(), any()))
+                .thenReturn(new ExecutionPackageService.ArtifactBytes(new byte[]{1}, coverSha, "text/plain", "cl.txt"));
+
+        // Ashby plan without package must never fall back to serving cover letters or blocked selections
+        when(plans.findById(planId)).thenReturn(Optional.of(row("PREPARED", ashbyPlanPayload())));
+        assertThat(controller.artifact(planId, "cover-letter", coverVersionId).getStatusCode().value()).isEqualTo(404);
+        assertThat(controller.artifact(planId, "cv", cvVersionId).getStatusCode().value()).isEqualTo(404);
+
+        // Legacy plan with no embedded package must fail closed when document selection is blocked
+        when(plans.findById(planId)).thenReturn(Optional.of(row("PREPARED", Map.of("planType", "LEGACY"))));
+        when(documentSelector.select(profileId, jobId, applicationId)).thenReturn(new ApplyDocumentSelector.DocumentSelection(
+                new ApplyDocumentSelector.SelectedCv(cvVersionId, cvSha, 10, Instant.now().toString()),
+                new ApplyDocumentSelector.SelectedCoverLetter(coverVersionId, 1, "GENERATED", coverSha, null, false),
+                com.personal.jobagent.ats.JobFormQuestionService.CoverLetterRequirement.REQUIRED,
+                List.of(),
+                List.of(Map.of("area", "CV", "code", "CV_INTEGRITY_FAILED", "message", "CV integrity failed"))));
+        assertThat(controller.artifact(planId, "cover-letter", coverVersionId).getStatusCode().value()).isEqualTo(404);
+    }
+
+    @Test
+    void packageEndpointRefusesDriftAndServesPinnedSnapshotInsteadOfLiveRebuild() {
+        when(plans.ownerOfPlan(planId)).thenReturn(Optional.of(profileId));
+        when(plans.jobIdOf(planId)).thenReturn(Optional.of(jobId));
+        when(plans.findById(planId)).thenReturn(Optional.of(row("PREPARED", planPayload())));
+        when(executionPackages.artifactBytes(eq(planId), eq(profileId), eq(applicationId), eq(jobId), eq("cv"), any()))
+                .thenReturn(new ExecutionPackageService.ArtifactBytes(new byte[]{1}, cvSha, "application/pdf", "cv.pdf"));
+        when(executionPackages.artifactBytes(eq(planId), eq(profileId), eq(applicationId), eq(jobId), eq("cover-letter"), any()))
+                .thenReturn(new ExecutionPackageService.ArtifactBytes(new byte[]{2}, coverSha, "text/plain", "cl.txt"));
+
+        // Intact pinned package is returned directly without dynamic rebuild
+        ResponseEntity<?> intact = controller.packageFor(planId);
+        assertThat(intact.getStatusCode().value()).isEqualTo(200);
+        verify(executionPackages, never()).build(any(), any(), any(), any());
+
+        // When candidate approves a newer CV version, /package must fail with 409 PACKAGE_DRIFT instead of serving v2
+        UUID newerCvVersionId = UUID.randomUUID();
+        when(documentSelector.select(profileId, jobId, applicationId)).thenReturn(new ApplyDocumentSelector.DocumentSelection(
+                new ApplyDocumentSelector.SelectedCv(newerCvVersionId, "c".repeat(64), 12, Instant.now().toString()),
+                new ApplyDocumentSelector.SelectedCoverLetter(coverVersionId, 1, "GENERATED", coverSha, null, false),
+                com.personal.jobagent.ats.JobFormQuestionService.CoverLetterRequirement.UNKNOWN,
+                List.of(), List.of()));
+        ResponseEntity<?> drifted = controller.packageFor(planId);
+        assertThat(drifted.getStatusCode().value()).isEqualTo(409);
+        assertThat(drifted.getBody()).isInstanceOf(Map.class);
+        assertThat(((Map<?, ?>) drifted.getBody()).get("code")).isEqualTo("PACKAGE_DRIFT");
+    }
+
     private Map<String, Object> ashbyPlanPayload() {
         Map<String, Object> payload = new java.util.LinkedHashMap<>();
         payload.put("planType", "ASHBY");

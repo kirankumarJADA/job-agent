@@ -10,6 +10,7 @@ import com.personal.jobagent.coverletter.CoverLetterRepository;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.ArrayList;
@@ -358,7 +359,17 @@ public class ExecutionPackageService {
      */
     public static String coverLetterArtifactKind(Object coverLetterMeta) {
         Object url = coverLetterMeta instanceof Map<?, ?> meta ? meta.get("url") : null;
-        return url instanceof String u && u.contains("/artifacts/cover-letter-pdf?") ? "cover-letter-pdf" : "cover-letter";
+        if (url instanceof String u && !u.isBlank()) {
+            try {
+                String path = URI.create(u).getPath();
+                if (path != null && path.endsWith("/artifacts/cover-letter-pdf")) {
+                    return "cover-letter-pdf";
+                }
+            } catch (IllegalArgumentException ignored) {
+                // Malformed URL falls back to plain-text kind cleanly.
+            }
+        }
+        return "cover-letter";
     }
 
     /** Returns only the exact, application-linked version named in the package. */
@@ -385,12 +396,19 @@ public class ExecutionPackageService {
             }
             case "cover-letter" -> {
                 List<Map<String, Object>> rows = db.queryForList("""
-                        select body_markdown from cover_letters
+                        select body_markdown, content_sha256 from cover_letters
                         where id = ? and profile_id = ? and job_id = ? and application_id = ?
                         """, versionId, profileId, jobId, applicationId);
                 if (rows.isEmpty()) yield null;
-                byte[] content = String.valueOf(rows.getFirst().get("body_markdown")).getBytes(StandardCharsets.UTF_8);
-                yield new ArtifactBytes(content, Sha256.of(content), "text/plain; charset=utf-8", "cover-letter-" + versionId + ".txt");
+                Object bodyObj = rows.getFirst().get("body_markdown");
+                if (!(bodyObj instanceof String body)) throw new IllegalStateException("COVER_LETTER_ARTIFACT_MISSING");
+                byte[] content = body.getBytes(StandardCharsets.UTF_8);
+                String actualSha = Sha256.of(content);
+                String storedSha = rows.getFirst().get("content_sha256") instanceof String s ? s : null;
+                if (storedSha == null || !storedSha.equals(actualSha)) {
+                    throw new IllegalStateException("COVER_LETTER_CHECKSUM_MISMATCH");
+                }
+                yield new ArtifactBytes(content, actualSha, "text/plain; charset=utf-8", "cover-letter-" + versionId + ".txt");
             }
             case "cover-letter-pdf" -> {
                 // Stage 3F: the letter's immutable rendered PDF, re-verified against its recorded checksum.

@@ -14,6 +14,25 @@ export const MAX_UNIVERSAL_UPLOAD_BYTES = 10 * 1024 * 1024;
 const PDF_MAGIC = Buffer.from('%PDF-', 'ascii');
 const ZIP_MAGIC = Buffer.from([0x50, 0x4b, 0x03, 0x04]); // .docx is a ZIP container
 const OLE_MAGIC = Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1]); // legacy .doc
+const RTF_MAGIC = Buffer.from('{\\rtf', 'ascii');
+
+export function hasBinaryDocumentSignature(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes ?? []);
+  if (buf.length === 0) return false;
+  if (buf.includes(0)) return true;
+  if (buf.length >= PDF_MAGIC.length && buf.subarray(0, PDF_MAGIC.length).equals(PDF_MAGIC)) return true;
+  if (buf.length >= ZIP_MAGIC.length && buf.subarray(0, ZIP_MAGIC.length).equals(ZIP_MAGIC)) return true;
+  if (buf.length >= OLE_MAGIC.length && buf.subarray(0, OLE_MAGIC.length).equals(OLE_MAGIC)) return true;
+  if (buf.length >= RTF_MAGIC.length && buf.subarray(0, RTF_MAGIC.length).equals(RTF_MAGIC)) return true;
+  return false;
+}
+
+export function isPathWithinRoot(filePath, rootDir) {
+  const resolved = path.resolve(String(filePath ?? ''));
+  const root = path.resolve(String(rootDir ?? ''));
+  const rel = path.relative(root, resolved);
+  return rel === '' || (!rel.startsWith('..' + path.sep) && rel !== '..' && !path.isAbsolute(rel));
+}
 
 export class ArtifactPolicyError extends Error {
   constructor(reason) {

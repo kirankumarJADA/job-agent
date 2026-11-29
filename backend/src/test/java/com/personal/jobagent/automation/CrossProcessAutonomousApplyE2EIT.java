@@ -1213,6 +1213,89 @@ class CrossProcessAutonomousApplyE2EIT {
         retirePlan(planId);
     }
 
+    @Test
+    void phase93_pinnedPackageDriftTamperedPlainTextCoverLetterAndAshbyFallbackAreRefused() throws Exception {
+        SeededApp app = seedEligibleApplication("p93-pin", fixtureA.origin + "/careers/apply?role=p93-pin", true);
+        // Seed an approved plain-text cover letter (no PDF stored) with valid V027 content_sha256.
+        UUID letterId = UuidV7.generate();
+        String letterBody = "Plain text tailored cover letter for Phase 9.3 E2E";
+        String letterSha = sha256Hex(letterBody.getBytes(StandardCharsets.UTF_8));
+        jdbc.update("""
+                insert into cover_letters (id, profile_id, job_id, application_id, version, title, body_markdown,
+                                           content_sha256, claims_validation, is_approved, origin, created_at, updated_at)
+                values (?, ?, ?, ?, 1, 'Cover Letter v1', ?, ?, ?::jsonb, true, 'GENERATED', now(), now())
+                """, letterId, devProfileId, app.jobId(), app.appId(), letterBody, letterSha,
+                json.writeValueAsString(Map.of("passed", true, "validator_version", DocumentFactValidator.VERSION)));
+
+        UUID planId = createPackage(app.appId());
+        // Intact pinned package snapshot returns 200 with original CV version.
+        HttpResponse<String> intactPkg = workerHttp.send(
+                HttpRequest.newBuilder(URI.create(backendBaseUrl() + "/api/v1/automation/plans/" + planId + "/package"))
+                        .header("Authorization", "Bearer " + WORKER_TOKEN).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(intactPkg.statusCode()).isEqualTo(200);
+        Map<?, ?> pkgBody = json.readValue(intactPkg.body(), Map.class);
+        assertThat(((Map<?, ?>) pkgBody.get("cv")).get("versionId")).isEqualTo(app.cvVersionId().toString());
+
+        // Intact plain-text cover letter artifact returns 200 initially.
+        String clUrl = "/api/v1/automation/plans/" + planId + "/artifacts/cover-letter?versionId=" + letterId;
+        assertThat(workerGetBytes(clUrl).statusCode()).isEqualTo(200);
+
+        // Tampering cover_letters.body_markdown in DB must fail closed (409 COVER_LETTER_CHECKSUM_MISMATCH).
+        jdbc.update("update cover_letters set body_markdown = 'Tampered body text' where id = ?", letterId);
+        HttpResponse<byte[]> tampered = workerGetBytes(clUrl);
+        assertThat(tampered.statusCode()).isEqualTo(409);
+        assertThat(new String(tampered.body(), StandardCharsets.UTF_8)).contains("COVER_LETTER_CHECKSUM_MISMATCH");
+
+        // Restoring original body makes package intact again, then replacing application's CV version triggers 409 PACKAGE_DRIFT.
+        jdbc.update("update cover_letters set body_markdown = ? where id = ?", letterBody, letterId);
+        byte[] newerPdf = "%PDF-1.4\n% newer CV v2\n%%EOF\n".getBytes(StandardCharsets.UTF_8);
+        String newerSha = sha256Hex(newerPdf);
+        UUID newerFile = UuidV7.generate();
+        UUID newerCv = UuidV7.generate();
+        jdbc.update("insert into files(id, object_key, sha256, content_type, byte_size, purpose, content) values(?,?,?,?,?,?,?)",
+                newerFile, "cv/" + newerCv + ".pdf", newerSha, "application/pdf", (long) newerPdf.length, "TAILORED_CV", newerPdf);
+        jdbc.update("""
+                insert into cv_versions (id, job_id, application_id, profile_id, kind, title, body_markdown,
+                                         claims_validation, approved, profile_revision, profile_snapshot_hash,
+                                         content_sha256, immutable, pdf_file_id, created_at)
+                values (?, ?, ?, ?, 'TAILORED', 'Newer CV', 'Newer CV text', '{}', false, 1, 'snap', ?, true, ?, now())
+                """, newerCv, app.jobId(), app.appId(), devProfileId, newerSha, newerFile);
+        jdbc.update("""
+                insert into resume_ats_analyses (id, profile_id, job_id, application_id, input_hash, role, domain,
+                    required_skills, preferred_skills, normalized_skills, verified_evidence, gaps, ats_report,
+                    cv_version_id, profile_revision, profile_snapshot_hash)
+                values (?, ?, ?, ?, ?, 'Software Engineer', 'Tech', '[]'::jsonb, '[]'::jsonb, '{}'::jsonb,
+                        '[]'::jsonb, '[]'::jsonb, ?::jsonb, ?, 1, 'snap')
+                """, UuidV7.generate(), devProfileId, app.jobId(), app.appId(), "hash-" + newerCv,
+                json.writeValueAsString(Map.of("validation", Map.of(
+                        "passed", true, "validator_version", DocumentFactValidator.VERSION))), newerCv);
+        jdbc.update("insert into cv_version_reviews (cv_version_id, profile_id, approved, decided_by, content_sha256) values (?, ?, true, 'owner', ?)",
+                newerCv, devProfileId, newerSha);
+        jdbc.update("update applications set cv_version_id = ? where id = ?", newerCv, app.appId());
+
+        HttpResponse<String> driftedPkg = workerHttp.send(
+                HttpRequest.newBuilder(URI.create(backendBaseUrl() + "/api/v1/automation/plans/" + planId + "/package"))
+                        .header("Authorization", "Bearer " + WORKER_TOKEN).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(driftedPkg.statusCode()).isEqualTo(409);
+        assertThat(driftedPkg.body()).contains("PACKAGE_DRIFT");
+
+        // An ASHBY plan without an embedded package must refuse cover-letter artifact downloads (404).
+        UUID ashbyPlanId = UuidV7.generate();
+        String ashbyJson = json.writeValueAsString(Map.of(
+                "planType", "ASHBY",
+                "correlation", Map.of("jobId", app.jobId().toString(), "applicationId", app.appId().toString()),
+                "steps", List.of(Map.of("id", "ashby-apply", "type", "ASHBY_APPLY", "policy", "AUTO", "params", Map.of()))));
+        jdbc.update("""
+                insert into automation_plans (id, application_id, profile_id, target_url, status, submit_approved, idempotency_key, plan, result)
+                values (?, ?, ?, 'https://jobs.ashbyhq.com/acme/role/application', 'PREPARED', false, ?, ?::jsonb, '[]'::jsonb)
+                """, ashbyPlanId, app.appId(), devProfileId, "ashby-p93-" + ashbyPlanId, ashbyJson);
+        assertThat(workerGetBytes("/api/v1/automation/plans/" + ashbyPlanId + "/artifacts/cover-letter?versionId=" + letterId).statusCode())
+                .isEqualTo(404);
+        retirePlan(planId);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private record SeededApp(UUID jobId, UUID appId, UUID cvVersionId, String cvSha) {}

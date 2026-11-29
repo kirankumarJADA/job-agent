@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { canonicalHost, evaluateHostName, EGRESS_BLOCKED_HEADER } from './egress_proxy.js';
-import { installUploadRedirectSentinel, SentinelMode } from './upload_redirect_sentinel.js';
+import {
+  installUploadRedirectSentinel,
+  SentinelMode,
+  extractLocationHeader,
+  validateRedirectLocation,
+} from './upload_redirect_sentinel.js';
+import { hasBinaryDocumentSignature, isPathWithinRoot } from './artifact_policy.js';
 
 class UniversalHardStopError extends Error {
   constructor(reason, details = {}) {
@@ -144,7 +150,11 @@ export function evaluateUniversalResourceRequest({
   allowLocalTestHosts = false,
   redirectChain = [],
 } = {}) {
-  const isDocument = resourceType === 'document' && Boolean(isNavigation);
+  const typeLower = String(resourceType ?? 'other').toLowerCase();
+  if (typeLower === 'sharedworker') {
+    return { allowed: false, reason: 'BLOCKED_SHARED_WORKER' };
+  }
+  const isDocument = typeLower === 'document' && Boolean(isNavigation);
   const urlStr = String(reqUrl ?? '');
   if (!urlStr) return { allowed: false, reason: 'EMPTY_URL' };
 
@@ -210,31 +220,95 @@ export function evaluateUniversalResourceRequest({
  * all), i.e. when it cannot be replayed faithfully from the intercepted post data.
  */
 export function carriesFileParts(request) {
-  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase();
+  const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase().trim();
   if (!contentType.startsWith('multipart/form-data')) return false;
   const body = request.postDataBuffer();
   return !body || /filename\*?=/i.test(body.toString('latin1'));
 }
 
-// Body types that are form data or text, never a document upload (they keep the existing replay path).
+// Body types that are form data or text, never an opaque binary blob; protected documents and
+// binary signatures are still caught regardless of Content-Type.
 const TEXTUAL_BODY_TYPE_RE = /^(text\/|application\/(json|[a-z0-9.+-]*\+json|x-www-form-urlencoded|graphql|xml|[a-z0-9.+-]*\+xml)(;|\s|$))/;
+const BODYLESS_UPLOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const DISABLE_SHARED_WORKER_SCRIPT = `(() => {
+  try { Object.defineProperty(globalThis, 'SharedWorker', { value: undefined, configurable: false, writable: false }); } catch (e) {}
+})();`;
+
+export function collectProtectedDocumentsFromPackage(pkg, artifactDir = null) {
+  if (!pkg || typeof pkg !== 'object') return [];
+  const candidates = [pkg.cv, pkg.coverLetter, pkg.coverLetterPdf].filter((a) => a?.path);
+  const docs = [];
+  for (const artifact of candidates) {
+    try {
+      const resolved = path.resolve(artifact.path);
+      if (artifactDir && !isPathWithinRoot(resolved, artifactDir)) continue;
+      if (!fs.existsSync(resolved)) continue;
+      const bytes = fs.readFileSync(resolved);
+      if (bytes.length > 0 && bytes.length <= 10 * 1024 * 1024) {
+        docs.push(bytes);
+      }
+    } catch {
+      // Missing or unreadable optional fixture
+    }
+  }
+  return docs;
+}
+
+function normalizeDocumentMatchers(protectedDocuments = []) {
+  const list = Array.isArray(protectedDocuments) ? protectedDocuments : [protectedDocuments];
+  const matchers = [];
+  for (const item of list) {
+    if (item && Buffer.isBuffer(item.raw) && typeof item.text === 'string') {
+      matchers.push(item);
+      continue;
+    }
+    const raw = Buffer.isBuffer(item)
+      ? item
+      : (typeof item === 'string' ? Buffer.from(item, 'utf8')
+        : (item && Buffer.isBuffer(item.bytes) ? item.bytes : null));
+    if (!raw || raw.length === 0) continue;
+    const text = !raw.includes(0) ? raw.toString('utf8').replace(/\r\n/g, '\n').trim() : '';
+    const jsonEscaped = text.length >= 16 ? JSON.stringify(text).slice(1, -1) : '';
+    const b64 = raw.length >= 16 ? raw.toString('base64') : '';
+    matchers.push({ raw, text, jsonEscaped, b64 });
+  }
+  return matchers;
+}
+
+function matchesProtectedDocument(body, matchers) {
+  if (!matchers || matchers.length === 0) return false;
+  let bodyText = null;
+  let normalizedText = null;
+  for (const m of matchers) {
+    if (body.equals(m.raw)) return true;
+    if (m.raw.length >= 16 && body.includes(m.raw)) return true;
+    if (m.b64 || m.text.length >= 16) {
+      if (bodyText === null) {
+        bodyText = body.toString('utf8');
+        normalizedText = bodyText.replace(/\r\n/g, '\n');
+      }
+      if (m.text.length >= 16 && normalizedText.includes(m.text)) return true;
+      if (m.jsonEscaped && bodyText.includes(m.jsonEscaped)) return true;
+      if (m.b64 && bodyText.includes(m.b64)) return true;
+    }
+  }
+  return false;
+}
 
 /**
- * Stage 3I Phase 9.2: true when a request sends a raw document body (a File/Blob as the whole body, e.g.
- * `fetch(url, { method: 'PUT', body: file })`). Chromium exposes such bodies in full, so they are replayed
- * byte for byte by the manual path, but they are candidate documents: they are pinned to the employer's origin
- * for the original request and for every redirect hop, like multipart uploads.
+ * Stage 3I Phase 9.2 / 9.3: true when a request carries a document body, whether opaque binary,
+ * signature-sniffed (ignoring spoofed Content-Type), or matching materialized CV / cover letter artifacts.
  */
-export function carriesRawDocument(request) {
+export function carriesRawDocument(request, protectedDocuments = []) {
   if (BODYLESS_UPLOAD_METHODS.has(String(request.method?.() ?? 'GET').toUpperCase())) return false;
   const contentType = String(request.headers()?.['content-type'] ?? '').toLowerCase().trim();
   if (contentType.startsWith('multipart/form-data')) return false;
   const body = request.postDataBuffer();
   if (!body || body.length === 0) return false;
+  if (hasBinaryDocumentSignature(body)) return true;
+  if (matchesProtectedDocument(body, normalizeDocumentMatchers(protectedDocuments))) return true;
   return !TEXTUAL_BODY_TYPE_RE.test(contentType);
 }
-
-const BODYLESS_UPLOAD_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
 function sameOrigin(a, b) {
   try {
@@ -244,7 +318,11 @@ function sameOrigin(a, b) {
   }
 }
 
-export async function installUniversalNavigationGuard(target, expectedUrl, { allowLocalTestHosts = false } = {}) {
+export async function installUniversalNavigationGuard(
+  target,
+  expectedUrl,
+  { allowLocalTestHosts = false, protectedDocuments = [] } = {},
+) {
   const page = target;
   try {
     new URL(expectedUrl);
@@ -261,6 +339,11 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
       });
     }
   };
+  const protectedMatchers = normalizeDocumentMatchers(protectedDocuments);
+
+  if (typeof page?.addInitScript === 'function') {
+    await page.addInitScript(DISABLE_SHARED_WORKER_SCRIPT).catch(() => {});
+  }
 
   // Stage 3I Phase 9.2: native uploads are only allowed on pages whose redirect sentinel is active.
   const allowedOrigin = new URL(expectedUrl).origin;
@@ -309,14 +392,14 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
     // the manual redirect walk below is not applied to it. A file-bearing request to any other origin is
     // refused outright, so the candidate's documents are never sent anywhere but the employer's own site.
     //
-    // Stage 3I Phase 9.2: Playwright never calls this handler for the redirects of a natively sent request,
-    // so a 307/308 could otherwise forward the documents to another origin. A native upload is therefore only
-    // allowed on a page whose upload redirect sentinel is active (upload_redirect_sentinel.js): it judges every
-    // redirect hop at the browser level and refuses any hop off the employer's origin. Without it, refused.
-    // Raw document bodies (a File/Blob as the whole body) are exposed in full and keep the manual path below,
-    // with the same origin pin applied to the request and to every redirect hop.
+    // Stage 3I Phase 9.2 / 9.3: Playwright never calls this handler for the redirects of a natively sent
+    // request, so a 307/308 could otherwise forward the documents to another origin. A native upload is
+    // therefore only allowed on a page whose upload redirect sentinel is active (upload_redirect_sentinel.js):
+    // it judges every redirect hop at the browser level (including popups and workers) and fails closed if
+    // detached. Raw document bodies (and spoofed-MIME or protected-document uploads) keep the manual path
+    // below, with the same origin pin applied to the request and to every redirect hop.
     const fileParts = carriesFileParts(request);
-    const rawDocument = !fileParts && carriesRawDocument(request);
+    const rawDocument = !fileParts && carriesRawDocument(request, protectedMatchers);
     if ((fileParts || rawDocument) && !sameOrigin(reqUrl, expectedUrl)) {
       recordBlocked(reqUrl, resourceType, 'CROSS_ORIGIN_FILE_UPLOAD');
       await route.abort('blockedbyclient');
@@ -372,16 +455,23 @@ export async function installUniversalNavigationGuard(target, expectedUrl, { all
           await route.abort('blockedbyclient');
           return;
         }
-        const locationHeader = resp.headers()['location'];
-        if (status >= 300 && status < 400 && locationHeader) {
-          let nextUrl;
-          try {
-            nextUrl = new URL(locationHeader, currentUrl).href;
-          } catch {
-            recordBlocked(locationHeader, resourceType, 'INVALID_REDIRECT_LOCATION');
+        const headerList = typeof resp.headersArray === 'function'
+          ? resp.headersArray()
+          : Object.entries(resp.headers?.() ?? {}).map(([name, value]) => ({ name, value }));
+        const locationInfo = extractLocationHeader(headerList);
+        if (status >= 300 && status < 400 && locationInfo.present) {
+          if (locationInfo.multiple) {
+            recordBlocked(currentUrl, resourceType, 'UPLOAD_REDIRECT_MULTIPLE_LOCATIONS');
             await route.abort('blockedbyclient');
             return;
           }
+          const validatedLoc = validateRedirectLocation(locationInfo.value, currentUrl);
+          if (!validatedLoc.valid) {
+            recordBlocked(locationInfo.value || currentUrl, resourceType, validatedLoc.reason);
+            await route.abort('blockedbyclient');
+            return;
+          }
+          const nextUrl = validatedLoc.nextUrl;
           const hopDecision = evaluateUniversalResourceRequest({
             reqUrl: nextUrl,
             expectedUrl,
@@ -1461,11 +1551,8 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
       continue;
     }
     const resolved = path.resolve(artifact.path);
-    if (artifactDir) {
-      const root = path.resolve(artifactDir);
-      if (!resolved.startsWith(root + path.sep) && resolved !== root) {
-        throw new UniversalHardStopError('ARTIFACT_PATH_OUTSIDE_SANDBOX_DIR', { kind: up.artifactKind });
-      }
+    if (artifactDir && !isPathWithinRoot(resolved, artifactDir)) {
+      throw new UniversalHardStopError('ARTIFACT_PATH_OUTSIDE_SANDBOX_DIR', { kind: up.artifactKind });
     }
     if (!fs.existsSync(resolved)) {
       throw new UniversalHardStopError('UNIVERSAL_ARTIFACT_MISSING', { kind: up.artifactKind });

@@ -34,5 +34,7 @@ class CoverLetterArtifactKindTest {
         // The PDF kind is recognised only as the artifacts path segment, not as a stray substring elsewhere.
         assertThat(ExecutionPackageService.coverLetterArtifactKind(Map.of(
                 "url", "/api/v1/automation/plans/p/artifacts/cover-letter?versionId=cover-letter-pdf"))).isEqualTo("cover-letter");
+        assertThat(ExecutionPackageService.coverLetterArtifactKind(Map.of(
+                "url", "/api/v1/automation/plans/p/artifacts/cover-letter?next=/artifacts/cover-letter-pdf?v=1"))).isEqualTo("cover-letter");
     }
 }
