@@ -288,13 +288,49 @@ public class StandingAuthorizationService {
             if ("AUTHORIZATION_REFUSED".equals(type)) {
                 return "Prior pre-submit authorization was refused before click";
             }
+            if ("PLAN_ERROR".equals(type)) {
+                String reason = asString(entry.get("reason"));
+                if (reason == null) reason = asString(entry.get("message"));
+                return "Preparation paused for human review"
+                        + (reason != null ? ": " + reason : "");
+            }
+            if ("SUBMISSION_RECONCILIATION".equals(type)) {
+                return "Prior submission attempt requires reconciliation";
+            }
+            if ("WORKDAY_OUTCOME".equals(type)) {
+                String loginStatus = asString(entry.get("loginStatus"));
+                return "Workday account/credential readiness check requires candidate verification before submission"
+                        + (loginStatus != null ? " (" + loginStatus + ")" : "");
+            }
             if (Boolean.TRUE.equals(entry.get("accountSetupPending"))
                     || Boolean.TRUE.equals(entry.get("verificationPending"))
                     || Boolean.TRUE.equals(entry.get("credentialRequired"))
                     || Boolean.TRUE.equals(entry.get("captchaDetected"))
                     || Boolean.TRUE.equals(entry.get("mfaDetected"))
-                    || Boolean.TRUE.equals(entry.get("requiresHuman"))) {
-                return "Employer flow requires manual candidate authentication or security verification";
+                    || Boolean.TRUE.equals(entry.get("requiresHuman"))
+                    || Boolean.TRUE.equals(entry.get("pausedForInput"))) {
+                return "Employer flow requires manual candidate authentication, input, or security verification";
+            }
+            if ("ASHBY_OUTCOME".equals(type)) {
+                if (Boolean.FALSE.equals(entry.get("formFound"))) {
+                    return "Ashby application form was not found on target page";
+                }
+                String ashbyResumeState = asString(entry.get("resumeUploadState"));
+                if ("NO_ARTIFACT".equals(ashbyResumeState) || "REJECTED".equals(ashbyResumeState)) {
+                    return "Ashby required résumé upload was not attached (" + ashbyResumeState + ")";
+                }
+            }
+            if ("WORKDAY_APPLICATION_OUTCOME".equals(type)) {
+                String workdayCvState = asString(entry.get("cvUploadState"));
+                if ("NO_ARTIFACT".equals(workdayCvState) || "REJECTED".equals(workdayCvState)) {
+                    return "Workday required CV upload was not attached (" + workdayCvState + ")";
+                }
+            }
+            if ("UNIVERSAL_OUTCOME".equals(type)) {
+                String univCvState = asString(entry.get("resumeUploadState"));
+                if ("NO_ARTIFACT".equals(univCvState) || "REJECTED".equals(univCvState)) {
+                    return "Universal CV upload was not attached (" + univCvState + ")";
+                }
             }
             if (entry.get("requiredGaps") instanceof List<?> gaps && !gaps.isEmpty()) {
                 for (Object gapObj : gaps) {
@@ -306,13 +342,12 @@ public class StandingAuthorizationService {
                 }
                 return gaps.size() + " mandatory question(s) remain unresolved";
             }
-            if (hasNonEmptyList(entry.get("validationErrors"))) {
+            if (hasNonEmptyList(entry.get("validationErrors")) || hasNonEmptyList(entry.get("validationErrorDetails"))) {
                 return "Form validation errors remain after preparation";
             }
             if (("UNIVERSAL".equals(planType) && "UNIVERSAL_OUTCOME".equals(type))
                     || ("ASHBY".equals(planType) && "ASHBY_OUTCOME".equals(type))
-                    || ("WORKDAY".equals(planType)
-                            && ("WORKDAY_OUTCOME".equals(type) || "WORKDAY_APPLICATION_OUTCOME".equals(type)))) {
+                    || ("WORKDAY".equals(planType) && "WORKDAY_APPLICATION_OUTCOME".equals(type))) {
                 matchedOutcome = entry;
             }
         }

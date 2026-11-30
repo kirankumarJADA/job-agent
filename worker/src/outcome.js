@@ -55,11 +55,18 @@ function zohoDocumentNote(kind, state, reason) {
  * fresh, separately-authorized attempt is ever permitted from.
  */
 function reconciliationResult(planType, submitResult) {
-  return [{
+  const entry = {
     type: 'SUBMISSION_RECONCILIATION', planType,
     category: submitResult?.category ?? 'UNKNOWN',
     evidence: submitResult?.evidence ?? 'no result was recorded',
-  }];
+  };
+  if (Array.isArray(submitResult?.validationErrors) && submitResult.validationErrors.length > 0) {
+    entry.validationErrors = submitResult.validationErrors;
+  }
+  if (Array.isArray(submitResult?.validationErrorDetails) && submitResult.validationErrorDetails.length > 0) {
+    entry.validationErrorDetails = submitResult.validationErrorDetails;
+  }
+  return [entry];
 }
 
 /**
@@ -207,10 +214,13 @@ export function computePlanOutcome(plan, runResult) {
     const univ = runResult.universalResult ?? {};
     const filledCount = (univ.filled ?? []).length;
     const gapCount = (univ.requiredGaps ?? []).length;
+    const validationErrorCount = (univ.validationErrors ?? []).length;
     const resumeState = univ.resumeUploadState ?? 'NO_FIELD';
     const note = gapCount > 0
       ? `${gapCount} mandatory question(s) need candidate input before continuing.`
-      : 'form preparation ready for candidate review and approval.';
+      : validationErrorCount > 0
+        ? `${validationErrorCount} form validation error(s) need candidate review before continuing.`
+        : 'form preparation ready for candidate review and approval.';
     return {
       outcome: 'HUMAN_REQUIRED',
       detail: `Universal form preparation finished: ${filledCount} field(s) filled, ${resumeState} CV upload; ${note}`,
@@ -229,6 +239,7 @@ export function computePlanOutcome(plan, runResult) {
         blockedResources: univ.blockedResources ?? [],
         closedShadowHosts: univ.closedShadowHosts ?? [],
         validationErrors: univ.validationErrors ?? [],
+        validationErrorDetails: univ.validationErrorDetails ?? [],
         loginSucceeded: Boolean(univ.loginSucceeded),
         signupSucceeded: Boolean(univ.signupSucceeded),
         emailVerified: Boolean(univ.emailVerified),

@@ -3429,7 +3429,7 @@ export class BrowserWorker {
       if (postSec.captchaPresent) throw new HardStopError('BLOCKED_ANTI_BOT', { stepId: step.id });
       if (postSec.mfaPresent) throw new HardStopError('UNIVERSAL_MFA_REQUIRED', { stepId: step.id });
 
-      const pauseOnThisPage = async (pagePlan, validationErrors) => {
+      const pauseOnThisPage = async (pagePlan, validationErrors = [], validationErrorDetails = []) => {
         if (this.discoveredQuestionsReporter && pagePlan.requiredGaps.length > 0) {
           await this.discoveredQuestionsReporter(plan.planId, {
             formUrl: sanitizeUrl(page.url()),
@@ -3441,6 +3441,9 @@ export class BrowserWorker {
           currentUrl: sanitizeUrl(page.url()),
           pageIndex: pageLoop,
           gapCount: pagePlan.requiredGaps.length,
+          validationErrorCount: validationErrors.length,
+          validationErrors,
+          validationErrorDetails,
         });
         return {
           pausedForInput: true,
@@ -3457,6 +3460,7 @@ export class BrowserWorker {
           blockedResources: navBlockedResources(),
           closedShadowHosts: Array.from(allClosedShadowHosts),
           validationErrors,
+          validationErrorDetails,
           loginSucceeded,
           signupSucceeded,
           emailVerified,
@@ -3464,8 +3468,9 @@ export class BrowserWorker {
       };
 
       const visibleValidationErrors = inspected.validationErrors ?? [];
+      const visibleValidationErrorDetails = inspected.validationErrorDetails ?? [];
       if (planned.requiredGaps.length > 0 || (inspected.nextButton?.selector && visibleValidationErrors.length > 0)) {
-        return pauseOnThisPage(planned, visibleValidationErrors);
+        return pauseOnThisPage(planned, visibleValidationErrors, visibleValidationErrorDetails);
       }
 
       if (inspected.nextButton?.selector) {
@@ -3493,7 +3498,7 @@ export class BrowserWorker {
           await hydrateDynamicComboboxOptions(page, inspected);
           planned = planUniversalControls(inspected, pkg);
           recordUnsupported(inspected, planned);
-          return pauseOnThisPage(planned, inspected.validationErrors ?? []);
+          return pauseOnThisPage(planned, inspected.validationErrors ?? [], inspected.validationErrorDetails ?? []);
         }
         throw new HardStopError('UNIVERSAL_STEP_NOT_ADVANCED', { stepId: step.id, pageIndex: pageLoop });
       }
@@ -3502,6 +3507,9 @@ export class BrowserWorker {
         currentUrl: sanitizeUrl(page.url()),
         pageIndex: pageLoop,
         gapCount: 0,
+        validationErrorCount: visibleValidationErrors.length,
+        validationErrors: visibleValidationErrors,
+        validationErrorDetails: visibleValidationErrorDetails,
       });
       return {
         pausedForInput: false,
@@ -3518,6 +3526,7 @@ export class BrowserWorker {
         blockedResources: navBlockedResources(),
         closedShadowHosts: Array.from(allClosedShadowHosts),
         validationErrors: visibleValidationErrors,
+        validationErrorDetails: visibleValidationErrorDetails,
         loginSucceeded,
         signupSucceeded,
         emailVerified,
@@ -3545,21 +3554,59 @@ export class BrowserWorker {
       return { confirmed: false, category: UniversalSubmitCategory.LOGIN_WALL, evidence: 'Sign-in wall intercepted submit' };
     }
 
+    await hydrateDynamicComboboxOptions(page, inspected);
     const planned = planUniversalControls(inspected, pkg);
     if (planned.requiredGaps.length > 0) {
       return {
         confirmed: false,
         category: UniversalSubmitCategory.VALIDATION_ERROR,
         evidence: `Required fields remain unresolved before submit (${planned.requiredGaps.length})`,
+        validationErrors: inspected.validationErrors ?? [],
+        validationErrorDetails: inspected.validationErrorDetails ?? [],
+      };
+    }
+    if ((inspected.validationErrors ?? []).length > 0) {
+      return {
+        confirmed: false,
+        category: UniversalSubmitCategory.VALIDATION_ERROR,
+        evidence: `Form validation errors present before submit: ${inspected.validationErrors[0]}`,
+        validationErrors: inspected.validationErrors,
+        validationErrorDetails: inspected.validationErrorDetails ?? [],
       };
     }
     const docToken = await this.#universalDocToken(page);
     const priorHandledUploads = new Set(this.lastUniversalResult?.handledUploadSignatures ?? []);
+    const normOpt = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+    const isActionNeeded = (a) => {
+      const ctrl = inspected.controls.find(
+        (c) => c.controlId === a.controlId || (c.radioOptions ?? []).some((r) => r.controlId === a.controlId)
+      );
+      if (!ctrl) return true;
+      if (a.kind === 'radio') {
+        const targetRadio = (ctrl.radioOptions ?? []).find((r) => r.controlId === a.controlId);
+        return !targetRadio?.checked;
+      }
+      if (a.kind === 'checkbox') {
+        return (ctrl.currentValue === 'true') !== Boolean(a.checked);
+      }
+      const cur = normOpt(ctrl.currentValue);
+      if (!cur) return true;
+      if (a.kind === 'select') {
+        const target = normOpt(a.value);
+        const matchedOpt = (ctrl.rawOptions ?? []).find(
+          (o) => normOpt(o.value || o.label) === target || normOpt(o.label) === target
+        );
+        if (matchedOpt) {
+          return cur !== normOpt(matchedOpt.value) && cur !== normOpt(matchedOpt.label);
+        }
+        return cur !== target;
+      }
+      // A text value the page already holds is kept only when it is the confirmed answer. An employer's
+      // prefilled default on a re-rendered step must never be submitted in place of the candidate's answer.
+      return a.value != null && cur !== normOpt(a.value);
+    };
     const missingInputs = {
-      actions: planned.actions.filter((a) => {
-        const ctrl = inspected.controls.find((c) => c.controlId === a.controlId);
-        return !ctrl?.currentValue;
-      }),
+      actions: planned.actions.filter(isActionNeeded),
       uploads: planned.uploads.filter((u) => {
         if (u.filesAttached !== 0) return false;
         const ctrl = inspected.controls.find((c) => c.controlId === u.controlId);
@@ -3589,16 +3636,37 @@ export class BrowserWorker {
           confirmed: false,
           category: UniversalSubmitCategory.VALIDATION_ERROR,
           evidence: `A selection was not reflected on the page before submit (${applied.selectionGaps.length})`,
+          validationErrors: applied.selectionGaps.map((g) => `${g.questionText}: ${g.reason}`),
+          validationErrorDetails: applied.selectionGaps.map((g) => ({
+            message: g.reason,
+            label: g.questionText ?? null,
+            questionKey: g.questionKey ?? null,
+            controlId: g.controlId ?? null,
+            frameIndex: null,
+            scope: 'field',
+            source: 'selection_verification',
+          })),
         };
       }
     }
 
     const refreshed = await inspectLiveFormDom(page);
+    if ((refreshed.validationErrors ?? []).length > 0) {
+      return {
+        confirmed: false,
+        category: UniversalSubmitCategory.VALIDATION_ERROR,
+        evidence: `Form validation errors present before submit: ${refreshed.validationErrors[0]}`,
+        validationErrors: refreshed.validationErrors,
+        validationErrorDetails: refreshed.validationErrorDetails ?? [],
+      };
+    }
     if (!refreshed.submitButton?.selector) {
       return {
         confirmed: false,
         category: UniversalSubmitCategory.FORM_STILL_PRESENT,
         evidence: 'Submit button not found on active universal application step',
+        validationErrors: refreshed.validationErrors ?? [],
+        validationErrorDetails: refreshed.validationErrorDetails ?? [],
       };
     }
 

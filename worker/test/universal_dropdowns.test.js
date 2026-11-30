@@ -1,5 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { chromium } from '@playwright/test';
 import {
   inspectLiveFormDom,
@@ -7,6 +12,9 @@ import {
   planUniversalControls,
   applyUniversalControlActions,
 } from '../src/universal_form.js';
+import { BrowserWorker } from '../src/browser_worker.js';
+import { StepType } from '../src/plan.js';
+import { computePlanOutcome } from '../src/outcome.js';
 
 /**
  * Universal-engine dropdowns in real Chromium: inspect -> hydrate -> plan -> apply, then read the live DOM.
@@ -232,4 +240,100 @@ test('a native select is verified after selection: a taken choice is filled, a r
   assert.equal(gaps[0].htmlType, 'select');
   assert.equal(gaps[0].questionKey, 'pattern');
   assert.deepEqual(gaps[0].options, ['Remote', 'Hybrid', 'On-site']);
+});
+
+test('Pass 2 UNIVERSAL_SUBMIT_CLICK hydrates lazy comboboxes (even with placeholder text) and submits the confirmed selection', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'univ-submit-combobox-'));
+  const submissions = [];
+  const server = http.createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = Buffer.concat(chunks).toString('utf8');
+    if (req.method === 'GET' && req.url === '/apply') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(KEEP_MOUNTED_PORTALS.replace(
+        '<button type="submit">Submit application</button>',
+        `<button type="submit">Submit application</button>`
+      ).replace(
+        "document.addEventListener('click', close);",
+        `document.addEventListener('click', close);
+         document.getElementById('apply').addEventListener('submit', async (e) => {
+           e.preventDefault();
+           const relocate = document.querySelector('input[name="relocate"]').value;
+           const licence = document.querySelector('input[name="licence"]').value;
+           const r = await fetch('/submit', {
+             method: 'POST',
+             headers: { 'Content-Type': 'application/json' },
+             body: JSON.stringify({ relocate, licence }),
+           });
+           if (r.ok) {
+             document.body.innerHTML = '<main class="confirmation" data-confirmation-id="CONF-CB-1">Thank you, your application was received. Confirmation CONF-CB-1.</main>';
+             history.pushState({}, '', '/confirmation');
+           }
+         });`
+      ));
+    }
+    if (req.method === 'POST' && req.url === '/submit') {
+      const parsed = JSON.parse(body || '{}');
+      if (!parsed.relocate || !parsed.licence) {
+        res.writeHead(422, { 'Content-Type': 'application/json' });
+        return res.end(JSON.stringify({ ok: false, error: 'Missing required combobox selections' }));
+      }
+      submissions.push(parsed);
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, reference: 'CONF-CB-1' }));
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const targetUrl = `http://127.0.0.1:${server.address().port}/apply`;
+    const cvBytes = Buffer.from('%PDF-1.4\n% minimal\n%%EOF\n');
+    const sha256 = crypto.createHash('sha256').update(cvBytes).digest('hex');
+    const cvPath = path.join(root, 'cv.pdf');
+    fs.writeFileSync(cvPath, cvBytes);
+    const plan = {
+      planId: 'plan-submit-cb-1',
+      planType: 'UNIVERSAL',
+      version: 1,
+      targetUrl,
+      correlation: { jobId: 'job-cb-1', applicationId: 'app-cb-1', employerDomain: '127.0.0.1' },
+      safetyContract: 'STEP_ALLOWLIST_NO_AUTO_SUBMIT',
+      submitApproved: true,
+      completedSteps: [{ stepId: 'universal-apply', status: 'COMPLETED', result: { completedPage: 1 } }],
+      steps: [
+        { id: 'navigate-application', type: StepType.NAVIGATE, policy: 'AUTO', params: { url: targetUrl } },
+        { id: 'universal-apply', type: StepType.UNIVERSAL_APPLY, policy: 'AUTO', params: { expectedUrl: targetUrl } },
+        { id: 'universal-submit-click', type: StepType.UNIVERSAL_SUBMIT_CLICK, policy: 'AUTO', params: { selector: '[data-robin-submit]' } },
+      ],
+      package: {
+        planId: 'plan-submit-cb-1',
+        applicationId: 'app-cb-1',
+        jobId: 'job-cb-1',
+        expectedUrl: targetUrl,
+        safetyContract: 'STEP_ALLOWLIST_NO_AUTO_SUBMIT',
+        allowLocalTestHosts: true,
+        profileFacts: {},
+        confirmedAnswers: [
+          { questionText: 'Are you willing to relocate?', answerText: 'No' },
+          { questionText: 'Do you hold a full UK driving licence?', answerText: 'Yes' },
+        ],
+        cv: { kind: 'cv', versionId: 'cv-v-1', sha256, jobId: 'job-cb-1', applicationId: 'app-cb-1', path: cvPath, filename: 'cv.pdf', contentType: 'application/pdf' },
+        artifacts: [{ kind: 'cv', versionId: 'cv-v-1', sha256, fileName: 'cv.pdf' }],
+      },
+    };
+    const worker = new BrowserWorker({
+      statePath: path.join(root, 'state.json'),
+      artifactDir: root,
+      stepsReporter: async () => ({ ok: true }),
+    });
+    const run = await worker.execute(plan, { approve: true, headless: true });
+    const outcome = computePlanOutcome(plan, run);
+    assert.equal(outcome.outcome, 'SUBMITTED', outcome.detail);
+    assert.deepEqual(submissions, [{ relocate: 'no', licence: 'yes' }]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
