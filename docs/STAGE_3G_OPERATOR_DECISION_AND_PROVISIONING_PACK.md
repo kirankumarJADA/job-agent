@@ -146,17 +146,16 @@ evidence.** For each item the tracker gives:
 | Harness without a record | `node staging/harness/run.mjs --commit <HEAD>` | exit **2**, `AUTHORISATION_RECORD_ABSENT`, 15/15 `BLOCKED`, nothing contacted |
 | Harness with the committed template | `--authorisation staging/harness/authorisation.example.json` | exit **2**: `PLACEHOLDER_VALUE_PRESENT`, `WRITTEN_APPROVAL_MISSING`, `NON_PRODUCTION_NOT_CONFIRMED`, `SYNTHETIC_DATA_ONLY_NOT_CONFIRMED`, `TEST_WINDOW_INVALID`, `STAGING_DATABASE_FINGERPRINT_MISSING` and more |
 
-**Limit of the configuration (finding, not fixed here).** The contract stops automatic real-job intake: scheduled
-polling, search-plan sweeps and the startup seed. It does **not** stop an authenticated user from triggering on-demand
-intake. These endpoints remain callable:
+**Limit of the configuration (procedural control during window).** The contract stops automatic real-job intake:
+scheduled polling, search-plan sweeps and the startup seed. (The earlier `POST /api/v1/jobs/seed-uk`
+exposure was fixed in `e4860cb`: restricted to `OPERATOR`/`ADMIN`, bound by `APP_SEED_UK_JOBS_ENABLED=false`
+returning `409`, and `@Profile("local")` only so under `prod` `JobSeedService` is absent.) It does **not**
+stop an authenticated user from triggering other on-demand intake endpoints:
 - operator: `/api/v1/discovery/run`, `/api/v1/discovery/linkedin/**`, `/api/v1/sources/{id}/run`;
-- any signed-in user: `/api/v1/jobs/import-url` (fetches supported boards) and `/api/v1/search-plans/{id}/run`;
-- **any signed-in user:** `POST /api/v1/jobs/seed-uk`, which calls the real-employer seeder directly and ignores
-  `app.seed.uk-jobs.enabled`.
+- any signed-in user: `/api/v1/jobs/import-url` (fetches supported boards) and `/api/v1/search-plans/{id}/run`.
 
 For the first test the control is procedural: the journey calls none of these. The evidence log must show no
-request to them, and the seed SQL refuses a database the real-employer seed has touched. `seed-uk` behaves the same in
-production, so it is recorded as a separate defect for the project owner, not changed in a Stage 3G docs pack.
+request to them, and the seed SQL refuses a database the real-employer seed has touched.
 
 ## 7. Change made (one demonstrated defect)
 

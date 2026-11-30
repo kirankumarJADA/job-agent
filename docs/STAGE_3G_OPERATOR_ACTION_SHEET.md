@@ -1,7 +1,7 @@
 # Stage 3G — Operator Action Sheet
 
-**Baseline:** `integration/wave-3` @ `e4860cba50c63f9d3dcc8e7155034924485b20f6` (CI run
-[46326497935](https://github.com/kirankumarJADA/job-agent/actions/runs/46326497935), 4/4) · **PR #21:** OPEN / DRAFT / unmerged
+**Baseline:** `integration/wave-3` pushed PR `#21` head `10377406299b3b21bc51f138c5607a94c712a5c2` (CI run
+[46362719209](https://github.com/kirankumarJADA/job-agent/actions/runs/46362719209), 4/4) · local branch has unpushed commits ahead (`integration/wave-3`; push & verify CI before referencing local HEAD as test target) · **PR #21:** OPEN / DRAFT / unmerged
 
 **Status: NO-GO.** All five decisions are unsigned, and all 12 checklist items are `Open` with no evidence. This sheet
 lists only what has to come from you or another person. The reasoning behind each item is in
@@ -89,7 +89,7 @@ the repository. Only fingerprints leave their machine.
 ## 5. Sign-off block (copy, fill in and keep with the record; dated before `window.start`)
 
 ```
-Stage 3G first controlled test: decision sign-off (baseline e4860cba50c63f9d3dcc8e7155034924485b20f6)
+Stage 3G first controlled test: decision sign-off (commit <40-char tested SHA with green CI>)
 Role holders: project owner <name>; environment owner <name>; test operator <name>; production secret holder <name>
 D1: option (a), operator-run SQL source row. Approved by <environment owner>, <ISO date>
 D2: "Unverified" is the expected Track result; receipt-trust policy unchanged. <project owner>, <ISO date>
@@ -111,10 +111,9 @@ At most two submissions, to the synthetic fixture only. No real employer, no rea
 | 5 | Seed SQL log (no refusal; one source; two accounts) | Operator (E4) |
 | 6 | Worker in-container egress probe output | Environment owner (E6) |
 | 7 | A way to run the journey: the driver passing its local tests (after A4 = "may"), or A4 = "by hand" | You (A4); the driver build follows only on your instruction |
-| 8 | The exact commit SHA to be tested, with green CI | Current candidate: `e4860cb`, CI 4/4 |
+| 8 | The exact commit SHA to be tested, with green CI | Current pushed candidate: `1037740` (CI `46362719209` 4/4); local `integration/wave-3` commits must be pushed + green CI if tested from HEAD |
 
-For condition 8: if this sheet is committed, the candidate becomes that docs-only commit, which needs green CI of its
-own.
+For condition 8: any documentation/template/batch commit must be pushed and have its own green CI before the record binds `--commit <sha>`.
 
 **On my side, once evidence arrives (nothing else is pending):**
 - check the evidence against this table. E8 runs in the staging environment, so the operator runs it, not me: staging

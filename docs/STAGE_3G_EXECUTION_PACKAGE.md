@@ -156,8 +156,10 @@ cleanup is `VERIFIED`.
    defect.
 2. Deploy the fixture as in RUNBOOK §2 (TLS Full-strict, HSTS, `workers_dev = false`, admin token as a Worker secret),
    then run the two smoke checks, which send no form data.
-3. Provision the staging database, then the backend from `staging/templates/staging-backend.env.template`. Let Flyway
-   migrate.
+3. Provision the staging database and isolated staging Redis, then the backend from
+   `staging/templates/staging-backend.env.template` (note `SPRING_PROFILES_ACTIVE=prod` requires
+   `SPRING_REDIS_HOST` and an explicit `APP_CORS_ALLOWED_ORIGINS` value, even `APP_CORS_ALLOWED_ORIGINS=`
+   when API-only). Let Flyway migrate (`V001`–`V073`).
 4. Run `staging/templates/stage3g-staging-seed.sql.template`, filled in, against the staging database. It disables
    every seeded source, registers the D1 source and creates the two accounts.
 5. Deploy the worker from `staging/templates/staging-worker.env.template`, together with the host egress deny policy.
@@ -173,8 +175,10 @@ cleanup is `VERIFIED`.
 1. Candidate: `PUT /api/v1/approval-rules` with `standingAutoSubmitEnabled: false`; withdraw any open plan; stop the
    worker.
 2. Export the §5.3 evidence. Then, as the candidate, `POST /api/v1/auth/purge-my-data`.
-3. Fixture: `POST <prefix>__robin/teardown?scenario=<slug>` for each of the four slugs, then confirm the diagnostics read
-   zero. Then `wrangler delete`, remove the DNS record, and revoke the fixture admin token.
+3. Fixture: `POST https://<record.hostname><record.pathPrefix>__robin/teardown?scenario=<slug>` with
+   `-H "Authorization: Bearer <FIXTURE_ADMIN_TOKEN>"` for each of the four slugs (`pathPrefix` ends with
+   `/`), then confirm `GET .../__robin/diagnostics?scenario=<slug>` counters read zero. Then `wrangler delete`,
+   remove the DNS record, and revoke the fixture admin token.
 4. Destroy the staging database and the backend and worker services. Revoke every staging secret, both accounts and
    any session key.
 5. Record teardown `VERIFIED` against `retentionDeadline` in the ledger. After the window closes, the harness must
