@@ -149,7 +149,8 @@ class CrossProcessAutonomousApplyE2EIT {
                 Map.entry("multipartUploads", false),
                 Map.entry("coverLetterFieldFirst", false),
                 Map.entry("coverLetterRequired", false),
-                Map.entry("coverLetterAccept", ".txt,.pdf")
+                Map.entry("coverLetterAccept", ".txt,.pdf"),
+                Map.entry("verboseWorkAuthOptions", false)
         ));
         fixtureB.reset();
         fixtureB.configure(Map.of(
@@ -1400,6 +1401,67 @@ class CrossProcessAutonomousApplyE2EIT {
         assertThat(jdbc.queryForObject(
                 "select count(*) from application_events where application_id = ? and type = 'PREPARATION'",
                 Integer.class, app.appId())).isEqualTo(3);
+    }
+
+    /**
+     * Ordinary employer forms word their options as sentences ("Yes, I am authorised to work in the UK") with opaque
+     * values. A candidate's confirmed "Yes" then matches no option, and Robin must not guess which sentence they meant.
+     * It must turn the question back into an open question carrying the employer's real options, so the candidate
+     * picks one once and the same plan then submits with exactly that option.
+     */
+    @Test
+    void phase10_aConfirmedAnswerThatMatchesNoEmployerOptionIsReopenedWithThoseOptionsAndThenSubmitted() throws Exception {
+        String question = "Are you legally authorized to work in the United Kingdom?";
+        String yesOption = "Yes, I am authorised to work in the UK";
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", false,
+                "verboseWorkAuthOptions", true));
+        SeededApp app = seedEligibleApplication("xproc-options", fixtureA.origin + "/careers/apply?role=xproc-options", true);
+        UUID planId = createPackage(app.appId());
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+
+        // 1. The confirmed "Yes" is not one of the employer's options: nothing is guessed and nothing is submitted.
+        awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(25));
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+        // 2. The candidate is asked again, with the options the employer actually offers.
+        awaitCondition(() -> {
+            Integer n = jdbc.queryForObject("""
+                    select count(*) from application_answers
+                    where application_id = ? and lower(question_text) like 'are you legally authorized to work%'
+                      and status = 'NEEDS_USER_INPUT'
+                    """, Integer.class, app.appId());
+            return n != null && n == 1;
+        }, Duration.ofSeconds(5), "the work-authorisation question to be reopened for the candidate");
+        Map<String, Object> reopened = jdbc.queryForMap("""
+                select id, validation_notes::text as notes from application_answers
+                where application_id = ? and status = 'NEEDS_USER_INPUT'
+                """, app.appId());
+        assertThat(String.valueOf(reopened.get("notes"))).contains(yesOption).contains("No, I will need sponsorship");
+
+        // 3. The candidate picks the employer's own wording and resumes the same plan.
+        HttpResponse<String> answered = candidatePut("/api/v1/application-answers/" + reopened.get("id"), Map.of(
+                "status", "ANSWERED", "answerText", yesOption, "confirmForAutofill", true));
+        assertThat(answered.statusCode()).as("answer body=%s", answered.body()).isEqualTo(200);
+        HttpResponse<String> resumed = candidatePost("/api/v1/automation/plans/" + planId + "/resume", Map.of());
+        assertThat(resumed.statusCode()).as("resume body=%s", resumed.body()).isEqualTo(200);
+
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(45));
+        worker.destroyForcibly();
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        assertThat(submissions).hasSize(1);
+        assertThat(submissions.get(0).get("workAuth")).isEqualTo("authorised");
+        // One question row, the candidate's own, now confirmed with the employer's wording.
+        Map<String, Object> row = jdbc.queryForMap("""
+                select question_text, answer_text, status, human_confirmed from application_answers
+                where application_id = ? and lower(question_text) like 'are you legally authorized to work%'
+                """, app.appId());
+        assertThat(row.get("question_text")).isEqualTo(question);
+        assertThat(row.get("answer_text")).isEqualTo(yesOption);
+        assertThat(row.get("status")).isEqualTo("ANSWERED");
+        assertThat(row.get("human_confirmed")).isEqualTo(true);
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

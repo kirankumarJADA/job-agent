@@ -35,6 +35,8 @@ let config = {
   multipartUploads: false,
   coverLetterFieldFirst: false,
   coverLetterRequired: false,
+  // Ordinary-employer wording: the work-authorisation options are sentences with non-Yes/No values (off by default).
+  verboseWorkAuthOptions: false,
 };
 
 let appInstance = null;
@@ -92,6 +94,18 @@ function rebuildApp(origin) {
       }
 
       const response = await baseApp.handle(request);
+      if (config.verboseWorkAuthOptions && request.method === 'GET' && url.pathname === baseApp.paths.applyPath
+          && response.status === 200) {
+        const html = (await response.text()).replace(
+          /(<select id="f_auth"[^>]*>)[\s\S]*?(<\/select>)/,
+          '$1<option value="">Select...</option>'
+            + '<option value="authorised">Yes, I am authorised to work in the UK</option>'
+            + '<option value="sponsorship">No, I will need sponsorship</option>$2'
+        );
+        const headers = new Headers(response.headers);
+        headers.delete('content-length');
+        return new Response(html, { status: response.status, headers });
+      }
       if (request.method === 'GET' && url.pathname === baseApp.paths.step2Path && response.status === 200) {
         let html = await response.text();
         if (!config.includeUnknownQuestion) {
@@ -169,6 +183,7 @@ server = http.createServer(async (req, res) => {
         submissions: base.submissions.map((s) => ({
           reference: s.reference, sessionId: s.sessionId, uploads: s.step1?.uploads ?? [],
           noticePeriod: s.step2?.noticePeriod ?? null,
+          workAuth: s.step1?.auth ?? null,
         })),
       }));
       return;

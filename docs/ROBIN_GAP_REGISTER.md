@@ -6,6 +6,28 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Confirmed answer that matches no employer option looped forever (2026-11-30) — **FOUND, REPRODUCED & FIXED**
+
+- **Gap:** ordinary employer forms word their options as sentences with opaque values ("Yes, I am authorised to work
+  in the UK" = `authorised`). A confirmed "Yes" matched no option, so the planner correctly refused to guess and
+  paused. But the stored question showed no open item. The live label `…Kingdom?*` was also treated as a different
+  question from the confirmed `…Kingdom?`, which created a duplicate row. Even after the candidate answered it with
+  the exact option, the stale "Yes" kept being filled, and every resume paused again.
+- **Reproduced:** `CrossProcessAutonomousApplyE2EIT#phase10_aConfirmedAnswerThatMatchesNoEmployerOption…` with the
+  real worker. The resumed plan stayed in `AWAITING_APPROVAL` with the same "does not match any form option" gap.
+- **Fix:** `ApplicationAnswerRepository.upsertUniversalDiscoveredQuestion` now:
+  - identifies a question the way the answer mapper does (a trailing `*` or "(required)" is ignored), so no
+    duplicate row is created;
+  - for select, radio or combobox fields only, reopens a confirmed answer the form does not offer as
+    `NEEDS_USER_INPUT`, carrying the employer's options and the previous answer.
+
+  Nothing is mapped or guessed.
+- **Proof:**
+  - the same test passes: one question row, the candidate picks the employer's wording, one submission with `authorised`;
+  - `ApplicationAnswerDiscoveredOptionsTest` 4/4.
+
+---
+
 ## P1 — Deferred execution package never built after document review (2026-11-30) — **FOUND, REPRODUCED & FIXED**
 
 - **Gap:** when preparation succeeded but the tailored CV or letter was still unreviewed, the pipeline recorded

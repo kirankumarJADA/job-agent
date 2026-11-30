@@ -8,7 +8,9 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -122,15 +124,15 @@ public class ApplicationAnswerRepository {
                                                   String questionText,
                                                   String htmlType,
                                                   Map<String, Object> validationNotes) {
-        String normalizedText = questionText == null ? "" : questionText.trim().toLowerCase().replaceAll("\\s+", " ");
+        String normalizedText = normalizeQuestion(questionText);
         List<ApplicationAnswerRecord> existing = findByJobAndProfileScoped(profileId, jobId, applicationId);
         for (ApplicationAnswerRecord row : existing) {
-            String rowNormalized = row.questionText() == null ? ""
-                    : row.questionText().trim().toLowerCase().replaceAll("\\s+", " ");
+            String rowNormalized = normalizeQuestion(row.questionText());
             Object existingKey = row.validationNotes() == null ? null : row.validationNotes().get("questionKey");
             boolean sameQuestion = (!normalizedText.isEmpty() && normalizedText.equals(rowNormalized))
                     || (questionKey != null && !questionKey.isBlank() && questionKey.equals(String.valueOf(existingKey)));
             if (sameQuestion) {
+                reopenIfNotAnOfferedOption(row, htmlType, validationNotes);
                 return row.id();
             }
         }
@@ -138,6 +140,57 @@ public class ApplicationAnswerRepository {
                 || "checkbox".equalsIgnoreCase(htmlType) ? "STRUCTURED_FIELD" : "UNIVERSAL_DISCOVERED";
         return insert(profileId, jobId, applicationId, questionText, questionType, "",
                 new BigDecimal("0.00"), "NEEDS_USER_INPUT", validationNotes);
+    }
+
+    /**
+     * The question identity the answer mapper uses ({@code UniversalFieldMapper.normalize}): a trailing required
+     * marker ("*" or "(required)") is page decoration, not part of the question. Before this, the live label
+     * "…Kingdom?*" created a second row beside the candidate's confirmed "…Kingdom?" answer, and the stale one kept
+     * being filled.
+     */
+    static String normalizeQuestion(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("\\p{Cntrl}", " ")
+                .replaceAll("\\s+", " ")
+                .trim()
+                .replaceAll("\\s*\\*\\s*$", "")
+                .replaceAll("(?i)\\s*\\(required\\)\\s*$", "")
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private static String normalizeOption(String raw) {
+        return raw == null ? "" : raw.replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * A confirmed answer the employer's form does not offer ("Yes" against "Yes, I am authorised to work in the UK")
+     * is never mapped onto one of the employer's sentences: that would be choosing for the candidate. The worker
+     * reports it as a required gap with the real options, and this turns the candidate's answer back into an open
+     * question carrying those options, so they pick one once. Without it the row stayed ANSWERED, no question was
+     * shown, and every resume refilled the same unmatched answer.
+     */
+    private void reopenIfNotAnOfferedOption(ApplicationAnswerRecord row, String htmlType, Map<String, Object> notes) {
+        if (!"ANSWERED".equals(row.status()) || !row.humanConfirmed()) return;
+        if (!("select".equalsIgnoreCase(htmlType) || "radio".equalsIgnoreCase(htmlType)
+                || "combobox".equalsIgnoreCase(htmlType))) return;
+        Object reported = notes == null ? null : notes.get("options");
+        if (!(reported instanceof List<?> options) || options.isEmpty()) return;
+        String answer = normalizeOption(row.answerText());
+        if (answer.isEmpty()) return;
+        for (Object option : options) {
+            if (answer.equals(normalizeOption(String.valueOf(option)))) return;
+        }
+        Map<String, Object> merged = new LinkedHashMap<>(row.validationNotes() == null ? Map.of() : row.validationNotes());
+        merged.putAll(notes);
+        merged.put("reopenedReason", "CONFIRMED_ANSWER_NOT_AN_EMPLOYER_OPTION");
+        merged.put("previousAnswer", row.answerText());
+        jdbcTemplate.update("""
+                update application_answers set status = 'NEEDS_USER_INPUT', human_confirmed = false,
+                    validation_notes = ?::jsonb, updated_at = now()
+                where id = ? and status = 'ANSWERED'
+                """, JdbcConversions.toJson(merged, objectMapper), row.id());
     }
 
     public UUID insert(UUID profileId, UUID jobId, UUID applicationId,
