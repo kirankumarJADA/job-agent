@@ -757,6 +757,41 @@ public class AutomationController {
             return ResponseEntity.status(400).body(Map.of(
                     "error", "a real submission attempt can never resolve to HUMAN_REQUIRED; report RECONCILIATION_REQUIRED instead"));
         }
+        // Once the PRE_SUBMIT_ATTEMPTING fence is recorded the submit click may already have reached the
+        // employer. The worker reports FAILED or BLOCKED_ANTI_BOT from its generic error handler whenever anything
+        // throws after that point (a click or navigation timeout, the confirmation page tearing down the DOM
+        // probe, the page identity check after an off-origin redirect, a SUBMITTED report that could not be
+        // recorded). Recording that outcome would claim nothing was sent and let re-prepare requeue the plan, so
+        // the attempt is moved to RECONCILIATION_REQUIRED instead, as the stale-lease sweeper does for a worker
+        // that died after the fence. The category is not one reconcile() ever prepares a retry from.
+        if (("FAILED".equals(outcome) || "BLOCKED_ANTI_BOT".equals(outcome) || "COMPLETED".equals(outcome))
+                && plans.hasPreSubmitAttemptCheckpoint(id)) {
+            String planType = plans.findById(id).map(this::planTypeOf).orElse("UNKNOWN");
+            String detail = r.detail() == null ? "" : r.detail();
+            String evidence = "The worker reported " + outcome + " after the pre-submit fence was recorded, so the "
+                    + "submit click may already have reached the employer: " + detail;
+            Map<String, Object> reconciliation = new LinkedHashMap<>();
+            reconciliation.put("type", "SUBMISSION_RECONCILIATION");
+            reconciliation.put("planType", planType);
+            reconciliation.put("category", "WORKER_OUTCOME_AFTER_PRE_SUBMIT_FENCE");
+            reconciliation.put("reportedOutcome", outcome);
+            reconciliation.put("evidence", evidence.length() > 4000 ? evidence.substring(0, 4000) : evidence);
+            if (!plans.transitionWithResult(id, "RUNNING", "RECONCILIATION_REQUIRED", new ArrayList<>(List.of(reconciliation)))) {
+                return ResponseEntity.status(409).body(Map.of("error", "illegal or unsafe transition"));
+            }
+            audit.write(new AuditEntry(ownerContext.actorOr("worker"), "AUTOMATION_PLAN_RECONCILIATION_REQUIRED",
+                    "AUTOMATION_PLAN", id, null,
+                    Map.of("reason", "WORKER_OUTCOME_AFTER_PRE_SUBMIT_FENCE", "reportedOutcome", outcome, "detail", detail),
+                    null, UuidV7.generate()));
+            metrics.planOutcome("RECONCILIATION_REQUIRED");
+            notifyPlanOutcome(id, "RECONCILIATION_REQUIRED",
+                    "A submission attempt ended with " + outcome + " after the submit step had started: " + detail);
+            return ResponseEntity.status(422).body(Map.of(
+                    "error", "the pre-submit fence is recorded for this plan, so " + outcome
+                            + " cannot be recorded; the attempt now requires reconciliation",
+                    "code", "PRE_SUBMIT_FENCE_RECORDED",
+                    "status", "RECONCILIATION_REQUIRED"));
+        }
         if ("SUBMITTED".equals(outcome)) {
             return completeRealSubmission(id, r);
         }
