@@ -858,6 +858,12 @@ async function inspectLiveFormDomOnce(page) {
             }
           }
 
+          // A text input that drives a suggestion popup (React Select, MUI Autocomplete, searchable dropdowns). It keeps
+          // its text htmlType so a verified answer is still planned for it, but applyUniversalControlActions only
+          // completes it by selecting a single exact rendered suggestion, never as free text.
+          const typeahead = lowerTag === 'input' && ['text', 'search'].includes(type)
+            && (roleAttr === 'combobox' || ['list', 'both'].includes((el.getAttribute('aria-autocomplete') || '').toLowerCase()));
+
           controls.push({
             controlId: cid,
             frameIndex,
@@ -865,6 +871,7 @@ async function inspectLiveFormDomOnce(page) {
             tagName: lowerTag,
             htmlType: type,
             role: roleAttr,
+            typeahead,
             label,
             nameAttr: clean(el.getAttribute('name')),
             idAttr: clean(el.id),
@@ -1543,8 +1550,8 @@ const SELECTION_VERIFY_TIMEOUT_MS = 1500;
  * listbox in the DOM, hidden; searching all of them clicked the first match in document order, which could be
  * another question's hidden "Yes". Unrendered or disabled options are never clicked, and any ambiguity picks nothing.
  */
-async function pickComboboxOption(loc, targetText) {
-  return loc.evaluate((el, target) => {
+async function pickComboboxOption(loc, targetText, { click = true } = {}) {
+  return loc.evaluate((el, { target, click }) => {
     const clean = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
     const rendered = (n) => n.getClientRects().length > 0
       && !['hidden', 'collapse'].includes(window.getComputedStyle(n).visibility)
@@ -1574,9 +1581,84 @@ async function pickComboboxOption(loc, targetText) {
     }
     const chosen = matches[0];
     const picked = { label: clean(chosen.textContent).toLowerCase(), value: clean(chosen.getAttribute('data-value')).toLowerCase() };
+    if (!click) return { picked: false, found: true, expected: picked, options: labels };
     chosen.click();
     return { picked: true, expected: picked, options: labels };
-  }, targetText, { timeout: 2000 }).catch(() => ({ picked: false, reason: 'WIDGET_UNAVAILABLE', options: [] }));
+  }, { target: targetText, click }, { timeout: 2000 }).catch(() => ({ picked: false, reason: 'WIDGET_UNAVAILABLE', options: [] }));
+}
+
+/** Case-insensitive, whitespace-collapsed form of an answer, as option labels are compared. */
+const normalizeOptionText = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+
+const TYPEAHEAD_SUGGESTION_TIMEOUT_MS = 4000;
+const TYPEAHEAD_POLL_MS = 150;
+
+/**
+ * True for a text input that drives a suggestion popup: `<input role="combobox">` (React Select, MUI Autocomplete,
+ * Headless UI, Downshift, ...) or an input with aria-autocomplete="list"/"both" (older React Select).
+ */
+async function isTypeaheadInput(loc) {
+  return loc.evaluate((el) => el.tagName === 'INPUT'
+    && ['text', 'search'].includes((el.type || 'text').toLowerCase())
+    && ((el.getAttribute('role') || '').toLowerCase() === 'combobox'
+      || ['list', 'both'].includes((el.getAttribute('aria-autocomplete') || '').toLowerCase())), undefined, { timeout: 1000 })
+    .catch(() => false);
+}
+
+/**
+ * Waits until the typeahead's own rendered suggestions settle on a definite answer: a single exact match (or several)
+ * that stays the same across two consecutive polls, since async results may still be replacing stale ones. Returns
+ * the last read-only pick result: `found`, an ambiguity, or the reason nothing matched by the deadline.
+ */
+async function waitForTypeaheadMatch(loc, target) {
+  const deadline = Date.now() + TYPEAHEAD_SUGGESTION_TIMEOUT_MS;
+  let previous = null;
+  for (;;) {
+    const result = await pickComboboxOption(loc, target, { click: false });
+    const definite = result.found || result.reason === 'AMBIGUOUS_OPTION';
+    const signature = JSON.stringify([result.found, result.reason, result.options]);
+    if (definite && previous === signature) return result;
+    previous = definite ? signature : null;
+    if (Date.now() >= deadline) return result;
+    await new Promise((resolve) => setTimeout(resolve, TYPEAHEAD_POLL_MS));
+  }
+}
+
+/**
+ * Typeahead / searchable dropdown: types the verified answer, waits for the suggestions the widget actually renders,
+ * clicks only a single exact (case- and whitespace-insensitive) match in the input's own listbox, then blurs the input
+ * and verifies the choice in the live DOM. Blurring first matters: the typed text alone equals the answer, and
+ * widgets that did not take the option (React Select, MUI clearOnBlur) drop it on blur. Anything else is a gap, and
+ * typed text that was not committed is cleared rather than left behind as free text.
+ */
+async function applyTypeaheadSelection(page, loc, action) {
+  const target = normalizeOptionText(action.value);
+  const typed = String(action.value ?? '').replace(/\s+/g, ' ').trim();
+  let result = { picked: false, reason: 'WIDGET_NOT_OPENED', options: [] };
+  const opened = target !== '' && await loc.click({ timeout: 5000 }).then(() => true).catch(() => false);
+  if (opened) {
+    const editable = await loc.isEditable({ timeout: 1000 }).catch(() => false);
+    const entered = !editable || await loc.fill('', { timeout: 5000 })
+      .then(() => loc.pressSequentially(typed, { delay: 25, timeout: 5000 + typed.length * 50 }))
+      .then(() => true).catch(() => false);
+    if (entered) {
+      result = await waitForTypeaheadMatch(loc, target);
+      if (result.found) result = await pickComboboxOption(loc, target);
+    } else {
+      result = { picked: false, reason: 'TEXT_NOT_ENTERED', options: [] };
+    }
+  }
+  await loc.blur({ timeout: 1000 }).catch(() => {});
+  const reflected = result.picked && await waitForSelectionReflected(loc, result.expected);
+  if (reflected) return null;
+  await loc.focus({ timeout: 1000 }).catch(() => {});
+  await page.keyboard.press('Escape').catch(() => {});
+  if (await loc.isEditable({ timeout: 1000 }).catch(() => false)) {
+    const leftover = await loc.inputValue({ timeout: 1000 }).catch(() => '');
+    if (leftover && normalizeOptionText(leftover) === target) await loc.fill('', { timeout: 2000 }).catch(() => {});
+  }
+  await loc.blur({ timeout: 1000 }).catch(() => {});
+  return selectionGap(loc, action, 'combobox', result.options ?? [], result.picked ? 'NOT_REFLECTED' : result.reason);
 }
 
 /**
@@ -1649,6 +1731,9 @@ async function selectionGap(loc, action, htmlType, options, reason) {
 /**
  * Executes planned DOM actions & SHA-256 verified file uploads strictly via data-robin-control-id.
  *
+ * A `fill` or `select` action on a typeahead input (`<input role="combobox">`, aria-autocomplete list/both) types the
+ * answer and selects a single exact rendered suggestion (see applyTypeaheadSelection); it is never left as free text.
+ *
  * Every `select` action is verified against the live DOM afterwards. One that is not reflected (the option was
  * missing, ambiguous, refused or reverted by the widget, or the control vanished) is returned in `selectionGaps` as
  * a REQUIRED gap; the caller must report it and must not count the field as filled.
@@ -1664,7 +1749,11 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
       }
       continue;
     }
-    if (action.kind === 'fill') {
+    if ((action.kind === 'fill' || action.kind === 'select') && await isTypeaheadInput(loc)) {
+      // A typeahead is never filled as free text: the answer must be one of the suggestions the widget renders.
+      const gap = await applyTypeaheadSelection(page, loc, action);
+      if (gap) selectionGaps.push(gap);
+    } else if (action.kind === 'fill') {
       await loc.fill(String(action.value));
     } else if (action.kind === 'select') {
       const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'select');
@@ -1684,7 +1773,7 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
           await page.locator('[role="option"]:visible').first().waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
         }
         const result = opened
-          ? await pickComboboxOption(loc, target.toLowerCase())
+          ? await pickComboboxOption(loc, normalizeOptionText(target))
           : { picked: false, reason: 'WIDGET_NOT_OPENED', options: [] };
         const reflected = result.picked && await waitForSelectionReflected(loc, result.expected);
         if (!reflected) {
