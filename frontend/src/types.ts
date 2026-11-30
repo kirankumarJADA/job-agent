@@ -166,17 +166,25 @@ export interface WorkEligibility {
 }
 
 /** READ-ONLY execution package: Robin's per-field form decision record. */
+/**
+ * GET /automation/plans/{id}/package. A GREENHOUSE plan's package is
+ * ExecutionPackageService.ExecutionPackage (candidate, fields, humanRequired, ...).
+ * Every other plan type returns its stored package verbatim, which has none of
+ * those: UNIVERSAL carries the candidate facts as `profileFacts`, and the
+ * ASHBY/LEVER/WORKDAY/ZOHO_RECRUIT packages carry only documents.
+ */
 export interface AutomationPackageView {
-  planId: string;
-  applicationId: string;
-  jobId: string;
-  expectedUrl: string;
-  candidate: { email: string; fullName: string; phone: string; location: string };
+  planId?: string;
+  applicationId?: string;
+  jobId?: string;
+  expectedUrl?: string;
+  candidate?: { email: string; fullName: string; phone: string; location: string };
+  profileFacts?: { email?: string; fullName?: string; phone?: string; location?: string };
   cv?: { versionId: string; sha256: string; fileName: string } | null;
   coverLetter?: { versionId: string; sha256: string; fileName: string } | null;
-  artifacts: Array<{ kind: string; versionId: string; sha256: string; fileName: string }>;
-  answers: Array<{ questionText: string; answerText: string; source: string }>;
-  fields: Array<{
+  artifacts?: Array<{ kind: string; versionId: string; sha256: string; fileName: string }>;
+  answers?: Array<{ questionText: string; answerText: string; source: string }>;
+  fields?: Array<{
     key: string | null;
     label: string;
     htmlType: string;
@@ -186,10 +194,11 @@ export interface AutomationPackageView {
     value: string;
     reason: string;
   }>;
-  human: Array<{ key: string; label: string; classification: string; reason: string }>;
-  unsupported: Array<{ key: string; label: string; classification: string; reason: string }>;
-  requiredGaps: Array<{ key: string; label: string; classification: string; reason: string }>;
-  safetyContract: string;
+  /** ExecutionPackage.humanRequired (REQUIRES_HUMAN and HARD_STOP fields). */
+  humanRequired?: Array<{ key: string; label: string; classification: string; reason: string }>;
+  unsupported?: Array<{ key: string; label: string; classification: string; reason: string }>;
+  requiredGaps?: Array<{ key: string; label: string; classification: string; reason: string }>;
+  safetyContract?: string;
 }
 
 /**

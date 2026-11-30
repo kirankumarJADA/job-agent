@@ -524,6 +524,10 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
     if (open && !data && !error) load();
   }, [open, data, error, load]);
 
+  // Only a GREENHOUSE package has `candidate`; a UNIVERSAL one carries the same facts as `profileFacts`.
+  const known = data?.pkg.candidate ?? data?.pkg.profileFacts ?? {};
+  const requiredGaps = data?.pkg.requiredGaps ?? [];
+
   const blockedEvents = (data?.timeline ?? []).filter((event) =>
     event.type === 'AUTOMATION_PLAN_FAILED'
     || event.type === 'HARD_STOP'
@@ -547,9 +551,9 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
               <div>
                 <p className="font-semibold text-ink-soft">What Robin knows about you</p>
                 <p className="mt-1 text-ink-muted">
-                  {data.pkg.candidate.fullName || '—'} · {data.pkg.candidate.email || '—'}
-                  {data.pkg.candidate.phone ? ` · ${data.pkg.candidate.phone}` : ''}
-                  {data.pkg.candidate.location ? ` · ${data.pkg.candidate.location}` : ''}
+                  {known.fullName || '—'} · {known.email || '—'}
+                  {known.phone ? ` · ${known.phone}` : ''}
+                  {known.location ? ` · ${known.location}` : ''}
                   {data.pkg.cv ? ' · tailored CV attached' : ' · no CV attached'}
                   {data.pkg.coverLetter ? ' · cover letter attached' : ''}
                 </p>
@@ -576,7 +580,7 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
                 <p className="font-semibold text-ink-soft">What Robin could not determine</p>
                 {(() => {
                   const undetermined = [
-                    ...(data.pkg.human ?? []),
+                    ...(data.pkg.humanRequired ?? []),
                     ...(data.pkg.unsupported ?? []),
                     ...(data.pkg.fields ?? [])
                       .filter((field) => field.classification === 'REQUIRES_HUMAN' || field.classification === 'UNSUPPORTED')
@@ -604,9 +608,9 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
               </div>
               <div>
                 <p className="font-semibold text-ink-soft">What Robin needs from you</p>
-                {(data.pkg.requiredGaps ?? []).length > 0 ? (
+                {requiredGaps.length > 0 ? (
                   <ul className="mt-1 space-y-0.5 text-amber-300">
-                    {data.pkg.requiredGaps.map((gap) => (
+                    {requiredGaps.map((gap) => (
                       <li key={`${gap.key}-${gap.reason}`}>
                         {gap.label || gap.key}: {gap.reason}
                       </li>
