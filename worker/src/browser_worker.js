@@ -2966,6 +2966,42 @@ export class BrowserWorker {
       return values.identity;
     };
 
+    // A click on Next/Continue only asks the employer's page to move on. The step is done once the page
+    // shows a different step: another URL, another step indicator, or another set of fields. Until then
+    // it may still be saving (button disabled, spinner), may have rejected the step with validation
+    // errors, or may have ignored the click. Fields are told apart by name or id, and by label only when
+    // they have neither, so error text a site writes into a label does not pass for a new step.
+    const stepAdvanceTimeoutMs = 8000;
+    const stepAdvancePollMs = 150;
+    const stepFingerprint = (state) => JSON.stringify([
+      state.url,
+      state.stepHint ?? '',
+      (state.controls ?? []).map((c) => `${c.frameIndex}|${c.htmlType}|${c.nameAttr || c.idAttr || c.label}`).sort(),
+    ]);
+    const awaitStepAdvance = async (beforeFingerprint) => {
+      const deadline = Date.now() + stepAdvanceTimeoutMs;
+      for (;;) {
+        await page.waitForLoadState('domcontentloaded').catch(() => {});
+        this.#assertUniversalIdentity(page, plan);
+        const after = await inspectLiveFormDom(page);
+        const sig = after.securitySignals ?? {};
+        // CAPTCHA, MFA and sign-in gates are handled, exactly as before, at the top of the page loop.
+        if (sig.captchaPresent || sig.mfaPresent || sig.loginWallPresent || sig.signupWallPresent || sig.emailVerificationPresent) {
+          return { outcome: 'INTERRUPTED', inspected: after };
+        }
+        const changed = stepFingerprint(after) !== beforeFingerprint;
+        // A save in flight can blank the step (no fields and no buttons): that is not the next step yet.
+        const actionable = after.controls.length > 0 || Boolean(after.nextButton || after.submitButton || after.applyRevealButton);
+        if (changed && actionable) return { outcome: 'ADVANCED', inspected: after };
+        if (!changed && (after.validationErrors ?? []).length > 0) return { outcome: 'REJECTED', inspected: after };
+        if (Date.now() >= deadline) return { outcome: changed ? 'ADVANCED' : 'STALLED', inspected: after };
+        await page.waitForTimeout(stepAdvancePollMs);
+      }
+    };
+    // A resumed pass skips filling a page an earlier pass completed; if that page then refuses to advance
+    // (a reloaded single-page form starts again empty), it is filled once more before anything is reported.
+    const refilledResumedPages = new Set();
+
     let pageLoop = 1;
     let authSteps = 0;
     while (pageLoop <= maxPages) {
@@ -3383,27 +3419,26 @@ export class BrowserWorker {
       if (postSec.captchaPresent) throw new HardStopError('BLOCKED_ANTI_BOT', { stepId: step.id });
       if (postSec.mfaPresent) throw new HardStopError('UNIVERSAL_MFA_REQUIRED', { stepId: step.id });
 
-      const visibleValidationErrors = inspected.validationErrors ?? [];
-      if (planned.requiredGaps.length > 0 || (inspected.nextButton?.selector && visibleValidationErrors.length > 0)) {
-        if (this.discoveredQuestionsReporter && planned.requiredGaps.length > 0) {
+      const pauseOnThisPage = async (pagePlan, validationErrors) => {
+        if (this.discoveredQuestionsReporter && pagePlan.requiredGaps.length > 0) {
           await this.discoveredQuestionsReporter(plan.planId, {
             formUrl: sanitizeUrl(page.url()),
             pageIndex: pageLoop,
-            questions: planned.requiredGaps,
+            questions: pagePlan.requiredGaps,
           });
         }
         await this.#reportUniversalPhase(plan, pageLoop * 10 + 8, `phase-paused-p${pageLoop}`, 'PAUSED', {
           currentUrl: sanitizeUrl(page.url()),
           pageIndex: pageLoop,
-          gapCount: planned.requiredGaps.length,
+          gapCount: pagePlan.requiredGaps.length,
         });
         return {
           pausedForInput: true,
           pageIndex: pageLoop,
           completedPages: [...completedPages],
           filled: [...allFilled],
-          requiredGaps: planned.requiredGaps,
-          skippedOptional: planned.skippedOptional,
+          requiredGaps: pagePlan.requiredGaps,
+          skippedOptional: pagePlan.skippedOptional,
           unsupported: Array.from(allUnsupported.values()),
           resumeUploadState,
           coverLetterUploadState,
@@ -3411,25 +3446,46 @@ export class BrowserWorker {
           currentUrl: sanitizeUrl(page.url()),
           blockedResources: navBlockedResources(),
           closedShadowHosts: Array.from(allClosedShadowHosts),
-          validationErrors: visibleValidationErrors,
+          validationErrors,
           loginSucceeded,
           signupSucceeded,
           emailVerified,
         };
+      };
+
+      const visibleValidationErrors = inspected.validationErrors ?? [];
+      if (planned.requiredGaps.length > 0 || (inspected.nextButton?.selector && visibleValidationErrors.length > 0)) {
+        return pauseOnThisPage(planned, visibleValidationErrors);
       }
 
       if (inspected.nextButton?.selector) {
-        completedPages.add(pageLoop);
-        await this.#reportUniversalPhase(plan, pageLoop * 10 + 3, `phase-completed-p${pageLoop}`, 'COMPLETED', {
-          completedPage: pageLoop,
-          currentUrl: sanitizeUrl(page.url()),
-        });
+        const leavingUrl = sanitizeUrl(page.url());
+        const beforeFingerprint = stepFingerprint(inspected);
         await this.#retry(() => page.locator(inspected.nextButton.selector).click());
-        await page.waitForLoadState('domcontentloaded').catch(() => {});
-        await page.waitForTimeout(200);
-        this.#assertUniversalIdentity(page, plan);
-        pageLoop += 1;
-        continue;
+        const advance = await awaitStepAdvance(beforeFingerprint);
+        if (advance.outcome === 'ADVANCED') {
+          completedPages.add(pageLoop);
+          await this.#reportUniversalPhase(plan, pageLoop * 10 + 3, `phase-completed-p${pageLoop}`, 'COMPLETED', {
+            completedPage: pageLoop,
+            currentUrl: leavingUrl,
+          });
+          pageLoop += 1;
+          continue;
+        }
+        if (advance.outcome === 'INTERRUPTED') continue;
+        if (pageAlreadyCompleted && !refilledResumedPages.has(pageLoop)) {
+          refilledResumedPages.add(pageLoop);
+          completedPages.delete(pageLoop);
+          continue;
+        }
+        if (advance.outcome === 'REJECTED') {
+          inspected = advance.inspected;
+          await hydrateDynamicComboboxOptions(page, inspected);
+          planned = planUniversalControls(inspected, pkg);
+          recordUnsupported(inspected, planned);
+          return pauseOnThisPage(planned, inspected.validationErrors ?? []);
+        }
+        throw new HardStopError('UNIVERSAL_STEP_NOT_ADVANCED', { stepId: step.id, pageIndex: pageLoop });
       }
 
       await this.#reportUniversalPhase(plan, pageLoop * 10 + 9, `phase-ready-p${pageLoop}`, 'PAUSED', {
