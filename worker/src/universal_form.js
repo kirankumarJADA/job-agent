@@ -681,19 +681,102 @@ async function inspectLiveFormDomOnce(page) {
     const CONTROL_TAGS = new Set(['INPUT', 'SELECT', 'TEXTAREA']);
     const BUTTON_TAGS = new Set(['BUTTON']);
     const allErrors = [];
+    const errorDetails = [];
+
+    // Validation errors. A message counts only while it is visible and has text, so hidden or empty error
+    // templates never do. Error-styled elements (alert role, error class) that hold no field are messages; the
+    // nearest wrapper holding exactly one field ties a message to that field, otherwise it is form-level. A field
+    // marked aria-invalid="true" also reports the elements its aria-errormessage names, or else those its
+    // aria-describedby names (only the error-styled ones when some are); describedby text of a valid field is
+    // helper text and never an error. Field errors name their question in the message and in the details.
+    const ERROR_CLASS_SUFFIX = '(?:message|messages|msg|text|feedback|summary|list|banner|alert|notice|box|block|container|hint|detail|details)';
+    const errorClassToken = new RegExp(`(?:^|[-_])(?:error|errors|invalid)(?:[-_]{0,2}${ERROR_CLASS_SUFFIX})?$`, 'i');
+    const camelErrorClassToken = new RegExp(`[a-z0-9](?:Error|Errors|Invalid)(?:${ERROR_CLASS_SUFFIX.replace(/\b([a-z])/g, (m) => m.toUpperCase())})?$`);
+    const hasErrorStyle = (el) => (el.getAttribute('role') || '').toLowerCase() === 'alert'
+      || Array.from(el.classList || []).some((t) => t === 'invalid-feedback' || errorClassToken.test(t) || camelErrorClassToken.test(t));
+    const isErrorMessageElement = (el) => {
+      const tag = el.tagName.toUpperCase();
+      if (CONTROL_TAGS.has(tag) || tag === 'LABEL' || tag === 'LEGEND' || tag === 'OPTION') return false;
+      if (!(hasErrorStyle(el) || el.getAttribute('aria-invalid') === 'true')) return false;
+      return !el.querySelector('input, select, textarea, [role="combobox"], [role="radiogroup"]');
+    };
+    const messageOf = (el) => (el && isElementVisible(el) ? clean(el.getAttribute('data-error-message') || el.textContent) : '');
+    const questionLabel = (label) => clean(label).replace(/\s*\(required\)\s*$/i, '').replace(/\s*\*+\s*$/, '').trim();
+    const recordError = (message, control, source) => {
+      if (!message) return;
+      const label = control ? control.label || '' : null;
+      const shortLabel = control ? questionLabel(label) : '';
+      const text = shortLabel ? `${shortLabel}: ${message}` : message;
+      if (allErrors.includes(text)) return;
+      allErrors.push(text);
+      errorDetails.push({
+        message,
+        label,
+        questionKey: control ? (control.nameAttr || control.idAttr || null) : null,
+        controlId: control ? control.controlId : null,
+        frameIndex: control ? control.frameIndex : null,
+        scope: control ? 'field' : 'form',
+        source,
+      });
+    };
+    const collectValidationErrors = (collected, frameIndex) => {
+      const byControlId = new Map();
+      for (const c of controls) {
+        if (c.frameIndex !== frameIndex) continue;
+        byControlId.set(c.controlId, c);
+        for (const o of c.radioOptions || []) byControlId.set(o.controlId, c);
+      }
+      const fieldEls = [];
+      for (const { el, rootNode } of collected) {
+        const control = byControlId.get(el.getAttribute('data-robin-control-id'));
+        if (control && !isHiddenHoneypot(el, rootNode)) fieldEls.push({ el, rootNode, control });
+      }
+      const claimed = new Set();
+      const isClaimed = (el) => Array.from(claimed).some((c) => c === el || c.contains(el) || el.contains(c));
+      const byId = (rootNode, id) => rootNode.getElementById?.(id) || rootNode.ownerDocument?.getElementById(id) || null;
+      const refs = (rootNode, attr, ...hosts) => hosts.flatMap((h) => (h?.getAttribute(attr) || '').split(/\s+/))
+        .filter(Boolean).map((id) => byId(rootNode, id)).filter((r) => r && messageOf(r));
+
+      for (const { el, rootNode, control } of fieldEls) {
+        const group = el.closest('[role="radiogroup"], [role="group"], fieldset');
+        const invalid = el.getAttribute('aria-invalid') === 'true' || group?.getAttribute('aria-invalid') === 'true';
+        if (!invalid) continue;
+        // A field that names its own error message never falls back to its description (helper text).
+        const namesErrorMessage = Boolean(el.getAttribute('aria-errormessage') || group?.getAttribute('aria-errormessage'));
+        const errorRefs = refs(rootNode, 'aria-errormessage', el, group);
+        const describedRefs = namesErrorMessage ? [] : refs(rootNode, 'aria-describedby', el, group);
+        const styledRefs = describedRefs.filter((r) => hasErrorStyle(r) || r.getAttribute('aria-live'));
+        const chosen = errorRefs.length > 0 ? errorRefs : (styledRefs.length > 0 ? styledRefs : describedRefs);
+        for (const r of chosen) {
+          if (isClaimed(r)) continue;
+          claimed.add(r);
+          recordError(messageOf(r), control, errorRefs.length > 0 ? 'aria-errormessage' : 'aria-describedby');
+        }
+        if (chosen.length === 0 && el.getAttribute('data-error-message')) recordError(messageOf(el), control, 'data-error-message');
+      }
+
+      const STOP_TAGS = new Set(['FORM', 'BODY', 'HTML', 'MAIN', 'SECTION', 'ARTICLE', 'DIALOG']);
+      const candidates = collected.map(({ el }) => el).filter((el) => isErrorMessageElement(el) && messageOf(el));
+      for (const el of candidates) {
+        if (isClaimed(el) || candidates.some((other) => other !== el && other.contains(el))) continue;
+        claimed.add(el);
+        let owner = null;
+        for (let anc = el.parentElement, depth = 0; anc && depth < 4 && !STOP_TAGS.has(anc.tagName.toUpperCase())
+            && anc.getAttribute('role') !== 'dialog'; anc = anc.parentElement, depth += 1) {
+          const held = new Set(fieldEls.filter((f) => anc.contains(f.el)).map((f) => f.control));
+          if (held.size === 0) continue;
+          if (held.size === 1) owner = Array.from(held)[0];
+          break;
+        }
+        recordError(messageOf(el), owner, owner ? 'field' : 'form');
+      }
+    };
 
     for (const { doc, frameIndex } of docList) {
       const collected = collectElements(doc);
       for (const { el, rootNode, inShadowDom } of collected) {
         const tag = el.tagName.toUpperCase();
         const roleAttr = (el.getAttribute('role') || '').toLowerCase();
-
-        if ((roleAttr === 'alert' || el.classList?.contains('error') || el.classList?.contains('field-error')
-            || el.classList?.contains('invalid-feedback') || el.getAttribute('aria-invalid') === 'true')
-            && isElementVisible(el)) {
-          const errText = clean(el.getAttribute('data-error-message') || el.textContent);
-          if (errText) allErrors.push(errText);
-        }
 
         const isControl = CONTROL_TAGS.has(tag) || roleAttr === 'combobox' || roleAttr === 'radiogroup';
         if (isControl) {
@@ -801,6 +884,8 @@ async function inspectLiveFormDomOnce(page) {
           continue;
         }
       }
+
+      collectValidationErrors(collected, frameIndex);
 
       const buttons = collected
         .filter(({ el }) => BUTTON_TAGS.has(el.tagName.toUpperCase())
@@ -1031,7 +1116,8 @@ async function inspectLiveFormDomOnce(page) {
       emailVerification,
       authSwitchSignupSelector,
       authSwitchLoginSelector,
-      validationErrors: Array.from(new Set(allErrors)),
+      validationErrors: allErrors,
+      validationErrorDetails: errorDetails,
       stepHint: stepText,
       securitySignals: {
         captchaPresent,
