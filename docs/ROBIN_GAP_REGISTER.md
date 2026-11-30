@@ -6,6 +6,49 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Parallel batch: eight reproduced gaps fixed across forms, navigation, resume, evidence and contracts (2026-11-30) — **FIXED**
+
+Each item failed a new test before its fix and passes after it.
+
+- **Dropdowns** (`universal_form.js`):
+  - A custom combobox could click a match in another question's hidden, keep-mounted listbox, overwriting the earlier
+    answer. Options now come only from the combobox's own listbox.
+  - No selection was checked. Every native and custom choice is now verified in the live page; a choice that does not
+    show becomes `selectionGaps`.
+  - Tests: `universal_dropdowns.test.js` 3/3.
+- **Unreflected selections** (`browser_worker.js`): those `selectionGaps` were ignored, so a reverted select counted as
+  filled. They now pause the page as required gaps, and the submit pass refuses before the fence.
+  `universal_selection_gap_wiring.test.js`.
+- **Multi-step** (`browser_worker.js`): a step was marked completed before Next took effect.
+  - On a slow SPA save, step 2's mandatory question was missed and the form was offered for review.
+  - A rejected step still counted as completed.
+  - An inert Next button was clicked until the step limit stopped the run.
+
+  A step now completes only once the page shows a different step. A rejection pauses with its errors; no change stops
+  with `UNIVERSAL_STEP_NOT_ADVANCED`. `universal_multistep.test.js` 3/3.
+- **Resume after a pre-fence handoff** (`AtsHandoffService`): a CAPTCHA or MFA challenge during the approved submit
+  pass, before the fence, left the plan stuck. The handoff resume returned 409. Resume now withdraws the unattempted
+  submit step, and the same plan returns to review, then exactly one submission. `HandoffResumeIT` 2/2.
+- **Worker failure after the fence** (`AutomationController.complete`): the plan was set to FAILED, and Track said
+  "no evidence" and offered a retry. It now goes to `RECONCILIATION_REQUIRED` with
+  `WORKER_OUTCOME_AFTER_PRE_SUBMIT_FENCE`, and a retry is refused. `PostFenceWorkerFailureReconciliationIT` 5/5.
+- **Contracts:**
+  - Worker events were sent flat, without `payload` or `planId`, and `POST /events` rejected almost all of them
+    with 400.
+  - A plan's second outcome notification was deduplicated onto its first (`…:none` key).
+  - The "What Robin did" panel crashed on every non-Greenhouse package.
+
+  Tests: `worker_event_contract.test.js`, `PlanOutcomeNotificationContractTest`, `ApplicationsPage.decisionPanel.test.tsx`.
+- **Open follow-ups:**
+  - `#runUniversalSubmitClick` plans without hydrating comboboxes.
+  - Typeahead `<input role="combobox">` is still filled as free text.
+  - `inspectLiveFormDom` misses `aria-invalid` plus `aria-errormessage` errors.
+  - `HandoffController.resumeAfterHandoff` returns 500 (rolled back) on `ExecutionPackageBlockedException`.
+  - `StandingAuthorizationService` checks six flags no worker sends (Greenhouse pause after `ApprovalRequiredError`).
+    Unconfirmed.
+
+---
+
 ## P1 — Inputs sharing one heading took the heading as their label (2026-11-30) — **FOUND, REPRODUCED & FIXED**
 
 - **Gap:** the universal engine's last label fallback took the first heading or paragraph in the nearest wrapper,
