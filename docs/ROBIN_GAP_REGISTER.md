@@ -6,6 +6,23 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Inputs sharing one heading took the heading as their label (2026-11-30) — **FOUND, REPRODUCED & FIXED**
+
+- **Gap:** the universal engine's last label fallback took the first heading or paragraph in the nearest wrapper,
+  even when that wrapper held several placeholder-only inputs, a common pattern on ordinary employer sites. With
+  real Chromium, both inputs under "A few questions" were labelled "A few questions". Once the questions collapsed
+  into one, the candidate's "4 weeks" was filled into the salary field too. Under "Your name and contact details",
+  the email box received the full name.
+- **Fix:** `inspectLiveFormDom` → `resolveLabel` uses a wrapper's heading only when the element is that wrapper's
+  only visible field (a radio or checkbox group counts as one). Otherwise the input falls through to its own
+  placeholder, name or id. Explicit `for=`, wrapping-label, `aria-labelledby` and `aria-label` paths are unchanged.
+- **Proof:**
+  - `universal_label_scope.test.js` (2 real-Chromium tests) failed before the fix. After it, each input has its own
+    label; notice gets "4 weeks", salary becomes its own gap, and email gets the email.
+  - Single-field wrappers, an invisible trap input and a radio group keep their labels.
+
+---
+
 ## P1 — Confirmed answer that matches no employer option looped forever (2026-11-30) — **FOUND, REPRODUCED & FIXED**
 
 - **Gap:** ordinary employer forms word their options as sentences with opaque values ("Yes, I am authorised to work

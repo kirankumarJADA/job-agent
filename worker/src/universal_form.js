@@ -616,6 +616,23 @@ async function inspectLiveFormDomOnce(page) {
       return !isElementVisible(el);
     };
 
+    // A wrapper's first heading or paragraph names a field only when that field is the wrapper's only visible field
+    // (a radio or checkbox group counts as one). Several placeholder-only inputs under one heading ("A few
+    // questions", "Your name and contact details") otherwise all took the heading as their label: distinct
+    // questions collapsed into one, one answer was filled into all of them, and a heading mentioning "name" sent
+    // the full name into the email box. Such inputs fall through to their own placeholder, name or id instead.
+    const wrapperHoldsOnlyThisField = (wrapper, el) => {
+      const ownType = (el.type || '').toLowerCase();
+      const groupName = (ownType === 'radio' || ownType === 'checkbox') ? el.name : null;
+      return !Array.from(wrapper.querySelectorAll('input, select, textarea')).some((other) => {
+        if (other === el) return false;
+        const type = (other.type || '').toLowerCase();
+        if (other.tagName === 'INPUT' && ['hidden', 'submit', 'button', 'reset', 'image'].includes(type)) return false;
+        if (groupName && other.name === groupName && type === ownType) return false;
+        return type === 'file' || isElementVisible(other);
+      });
+    };
+
     const resolveLabel = (rootNode, el) => {
       if (el.id) {
         const direct = Array.from(rootNode.querySelectorAll('label')).find((l) => l.htmlFor === el.id);
@@ -647,7 +664,7 @@ async function inspectLiveFormDomOnce(page) {
         }
       }
       const fieldWrapper = el.closest('[class*="field"], [class*="question"], .form-group, .form-row, div');
-      if (fieldWrapper) {
+      if (fieldWrapper && wrapperHoldsOnlyThisField(fieldWrapper, el)) {
         const labelEl = fieldWrapper.querySelector('label, .question-label, h3, h4, p');
         if (labelEl && !labelEl.contains(el) && clean(labelEl.textContent)) return clean(labelEl.textContent);
       }
