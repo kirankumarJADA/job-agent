@@ -1,5 +1,6 @@
 package com.personal.jobagent.automation.handoff;
 
+import com.personal.jobagent.automation.ExecutionPackageBlockedException;
 import com.personal.jobagent.security.OwnerContext;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -219,6 +220,16 @@ public class HandoffController {
                     "planStatus", "PREPARED",
                     "message", "Handoff resolved and automation plan re-queued for execution."
             ));
+        } catch (ExecutionPackageBlockedException blocked) {
+            // The documents changed during the handoff. Nothing was written (the service re-selects them
+            // before any update and the transaction rolls back), so the session stays PENDING and this
+            // same handoff can be resumed once the candidate has reviewed the blocking documents.
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "error", blocked.getMessage(),
+                    "code", "EXECUTION_PACKAGE_BLOCKED",
+                    "blockers", blocked.blockers(),
+                    "sessionId", sessionId,
+                    "planId", any.get().planId()));
         } catch (IllegalStateException e) {
             return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
                     "error", "Handoff resume refused: " + e.getMessage()

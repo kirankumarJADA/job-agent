@@ -538,6 +538,17 @@ public class AtsHandoffService {
         Map<String, Object> stored = plan.plan() == null ? Map.of() : plan.plan();
         boolean unattemptedSubmitStep = containsSubmitStep(stored);
 
+        // Re-select the exact document versions BEFORE anything is written. The CV or cover letter may
+        // have changed during the handoff (a newer unreviewed version, a checksum drift); then this throws
+        // ExecutionPackageBlockedException with nothing touched: the session stays PENDING and the plan
+        // stays HANDOFF_REQUIRED, unapproved and not claimable, so no stale document can be submitted and
+        // the candidate can resume this same handoff once the documents are reviewed. The rebuild reads
+        // only the plan's correlation and package, never its steps, so the withdrawal below does not change it.
+        boolean universal = "UNIVERSAL".equals(stored.get("planType")) && universalPlans != null;
+        Map<String, Object> rebuiltUniversal = universal
+                ? universalPlans.rebuildForResume(ownerProfileId, session.planId())
+                : null;
+
         if (!handoffRepository.completeSession(ownerProfileId, sessionId)) {
             throw new IllegalStateException("Failed to complete active handoff session atomically");
         }
@@ -554,10 +565,7 @@ public class AtsHandoffService {
                     .orElseThrow(() -> new IllegalStateException("Automation plan not found"));
         }
 
-        Map<String, Object> nextPlanPayload = stored;
-        if ("UNIVERSAL".equals(stored.get("planType")) && universalPlans != null) {
-            nextPlanPayload = universalPlans.rebuildForResume(ownerProfileId, session.planId());
-        }
+        Map<String, Object> nextPlanPayload = universal ? rebuiltUniversal : stored;
 
         if (!planRepository.resumeFromHandoff(session.planId(), nextPlanPayload)) {
             throw new IllegalStateException("Plan state changed concurrently and could not return to PREPARED");

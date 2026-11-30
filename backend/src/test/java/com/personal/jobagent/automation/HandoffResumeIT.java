@@ -36,6 +36,7 @@ import java.util.UUID;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -203,6 +204,85 @@ class HandoffResumeIT {
         retire(planId);
     }
 
+    @Test
+    void documentsThatChangedDuringTheHandoffBlockTheResumeWith409UntilTheCandidateReviewsTheNewVersion() throws Exception {
+        String targetUrl = "https://careers.example.com/jobs/handoff-docs-changed";
+        SeededApp seeded = seedReadyApplication("handoff-docs-changed", targetUrl);
+        UUID planId = approvedSubmitPass(seeded);
+        UUID sessionId = initiateHandoff(planId, seeded.appId(), targetUrl, "MFA");
+
+        // While the candidate is on the employer site, the documents move under the plan: the reviewed CV's
+        // stored PDF drifts from its recorded checksum, and a newer CV version appears that nobody has reviewed.
+        jdbc.update("update files set content = ? where id = (select pdf_file_id from cv_versions where id = ?)",
+                "%PDF-1.4\n%% drifted".getBytes(StandardCharsets.UTF_8), seeded.cvVersionId());
+        UUID newCvId = seedTailoredCv(seeded.jobId(), seeded.appId(), "handoff-docs-changed-v2", false);
+        String planBefore = jdbc.queryForObject("select plan::text from automation_plans where id = ?", String.class, planId);
+
+        // Resume is refused as a conflict that names the blockers, exactly like /automation/plans/{id}/resume.
+        mvc.perform(post("/api/v1/handoff/{id}/resume", sessionId).with(csrf()).session(devSession))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("EXECUTION_PACKAGE_BLOCKED"))
+                .andExpect(jsonPath("$.blockers[*].code").value(org.hamcrest.Matchers.hasItems(
+                        "CV_REVIEW_REQUIRED", "CV_ARTIFACT_INTEGRITY_FAILED")))
+                .andExpect(jsonPath("$.sessionId").value(sessionId.toString()))
+                .andExpect(jsonPath("$.planId").value(planId.toString()));
+
+        // Nothing moved: same plan, still paused for the handoff, unapproved and unfenced, its stored JSON
+        // (and its never-attempted submit step) intact; the session is still PENDING; the application untouched.
+        Map<String, Object> blocked = jdbc.queryForMap(
+                "select status, submit_approved, plan::text as plan from automation_plans where id = ?", planId);
+        assertThat(blocked.get("status")).isEqualTo("HANDOFF_REQUIRED");
+        assertThat(blocked.get("submit_approved")).isEqualTo(false);
+        assertThat(String.valueOf(blocked.get("plan"))).isEqualTo(planBefore);
+        assertThat(fenceCount(planId)).isZero();
+        assertThat(jdbc.queryForObject("select status from automation_handoff_sessions where id = ?",
+                String.class, sessionId)).isEqualTo("PENDING");
+        assertThat(jdbc.queryForObject("select status from applications where id = ?", String.class, seeded.appId()))
+                .isEqualTo("READY_TO_APPLY");
+        assertThat(jdbc.queryForObject("select count(*) from audit_logs where action = 'ATS_HANDOFF_RESUMED' and entity_id = ?",
+                Integer.class, planId)).isZero();
+        // A paused plan is not claimable, so the stale package cannot reach the worker.
+        mvc.perform(fenceRequest(planId)).andExpect(status().isConflict());
+        assertThat(fenceCount(planId)).isZero();
+
+        // The candidate reviews the new version; the same handoff now resumes the same plan.
+        mvc.perform(put("/api/v1/resume-intelligence/cv/{id}/review", newCvId).with(csrf()).session(devSession)
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"approved\":true}"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/v1/handoff/{id}/resume", sessionId).with(csrf()).session(devSession))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.planId").value(planId.toString()))
+                .andExpect(jsonPath("$.planStatus").value("PREPARED"));
+
+        // The resumed package carries only the newly reviewed CV, never the drifted one.
+        String resumedPlan = jdbc.queryForObject("select plan::text from automation_plans where id = ?", String.class, planId);
+        assertThat(resumedPlan).contains(newCvId.toString()).doesNotContain(seeded.cvVersionId().toString());
+        assertThat(planStatus(planId)).isEqualTo("PREPARED");
+        assertThat(submitStepCount(planId)).isZero();
+        assertThat(jdbc.queryForObject("select count(*) from automation_plans where application_id = ?",
+                Integer.class, seeded.appId())).isEqualTo(1);
+        assertThat(jdbc.queryForObject("select status from automation_handoff_sessions where id = ?",
+                String.class, sessionId)).isEqualTo("COMPLETED");
+
+        // And it still needs a fresh review and approval before exactly one fenced submit.
+        mvc.perform(post("/api/v1/automation/plans/{id}/approve-submit", planId).with(csrf()).session(devSession))
+                .andExpect(status().isConflict());
+        mvc.perform(post("/api/v1/automation/plans/{id}/claim", planId).header("Authorization", "Bearer " + WORKER_TOKEN))
+                .andExpect(status().isOk());
+        reportReadyForReview(planId);
+        mvc.perform(post("/api/v1/automation/plans/{id}/approve-submit", planId).with(csrf()).session(devSession))
+                .andExpect(status().isOk());
+        mvc.perform(post("/api/v1/automation/plans/{id}/prepare-submit", planId).with(csrf()).session(devSession))
+                .andExpect(status().isOk());
+        assertThat(submitStepCount(planId)).isEqualTo(1);
+        mvc.perform(post("/api/v1/automation/plans/{id}/claim", planId).header("Authorization", "Bearer " + WORKER_TOKEN))
+                .andExpect(status().isOk());
+        mvc.perform(fenceRequest(planId)).andExpect(status().isNoContent());
+        mvc.perform(fenceRequest(planId)).andExpect(status().isConflict());
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        retire(planId);
+    }
+
     // ── helpers ──────────────────────────────────────────────────────────────
 
     /** A UNIVERSAL submit pass as the real flow leaves it: reviewed, approved, queued and claimed (RUNNING, approved). */
@@ -295,33 +375,9 @@ class HandoffResumeIT {
                 values (?, ?, ?, 'ASSISTED', ?, 'READY_TO_APPLY')
                 """, appId, jobId, devProfileId, "identity-" + appId);
 
-        byte[] pdf = ("%PDF-1.4\n%% cv " + tag).getBytes(StandardCharsets.UTF_8);
-        String pdfSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pdf));
-        UUID fileId = UuidV7.generate();
-        UUID cvId = UuidV7.generate();
-        jdbc.update("insert into files(id, object_key, sha256, content_type, byte_size, purpose, content) values(?,?,?,?,?,?,?)",
-                fileId, "cv/" + cvId + ".pdf", pdfSha, "application/pdf", (long) pdf.length, "TAILORED_CV", pdf);
-        jdbc.update("""
-                insert into cv_versions (id, job_id, application_id, profile_id, kind, title, body_markdown,
-                                         claims_validation, approved, profile_revision, profile_snapshot_hash,
-                                         content_sha256, immutable, pdf_file_id, created_at)
-                values (?, ?, ?, ?, 'TAILORED', 'Tailored CV', 'CV text', '{}', false, 1, 'snap', ?, true, ?, now())
-                """, cvId, jobId, appId, devProfileId, pdfSha, fileId);
+        UUID cvId = seedTailoredCv(jobId, appId, tag, true);
+        String pdfSha = jdbc.queryForObject("select content_sha256 from cv_versions where id = ?", String.class, cvId);
         jdbc.update("update applications set cv_version_id = ? where id = ?", cvId, appId);
-        jdbc.update("""
-                insert into resume_ats_analyses (id, profile_id, job_id, application_id, input_hash, role, domain,
-                    required_skills, preferred_skills, normalized_skills, verified_evidence, gaps, ats_report,
-                    cv_version_id, profile_revision, profile_snapshot_hash)
-                values (?, ?, ?, ?, ?, 'Engineer', 'Tech', '[]'::jsonb, '[]'::jsonb, '{}'::jsonb,
-                        '[]'::jsonb, '[]'::jsonb, ?::jsonb, ?, 1, 'snap')
-                """, UuidV7.generate(), devProfileId, jobId, appId, "hash-" + cvId,
-                json.writeValueAsString(Map.of("validation", Map.of(
-                        "passed", true, "validator_version", DocumentFactValidator.VERSION))), cvId);
-        jdbc.update("""
-                insert into cv_version_reviews (cv_version_id, profile_id, approved, decided_by, content_sha256)
-                values (?, ?, true, 'owner', ?)
-                on conflict (cv_version_id) do nothing
-                """, cvId, devProfileId, pdfSha);
 
         Map<String, Object> notes = new LinkedHashMap<>();
         notes.put("reusable", false);
@@ -334,5 +390,38 @@ class HandoffResumeIT {
                 """, UuidV7.generate(), devProfileId, jobId, appId, json.writeValueAsString(notes));
 
         return new SeededApp(jobId, appId, cvId, pdfSha);
+    }
+
+    /** One immutable tailored CV version for the application, with a passing validation and, if asked, the owner's review. */
+    private UUID seedTailoredCv(UUID jobId, UUID appId, String tag, boolean reviewed) throws Exception {
+        byte[] pdf = ("%PDF-1.4\n%% cv " + tag).getBytes(StandardCharsets.UTF_8);
+        String pdfSha = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(pdf));
+        UUID fileId = UuidV7.generate();
+        UUID cvId = UuidV7.generate();
+        jdbc.update("insert into files(id, object_key, sha256, content_type, byte_size, purpose, content) values(?,?,?,?,?,?,?)",
+                fileId, "cv/" + cvId + ".pdf", pdfSha, "application/pdf", (long) pdf.length, "TAILORED_CV", pdf);
+        jdbc.update("""
+                insert into cv_versions (id, job_id, application_id, profile_id, kind, title, body_markdown,
+                                         claims_validation, approved, profile_revision, profile_snapshot_hash,
+                                         content_sha256, immutable, pdf_file_id, created_at)
+                values (?, ?, ?, ?, 'TAILORED', 'Tailored CV', 'CV text', '{}', false, 1, 'snap', ?, true, ?, now())
+                """, cvId, jobId, appId, devProfileId, pdfSha, fileId);
+        jdbc.update("""
+                insert into resume_ats_analyses (id, profile_id, job_id, application_id, input_hash, role, domain,
+                    required_skills, preferred_skills, normalized_skills, verified_evidence, gaps, ats_report,
+                    cv_version_id, profile_revision, profile_snapshot_hash)
+                values (?, ?, ?, ?, ?, 'Engineer', 'Tech', '[]'::jsonb, '[]'::jsonb, '{}'::jsonb,
+                        '[]'::jsonb, '[]'::jsonb, ?::jsonb, ?, 1, 'snap')
+                """, UuidV7.generate(), devProfileId, jobId, appId, "hash-" + cvId,
+                json.writeValueAsString(Map.of("validation", Map.of(
+                        "passed", true, "validator_version", DocumentFactValidator.VERSION))), cvId);
+        if (reviewed) {
+            jdbc.update("""
+                    insert into cv_version_reviews (cv_version_id, profile_id, approved, decided_by, content_sha256)
+                    values (?, ?, true, 'owner', ?)
+                    on conflict (cv_version_id) do nothing
+                    """, cvId, devProfileId, pdfSha);
+        }
+        return cvId;
     }
 }
