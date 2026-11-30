@@ -6,6 +6,23 @@ Each entry records evidence and status. Severity: **P0** user-facing truthfulnes
 
 ---
 
+## P1 — Deferred execution package never built after document review (2026-11-30) — **FOUND, REPRODUCED & FIXED**
+
+- **Gap:** when preparation succeeded but the tailored CV or letter was still unreviewed, the pipeline recorded
+  `EXECUTION_PACKAGE_DEFERRED` ("Package deferred until your documents are reviewed"). Nothing acted on the review,
+  so the application stalled, even under standing permission, until the candidate found "Build package".
+- **Reproduced:** `CrossProcessAutonomousApplyE2EIT#phase10_aDeferredPackage…` timed out waiting for a plan after a
+  successful CV approval.
+- **Fix:** `ApplyPackageGuard.cvApproved` / `letterApproved`. For a deferred application with no plan, they re-queue
+  the existing `APPLICATION_REPREPARATION_REQUESTED` event: succeeded steps are skipped, and the plan is built
+  idempotently through the unchanged readiness, document-selection and submit gates.
+- **Proof:**
+  - the same test now passes with the real worker and Chromium: plan built, one standing submit, no new documents;
+  - `ApplyPackageGuardDeferredRetryTest` 6/6;
+  - `…phase10_unknownQuestion…` proves pause → answer → resume → one submission carrying the confirmed answer.
+
+---
+
 ## P1 — `POST /api/v1/jobs/seed-uk` Operator-Only and Flag-Bound (2026-11-29) — **CLOSED; MUTATION-VERIFIED**
 
 **Closes:** the "P1 OPEN — `POST /api/v1/jobs/seed-uk`" item in the Stage 3G Operator Decision & Provisioning Pack entry below.

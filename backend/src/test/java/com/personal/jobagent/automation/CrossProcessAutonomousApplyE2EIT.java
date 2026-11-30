@@ -1296,6 +1296,112 @@ class CrossProcessAutonomousApplyE2EIT {
         retirePlan(planId);
     }
 
+    /**
+     * Exception recovery, end to end with the real worker and Chromium: a run that pauses on an unknown mandatory
+     * question must be able to finish once the candidate answers it, without re-seeding or a new plan. The answer
+     * reaches the employer exactly as the candidate confirmed it, and the application is submitted exactly once.
+     */
+    @Test
+    void phase10_unknownQuestionAnsweredByCandidateResumesAndTheRealWorkerSubmitsOnceWithThatAnswer() throws Exception {
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", true));
+        String applyUrl = fixtureA.origin + "/careers/apply?role=xproc-recover";
+        SeededApp app = seedEligibleApplication("xproc-recover", applyUrl, false);
+        UUID planId = createPackage(app.appId());
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+
+        // 1. PAUSE: the notice-period question has no confirmed answer, so nothing is submitted.
+        awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(25));
+        awaitCondition(() -> {
+            Integer n = jdbc.queryForObject(
+                    "select count(*) from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT'",
+                    Integer.class, app.appId());
+            return n != null && n >= 1;
+        }, Duration.ofSeconds(5), "NEEDS_USER_INPUT answer recorded");
+        assertThat(submitApproved(planId)).isFalse();
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+        UUID answerId = jdbc.queryForObject(
+                "select id from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT' order by created_at limit 1",
+                UUID.class, app.appId());
+
+        // 2. The candidate answers truthfully and confirms it for autofill, then resumes the same plan.
+        HttpResponse<String> answered = candidatePut("/api/v1/application-answers/" + answerId, Map.of(
+                "status", "ANSWERED", "answerText", "6 weeks", "confirmForAutofill", true));
+        assertThat(answered.statusCode()).as("answer body=%s", answered.body()).isEqualTo(200);
+        HttpResponse<String> resumed = candidatePost("/api/v1/automation/plans/" + planId + "/resume", Map.of());
+        assertThat(resumed.statusCode()).as("resume body=%s", resumed.body()).isEqualTo(200);
+
+        // 3. The same worker picks the plan up again; standing permission (setUp) authorises the single submit.
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(45));
+        worker.destroyForcibly();
+
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where entity_id = ? and action = 'STANDING_SUBMIT_AUTHORIZED'",
+                Integer.class, planId)).isEqualTo(1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        assertThat(submissions).hasSize(1);
+        assertThat(submissions.get(0).get("noticePeriod")).isEqualTo("6 weeks");
+        assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?",
+                Integer.class, app.appId())).isEqualTo(1);
+    }
+
+    /**
+     * The pipeline defers an application's execution package while its tailored CV is unreviewed and tells the
+     * candidate "Package deferred until your documents are reviewed". Approving the CV must be enough: Robin then
+     * builds the package itself and the journey continues to a single submission under standing permission.
+     * Before the fix nothing acted on the review, so the application stalled until someone found "Build package".
+     */
+    @Test
+    void phase10_aDeferredPackageIsBuiltOnceTheCandidateApprovesTheCvAndTheRealWorkerSubmitsOnce() throws Exception {
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", false));
+        String applyUrl = fixtureA.origin + "/careers/apply?role=xproc-deferred";
+        SeededApp app = seedEligibleApplication("xproc-deferred", applyUrl, true);
+        // The state ApplicationPipelineEventHandler leaves when every preparation step succeeded but the
+        // document selection was blocked: the tailored CV has no review yet, so no plan was built.
+        jdbc.update("delete from cv_version_reviews where cv_version_id = ?", app.cvVersionId());
+        for (String step : List.of("CV", "COVER_LETTER", "ANSWERS")) {
+            jdbc.update("insert into application_events (id, application_id, type, payload, actor) values (?, ?, 'PREPARATION', ?::jsonb, 'SYSTEM')",
+                    UuidV7.generate(), app.appId(), json.writeValueAsString(Map.of("step", step, "status", "OK")));
+        }
+        jdbc.update("insert into application_events (id, application_id, type, payload, actor) values (?, ?, 'EXECUTION_PACKAGE_DEFERRED', ?::jsonb, 'SYSTEM')",
+                UuidV7.generate(), app.appId(), json.writeValueAsString(Map.of("blockers", List.of("CV_REVIEW_REQUIRED"))));
+        HttpResponse<String> refused = candidatePost("/api/v1/apply/applications/" + app.appId() + "/package", Map.of());
+        assertThat(refused.statusCode()).as("package before review body=%s", refused.body()).isEqualTo(409);
+        assertThat(jdbc.queryForObject("select count(*) from automation_plans where application_id = ?",
+                Integer.class, app.appId())).isZero();
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+
+        // The candidate approves the tailored CV, and does nothing else.
+        HttpResponse<String> review = candidatePut("/api/v1/resume-intelligence/cv/" + app.cvVersionId() + "/review",
+                Map.of("approved", true));
+        assertThat(review.statusCode()).as("review body=%s", review.body()).isEqualTo(200);
+
+        awaitCondition(() -> {
+            Integer n = jdbc.queryForObject("select count(*) from automation_plans where application_id = ?",
+                    Integer.class, app.appId());
+            return n != null && n == 1;
+        }, Duration.ofSeconds(20), "the deferred package to be built after the CV review");
+        UUID planId = jdbc.queryForObject("select id from automation_plans where application_id = ?", UUID.class, app.appId());
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(45));
+        worker.destroyForcibly();
+
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where entity_id = ? and action = 'STANDING_SUBMIT_AUTHORIZED'",
+                Integer.class, planId)).isEqualTo(1);
+        // Preparation was not repeated: the retry reused the succeeded steps instead of generating new documents.
+        assertThat(jdbc.queryForObject("select count(*) from cv_versions where application_id = ?",
+                Integer.class, app.appId())).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from application_events where application_id = ? and type = 'PREPARATION'",
+                Integer.class, app.appId())).isEqualTo(3);
+    }
+
     // ── Helpers ──────────────────────────────────────────────────────────────
 
     private record SeededApp(UUID jobId, UUID appId, UUID cvVersionId, String cvSha) {}

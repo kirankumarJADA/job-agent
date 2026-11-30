@@ -142,6 +142,7 @@ public class ResumeAtsController {
         // version an execution package may carry, so any approved package is
         // re-evaluated instead of silently keeping a stale approval.
         packageGuard.cvReviewChanged(profileId, cvVersionId);
+        if (body.approved()) packageGuard.cvApproved(profileId, cvVersionId);
         audit.write(new AuditEntry(actor(), body.approved() ? "TAILORED_CV_APPROVED" : "TAILORED_CV_APPROVAL_WITHDRAWN",
                 "CV", cvVersionId, Map.of(), Map.of("approved", body.approved(), "content_sha256", digest == null ? "" : digest),
                 request.getRemoteAddr(), UuidV7.generate()));

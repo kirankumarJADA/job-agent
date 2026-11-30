@@ -168,6 +168,7 @@ server = http.createServer(async (req, res) => {
         })),
         submissions: base.submissions.map((s) => ({
           reference: s.reference, sessionId: s.sessionId, uploads: s.step1?.uploads ?? [],
+          noticePeriod: s.step2?.noticePeriod ?? null,
         })),
       }));
       return;
