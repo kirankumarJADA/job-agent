@@ -303,9 +303,10 @@ public class NotificationEventHandler implements EventHandler {
             case NotificationEvents.REJECTION_RECEIVED -> "rejection:" + envelope.aggregateId() + ":" + safe(emailMessageId);
             case NotificationEvents.OFFER_RECEIVED -> "offer:" + envelope.aggregateId() + ":" + safe(emailMessageId);
             case NotificationEvents.AUTOMATION_FAILURE ->
-                    "automation-failure:" + envelope.aggregateId() + ":" + safe(step);
-            case NotificationEvents.HARD_STOP -> "hard-stop:" + envelope.aggregateId() + ":" + safe(reason);
-            case NotificationEvents.APPROVAL_REQUIRED -> "approval-required:" + safe(approvalId) + ":" + envelope.aggregateId();
+                    "automation-failure:" + envelope.aggregateId() + ":" + occurrence(step, envelope);
+            case NotificationEvents.HARD_STOP -> "hard-stop:" + envelope.aggregateId() + ":" + occurrence(reason, envelope);
+            case NotificationEvents.APPROVAL_REQUIRED ->
+                    "approval-required:" + occurrence(approvalId, envelope) + ":" + envelope.aggregateId();
             case NotificationEvents.APPROVAL_RULE_UNAVAILABLE -> "approval-rule-unavailable:" + envelope.aggregateId();
             default -> "event:" + envelope.id();
         };
@@ -331,6 +332,21 @@ public class NotificationEventHandler implements EventHandler {
 
     private static String safe(String value) {
         return value != null ? value : "none";
+    }
+
+    /**
+     * The occurrence part of a plan-outcome key. AutomationController#notifyPlanOutcome
+     * sends no approval_id/step/reason, and one automation plan reaches the same outcome
+     * class more than once (review, then RECONCILIATION_REQUIRED after a real submit click;
+     * a resumed UNIVERSAL plan; a requeued plan failing again). Without a producer
+     * discriminator each emitted outbox event is its own occurrence; a replay of that same
+     * event keeps its id, so replays still collapse.
+     */
+    private static String occurrence(String discriminator, Envelope envelope) {
+        if (discriminator != null) {
+            return discriminator;
+        }
+        return "AUTOMATION_PLAN".equals(envelope.aggregateType()) ? "event-" + envelope.id() : "none";
     }
 
     private static String orAggregate(Object value, Envelope envelope) {

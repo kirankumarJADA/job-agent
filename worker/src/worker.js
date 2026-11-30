@@ -365,14 +365,72 @@ export const defaultDeadLetterRegistry = new DeadLetterRegistry();
 
 const DEFAULT_PROCESS_PASS_ID = crypto.randomUUID();
 
+/**
+ * The correlation fields POST /api/v1/automation/events reads at the top level
+ * (AutomationController.WorkerEvent). Everything else an event carries belongs
+ * in `payload`, the only other field that record has.
+ */
+const WORKER_EVENT_ENVELOPE_KEYS = new Set(['eventId', 'planId', 'applicationId', 'jobId', 'type', 'payload']);
+
 export function buildWorkerEventBody(event) {
   const passSegment = event?.passId ?? DEFAULT_PROCESS_PASS_ID;
   const sequenceOrStep = event?.stepId
     ? String(event.stepId)
     : (event?.eventSeq !== undefined && event?.eventSeq !== null ? `seq-${event.eventSeq}` : '');
+  const payload = {};
+  for (const [key, value] of Object.entries(event ?? {})) {
+    if (!WORKER_EVENT_ENVELOPE_KEYS.has(key) && value !== undefined) payload[key] = value;
+  }
   return {
     eventId: `${event?.planId ?? 'plan'}:${passSegment}:${event?.type ?? 'EVENT'}:${sequenceOrStep}`,
     ...event,
+    // The backend ignores unknown top-level keys, so without this the event's
+    // details (reason, stepId, requiredGaps, ...) were stored as `{}`.
+    payload,
+  };
+}
+
+/** The plan correlation a claimed plan carries (same fallback planFromClaim uses). */
+function correlationFromClaim(claimed) {
+  const stored = claimed?.plan ?? {};
+  return stored.correlation ?? {
+    jobId: stored.jobId ?? '',
+    applicationId: String(claimed?.applicationId ?? stored.applicationId ?? ''),
+  };
+}
+
+/**
+ * Per-pass event sink for one claimed plan. Stamps every event with the pass id,
+ * a sequence for step-less events, and the plan's correlation (planId,
+ * applicationId, jobId): the backend rejects an event without a planId (400
+ * "event correlation required") and a worker event whose applicationId/jobId do
+ * not match the plan (400), and BrowserWorker's own events carry no planId.
+ */
+export function createPassEventSink({ planId, passId = crypto.randomUUID(), correlation = {}, eventSinkFn, inFlight = new Set() }) {
+  let nextEventSeq = 0;
+  return (event) => {
+    const hasStep = event?.stepId !== undefined && event?.stepId !== null && event?.stepId !== '';
+    const hasSeq = event?.eventSeq !== undefined && event?.eventSeq !== null;
+    const applicationId = event?.applicationId || correlation?.applicationId || undefined;
+    const jobId = event?.jobId || correlation?.jobId || undefined;
+    const enriched = {
+      ...event,
+      planId: event?.planId ?? planId,
+      ...(applicationId ? { applicationId: String(applicationId) } : {}),
+      ...(jobId ? { jobId: String(jobId) } : {}),
+      passId: event?.passId ?? passId,
+      ...(hasStep || hasSeq ? {} : { eventSeq: ++nextEventSeq }),
+    };
+    let pending;
+    try {
+      pending = Promise.resolve(eventSinkFn(enriched));
+    } catch {
+      pending = Promise.resolve({ delivered: false, failed: true });
+    }
+    const tracked = pending.catch(() => ({ delivered: false, failed: true }));
+    inFlight.add(tracked);
+    tracked.finally(() => inFlight.delete(tracked));
+    return tracked;
   };
 }
 
@@ -580,10 +638,7 @@ function planFromClaim(planId, claimed) {
     planId,
     planType: stored.planType ?? 'FULL',
     version: stored.version ?? 1,
-    correlation: stored.correlation ?? {
-      jobId: stored.jobId ?? '',
-      applicationId: String(claimed.applicationId ?? stored.applicationId ?? ''),
-    },
+    correlation: correlationFromClaim(claimed),
     package: stored.package,
     targetUrl: stored.targetUrl ?? claimed.targetUrl,
     steps: stored.steps ?? [],
@@ -677,27 +732,12 @@ export async function executePollCycle({
     const claimed = await apiCallFn(pollUrl);
     if (!claimed?.id) return { status: 'NO_PLAN' };
     planId = String(claimed.id);
-    const passId = crypto.randomUUID();
-    let nextEventSeq = 0;
-    passEventSink = (event) => {
-      const hasStep = event?.stepId !== undefined && event?.stepId !== null && event?.stepId !== '';
-      const hasSeq = event?.eventSeq !== undefined && event?.eventSeq !== null;
-      const enriched = {
-        ...event,
-        passId: event?.passId ?? passId,
-        ...(hasStep || hasSeq ? {} : { eventSeq: ++nextEventSeq }),
-      };
-      let pending;
-      try {
-        pending = Promise.resolve(eventSinkFn(enriched));
-      } catch {
-        pending = Promise.resolve({ delivered: false, failed: true });
-      }
-      const tracked = pending.catch(() => ({ delivered: false, failed: true }));
-      inFlightEvents.add(tracked);
-      tracked.finally(() => inFlightEvents.delete(tracked));
-      return tracked;
-    };
+    passEventSink = createPassEventSink({
+      planId,
+      correlation: correlationFromClaim(claimed),
+      eventSinkFn,
+      inFlight: inFlightEvents,
+    });
 
     const requeueCount = Number.isInteger(claimed.requeueCount) ? claimed.requeueCount : 0;
     if (typeof deadLetterRegistry.reconcileRequeue === 'function') {
