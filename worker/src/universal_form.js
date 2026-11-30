@@ -1448,44 +1448,162 @@ export function planUniversalControls(inspected, pkg = {}) {
   return { actions, uploads, filled, requiredGaps, skippedOptional, unsupported };
 }
 
-/** Executes planned DOM actions & SHA-256 verified file uploads strictly via data-robin-control-id. */
+const SELECTION_VERIFY_TIMEOUT_MS = 1500;
+
+/**
+ * Picks the option of a custom combobox exactly matching `targetText` (label or data-value), and only inside the
+ * listbox this combobox opened: its live aria-controls/aria-owns target or its own sibling listbox, else the single
+ * listbox rendered on the page. Keep-mounted dropdowns (Element UI, MUI keepMounted, ...) leave every question's
+ * listbox in the DOM, hidden; searching all of them clicked the first match in document order, which could be
+ * another question's hidden "Yes". Unrendered or disabled options are never clicked, and any ambiguity picks nothing.
+ */
+async function pickComboboxOption(loc, targetText) {
+  return loc.evaluate((el, target) => {
+    const clean = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim();
+    const rendered = (n) => n.getClientRects().length > 0
+      && !['hidden', 'collapse'].includes(window.getComputedStyle(n).visibility)
+      && !n.closest('[aria-hidden="true"], [hidden]');
+    const root = el.getRootNode();
+    const ariaId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
+    const own = (ariaId && (root.getElementById?.(ariaId) || document.getElementById(ariaId)))
+      || el.parentElement?.querySelector('[role="listbox"]') || null;
+    let container = own && rendered(own) ? own : null;
+    if (!container) {
+      const listboxes = new Set([
+        ...Array.from(document.querySelectorAll('[role="listbox"]')),
+        ...(root !== document && root.querySelectorAll ? Array.from(root.querySelectorAll('[role="listbox"]')) : []),
+      ]);
+      const open = Array.from(listboxes).filter(rendered);
+      if (open.length !== 1) return { picked: false, reason: open.length ? 'AMBIGUOUS_LISTBOX' : 'NO_OPEN_LISTBOX', options: [] };
+      container = open[0];
+    }
+    const roleOptions = Array.from(container.querySelectorAll('[role="option"]'));
+    const all = roleOptions.length > 0 ? roleOptions : Array.from(container.querySelectorAll('option, li'));
+    const options = all.filter((o) => rendered(o) && !o.disabled && o.getAttribute('aria-disabled') !== 'true');
+    const labels = options.map((o) => clean(o.textContent)).filter(Boolean);
+    const matches = options.filter((o) => clean(o.textContent).toLowerCase() === target
+      || (clean(o.getAttribute('data-value')) && clean(o.getAttribute('data-value')).toLowerCase() === target));
+    if (matches.length !== 1) {
+      return { picked: false, reason: matches.length ? 'AMBIGUOUS_OPTION' : 'OPTION_NOT_FOUND', options: labels };
+    }
+    const chosen = matches[0];
+    const picked = { label: clean(chosen.textContent).toLowerCase(), value: clean(chosen.getAttribute('data-value')).toLowerCase() };
+    chosen.click();
+    return { picked: true, expected: picked, options: labels };
+  }, targetText, { timeout: 2000 }).catch(() => ({ picked: false, reason: 'WIDGET_UNAVAILABLE', options: [] }));
+}
+
+/**
+ * True when the live DOM shows the chosen option: a native select's selected option; for a custom combobox its own
+ * value, data-value or visible text, or, inside the widget's own wrapper (never past another control), a hidden
+ * input value or a displayed leaf element (react-select's single value). Question labels and listbox contents never
+ * count as a reflection.
+ */
+async function isSelectionReflected(loc, expected) {
+  return loc.evaluate((el, exp) => {
+    const norm = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
+    const hit = (s) => {
+      const n = norm(s);
+      return n !== '' && (n === exp.label || (exp.value !== '' && n === exp.value));
+    };
+    if (el.tagName === 'SELECT') return Array.from(el.selectedOptions).some((o) => hit(o.value) || hit(o.textContent));
+    if ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') && hit(el.value)) return true;
+    if (hit(el.getAttribute('data-value'))) return true;
+    const NOT_A_VALUE = '[role="listbox"], [role="option"], option, select, datalist, script, style, template';
+    if (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA') {
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll(`${NOT_A_VALUE}, input, textarea`).forEach((n) => n.remove());
+      if (hit(clone.textContent)) return true;
+    }
+    const root = el.getRootNode();
+    const labelEls = (el.getAttribute('aria-labelledby') || '').split(/\s+/).filter(Boolean)
+      .map((id) => root.getElementById?.(id) || document.getElementById(id)).filter(Boolean);
+    const rendered = (n) => n.getClientRects().length > 0 && window.getComputedStyle(n).visibility !== 'hidden';
+    let wrapper = el.parentElement;
+    for (let depth = 0; wrapper && depth < 4; depth += 1, wrapper = wrapper.parentElement) {
+      if (wrapper.tagName === 'FORM' || wrapper.tagName === 'BODY') break;
+      if (Array.from(wrapper.querySelectorAll('[data-robin-control-id]')).some((n) => n !== el && !el.contains(n))) break;
+      if (Array.from(wrapper.querySelectorAll('input[type="hidden"]')).some((h) => hit(h.value))) return true;
+      for (const n of Array.from(wrapper.querySelectorAll('*'))) {
+        if (n === el || el.contains(n) || n.children.length > 0 || n.closest(NOT_A_VALUE) || !rendered(n)) continue;
+        const label = n.closest('label');
+        if ((label && !label.contains(el)) || labelEls.some((l) => l.contains(n))) continue;
+        if (hit(n.textContent)) return true;
+      }
+    }
+    return false;
+  }, expected, { timeout: 1000 }).catch(() => false);
+}
+
+async function waitForSelectionReflected(loc, expected) {
+  const deadline = Date.now() + SELECTION_VERIFY_TIMEOUT_MS;
+  for (;;) {
+    if (await isSelectionReflected(loc, expected)) return true;
+    if (Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+}
+
+async function selectionGap(loc, action, htmlType, options, reason) {
+  const ids = await loc.evaluate((el) => ({ name: el.getAttribute('name') || '', id: el.id || '' }), undefined, { timeout: 1000 })
+    .catch(() => ({ name: '', id: '' }));
+  const clean = (s) => sanitizeDomText(s);
+  return {
+    controlId: action.controlId,
+    questionKey: clean(ids.name) || clean(ids.id) || `q_${action.controlId}`,
+    questionText: action.label,
+    htmlType,
+    requiredState: 'REQUIRED',
+    category: 'SELECTION_NOT_REFLECTED',
+    options,
+    reason: `The chosen option is not reflected in the live form (${reason}), so the field is not filled`,
+  };
+}
+
+/**
+ * Executes planned DOM actions & SHA-256 verified file uploads strictly via data-robin-control-id.
+ *
+ * Every `select` action is verified against the live DOM afterwards. One that is not reflected (the option was
+ * missing, ambiguous, refused or reverted by the widget, or the control vanished) is returned in `selectionGaps` as
+ * a REQUIRED gap; the caller must report it and must not count the field as filled.
+ */
 export async function applyUniversalControlActions(page, planned, pkg, { artifactDir } = {}) {
+  const selectionGaps = [];
   for (const action of planned.actions ?? []) {
     const selector = `[data-robin-control-id="${Number(action.controlId)}"]`;
     const loc = page.locator(selector);
-    if (await loc.count() === 0) continue;
+    if (await loc.count() === 0) {
+      if (action.kind === 'select') {
+        selectionGaps.push(await selectionGap(loc, action, 'combobox', [], 'CONTROL_NOT_FOUND'));
+      }
+      continue;
+    }
     if (action.kind === 'fill') {
       await loc.fill(String(action.value));
     } else if (action.kind === 'select') {
       const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'select');
+      const target = String(action.value).trim();
       if (tag === 'select') {
-        await loc.selectOption(String(action.value));
+        const selected = await loc.selectOption(target, { timeout: 5000 }).then(() => true).catch(() => false);
+        const expected = { label: target.toLowerCase(), value: target.toLowerCase() };
+        if (!selected || !(await waitForSelectionReflected(loc, expected))) {
+          const options = await loc.evaluate((el) => Array.from(el.options)
+            .map((o) => String(o.textContent ?? '').replace(/\s+/g, ' ').trim())
+            .filter((l) => l && !/^select\b/i.test(l))).catch(() => []);
+          selectionGaps.push(await selectionGap(loc, action, 'select', options, selected ? 'NOT_REFLECTED' : 'OPTION_NOT_SELECTABLE'));
+        }
       } else {
-        await loc.click();
-        await page.locator('[role="option"]').first().waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
-        const targetLower = String(action.value).trim().toLowerCase();
-        const clickedOption = await loc.evaluate((el, targetText) => {
-          const clean = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase();
-          const ariaId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
-          let scope = ariaId ? document.getElementById(ariaId) : null;
-          if (!scope) {
-            scope = el.parentElement?.querySelector('[role="listbox"]') || null;
-          }
-          const containers = scope ? [scope] : Array.from(document.querySelectorAll('[role="listbox"]'));
-          for (const container of containers) {
-            for (const opt of Array.from(container.querySelectorAll('[role="option"], option, li'))) {
-              const label = clean(opt.textContent);
-              const val = clean(opt.getAttribute('data-value'));
-              if (label === targetText || (val && val === targetText)) {
-                opt.click();
-                return true;
-              }
-            }
-          }
-          return false;
-        }, targetLower);
-        if (!clickedOption) {
+        const opened = await loc.click({ timeout: 5000 }).then(() => true).catch(() => false);
+        if (opened) {
+          await page.locator('[role="option"]:visible').first().waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
+        }
+        const result = opened
+          ? await pickComboboxOption(loc, target.toLowerCase())
+          : { picked: false, reason: 'WIDGET_NOT_OPENED', options: [] };
+        const reflected = result.picked && await waitForSelectionReflected(loc, result.expected);
+        if (!reflected) {
           await page.keyboard.press('Escape').catch(() => {});
+          selectionGaps.push(await selectionGap(loc, action, 'combobox', result.options ?? [], result.picked ? 'NOT_REFLECTED' : result.reason));
         }
       }
     } else if (action.kind === 'radio') {
@@ -1532,5 +1650,5 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
       uploadStates[up.artifactKind] = domVerified ? 'ATTACHED' : 'REJECTED';
     }
   }
-  return uploadStates;
+  return { ...uploadStates, selectionGaps };
 }
