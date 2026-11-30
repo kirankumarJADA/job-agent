@@ -3323,6 +3323,9 @@ export class BrowserWorker {
       let planned = null;
       const appliedControlSignatures = new Set();
       const handledUploadSignatures = new Set();
+      // A select or combobox choice the live page did not reflect (applyUniversalControlActions verifies each one)
+      // is never reported as filled: it becomes a required gap for this page, so the run pauses for the candidate.
+      const pageSelectionGaps = new Map();
 
       for (let revealPass = 1; revealPass <= maxRevealPassesPerPage; revealPass += 1) {
         await hydrateDynamicComboboxOptions(page, inspected);
@@ -3356,7 +3359,11 @@ export class BrowserWorker {
                 handledUploadSignatures.add(this.#universalUploadSig(docToken, ctrl, u));
               }
             }
-            for (const label of planned.filled) allFilled.add(label);
+            for (const gap of upStates.selectionGaps ?? []) pageSelectionGaps.set(gap.questionKey, gap);
+            const notReflected = new Set([...pageSelectionGaps.values()].map((g) => g.questionText));
+            for (const label of planned.filled) {
+              if (!notReflected.has(label)) allFilled.add(label);
+            }
             if (upStates.cv !== 'NO_FIELD') resumeUploadState = upStates.cv;
             if (upStates.coverLetter !== 'NO_FIELD') coverLetterUploadState = upStates.coverLetter;
             if (revealPass === 1) {
@@ -3414,6 +3421,9 @@ export class BrowserWorker {
       await hydrateDynamicComboboxOptions(page, inspected);
       planned = planUniversalControls(inspected, pkg);
       recordUnsupported(inspected, planned);
+      for (const gap of pageSelectionGaps.values()) {
+        if (!planned.requiredGaps.some((g) => g.questionKey === gap.questionKey)) planned.requiredGaps.push(gap);
+      }
 
       const postSec = inspected.securitySignals ?? {};
       if (postSec.captchaPresent) throw new HardStopError('BLOCKED_ANTI_BOT', { stepId: step.id });
@@ -3572,6 +3582,14 @@ export class BrowserWorker {
       const applied = await applyUniversalControlActions(page, missingInputs, pkg, { artifactDir: this.artifactDir });
       for (const kind of ['cv', 'coverLetter']) {
         if (applied?.[kind] && applied[kind] !== 'NO_FIELD') uploadStates[kind] = applied[kind];
+      }
+      // Never fence or click submit on a form whose selection the page did not take.
+      if ((applied?.selectionGaps ?? []).length > 0) {
+        return {
+          confirmed: false,
+          category: UniversalSubmitCategory.VALIDATION_ERROR,
+          evidence: `A selection was not reflected on the page before submit (${applied.selectionGaps.length})`,
+        };
       }
     }
 
