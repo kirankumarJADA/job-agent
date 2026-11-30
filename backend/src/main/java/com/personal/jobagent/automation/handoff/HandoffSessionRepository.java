@@ -217,6 +217,43 @@ public class HandoffSessionRepository {
     }
 
     /**
+     * Drops the never-attempted submit step, and any standing-authorization marker, from a plan
+     * that a CAPTCHA/MFA/login handoff paused during its approved submit pass. Every submit adapter
+     * records the {@code PRE_SUBMIT_ATTEMPTING} fence before it clicks, so a plan with no fence was
+     * never clicked. The entry into {@code HANDOFF_REQUIRED} already withdrew its approval
+     * ({@code submit_approved=false}), so the next submit step can only come from a fresh approval
+     * or standing authorization. One guarded statement: the plan must be {@code HANDOFF_REQUIRED},
+     * unapproved and unfenced, otherwise nothing is written.
+     *
+     * @return true when the plan was in that state and its steps no longer hold a submit step
+     */
+    public boolean withdrawUnattemptedSubmitStep(UUID planId) {
+        if (planId == null) {
+            return false;
+        }
+        return jdbcTemplate.update("""
+                UPDATE automation_plans
+                SET plan = jsonb_set(plan - 'authorizationMode', '{steps}',
+                        coalesce((
+                            SELECT jsonb_agg(s ORDER BY ord)
+                            FROM jsonb_array_elements(plan->'steps') WITH ORDINALITY AS t(s, ord)
+                            WHERE s->>'type' NOT IN ('REAL_SUBMIT_CLICK', 'ASHBY_SUBMIT_CLICK',
+                                                     'WORKDAY_SUBMIT_CLICK', 'UNIVERSAL_SUBMIT_CLICK', 'MOCK_SUBMIT')
+                        ), '[]'::jsonb)),
+                    updated_at = now()
+                WHERE id = ?
+                  AND status = 'HANDOFF_REQUIRED'
+                  AND submit_approved = false
+                  AND jsonb_typeof(plan->'steps') = 'array'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM automation_steps st
+                      WHERE st.plan_id = automation_plans.id
+                        AND (st.step_key = 'pre-submit-attempting'
+                             OR coalesce(st.result->>'phase', '') = 'PRE_SUBMIT_ATTEMPTING'))
+                """, planId) == 1;
+    }
+
+    /**
      * Marks all overdue pending sessions as EXPIRED and returns the affected plan IDs.
      */
     public java.util.List<UUID> expireStaleSessionsAndGetPlanIds() {

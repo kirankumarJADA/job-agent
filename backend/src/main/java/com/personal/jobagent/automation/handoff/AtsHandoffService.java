@@ -508,6 +508,11 @@ public class AtsHandoffService {
      * a handoff blocker (e.g. saving employer credentials or clearing login/security gate),
      * transitioning {@code HANDOFF_REQUIRED -> PREPARED} without falsely marking external
      * submission and refusing if any submission attempt has already occurred.
+     *
+     * <p>A challenge met during the approved submit pass, before the {@code PRE_SUBMIT_ATTEMPTING}
+     * fence, resumes too: that pass never clicked, so its submit step is dropped (the handoff already
+     * withdrew the approval) and the same plan goes back through review before any submission.
+     * Once the fence exists the resume is refused and the plan is left untouched.
      */
     @Transactional
     public UUID resumeAfterHandoff(UUID ownerProfileId, UUID sessionId) {
@@ -531,21 +536,22 @@ public class AtsHandoffService {
             throw new IllegalStateException("Plan cannot resume from handoff after submit approval or submit attempt");
         }
         Map<String, Object> stored = plan.plan() == null ? Map.of() : plan.plan();
-        if (stored.get("steps") instanceof List<?> steps) {
-            for (Object o : steps) {
-                if (o instanceof Map<?, ?> step) {
-                    Object type = step.get("type");
-                    if ("UNIVERSAL_SUBMIT_CLICK".equals(type) || "REAL_SUBMIT_CLICK".equals(type)
-                            || "ASHBY_SUBMIT_CLICK".equals(type) || "WORKDAY_SUBMIT_CLICK".equals(type)
-                            || "MOCK_SUBMIT".equals(type)) {
-                        throw new IllegalStateException("Plan already contains a submit step and cannot resume via handoff");
-                    }
-                }
-            }
-        }
+        boolean unattemptedSubmitStep = containsSubmitStep(stored);
 
         if (!handoffRepository.completeSession(ownerProfileId, sessionId)) {
             throw new IllegalStateException("Failed to complete active handoff session atomically");
+        }
+
+        // The challenge stopped the approved submit pass before its PRE_SUBMIT_ATTEMPTING fence
+        // (checked above), so nothing was clicked. Drop that submit step: the resumed plan runs a
+        // fresh form pass and needs a new approval (or standing authorization) before any click.
+        if (unattemptedSubmitStep) {
+            if (!handoffRepository.withdrawUnattemptedSubmitStep(session.planId())) {
+                throw new IllegalStateException("Plan state changed concurrently; its submit step could not be withdrawn");
+            }
+            stored = planRepository.findById(session.planId())
+                    .map(AutomationPlanRepository.PlanRow::plan)
+                    .orElseThrow(() -> new IllegalStateException("Automation plan not found"));
         }
 
         Map<String, Object> nextPlanPayload = stored;
@@ -565,12 +571,30 @@ public class AtsHandoffService {
                     session.planId(),
                     "HANDOFF_REQUIRED",
                     Map.of("mode", "RESUME_AUTOMATION", "sessionId", sessionId.toString(),
-                            "blockReason", session.blockReason().name()),
+                            "blockReason", session.blockReason().name(),
+                            "unattemptedSubmitStepWithdrawn", unattemptedSubmitStep),
                     null,
                     null
             ));
         }
 
         return session.planId();
+    }
+
+    private static boolean containsSubmitStep(Map<String, Object> plan) {
+        if (!(plan.get("steps") instanceof List<?> steps)) {
+            return false;
+        }
+        for (Object o : steps) {
+            if (o instanceof Map<?, ?> step) {
+                Object type = step.get("type");
+                if ("UNIVERSAL_SUBMIT_CLICK".equals(type) || "REAL_SUBMIT_CLICK".equals(type)
+                        || "ASHBY_SUBMIT_CLICK".equals(type) || "WORKDAY_SUBMIT_CLICK".equals(type)
+                        || "MOCK_SUBMIT".equals(type)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 }
