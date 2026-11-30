@@ -1232,15 +1232,19 @@ function splitNameDeterministic(displayName) {
   return { deterministic: true, firstName: tokens[0], lastName: tokens[1] };
 }
 
+// Exact match only, ignoring case and runs of whitespace ("New  York" is "New York"), never a partial match.
+const optionKey = (s) => String(s ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+
 function resolveOptionValue(control, answerText) {
-  const target = String(answerText ?? '').trim().toLowerCase();
+  const target = optionKey(answerText);
+  if (!target) return null;
   for (const opt of control.rawOptions ?? []) {
-    if ((opt.label || '').toLowerCase() === target || (opt.value || '').toLowerCase() === target) {
+    if (optionKey(opt.label) === target || optionKey(opt.value) === target) {
       return opt.value || opt.label;
     }
   }
   for (const rOpt of control.radioOptions ?? []) {
-    if ((rOpt.label || '').toLowerCase() === target || (rOpt.value || '').toLowerCase() === target) {
+    if (optionKey(rOpt.label) === target || optionKey(rOpt.value) === target) {
       return rOpt.controlId;
     }
   }

@@ -79,3 +79,20 @@ test('each question gets its own answer or its own gap, and no fact lands in the
   const gapTexts = planned.requiredGaps.map((g) => g.questionText);
   assert.equal(new Set(gapTexts).size, gapTexts.length, 'two different questions must never share one question text');
 });
+
+test('a confirmed answer matches its option exactly, ignoring case and repeated spaces, never partially', () => {
+  const control = (options) => ({
+    controlId: 'c1', htmlType: 'select', tagName: 'select', label: 'Preferred office', nameAttr: 'office', required: true,
+    options: options.map((o) => o.label), rawOptions: options,
+  });
+  const plan = (options, answer) => planUniversalControls({ controls: [control(options)] },
+    { profileFacts: {}, confirmedAnswers: [{ questionText: 'Preferred office', answerText: answer }] });
+
+  const spaced = plan([{ value: 'ny', label: 'New York' }, { value: 'nj', label: 'New Jersey' }], 'new  YORK ');
+  assert.equal(spaced.actions[0]?.value, 'ny');
+  assert.equal(spaced.requiredGaps.length, 0);
+
+  const partial = plan([{ value: 'nyc', label: 'New York City' }], 'New York');
+  assert.equal(partial.actions.length, 0, 'a merely similar option is never selected');
+  assert.equal(partial.requiredGaps.length, 1);
+});
