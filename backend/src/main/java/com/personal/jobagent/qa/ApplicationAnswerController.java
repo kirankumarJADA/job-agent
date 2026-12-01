@@ -21,6 +21,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -58,11 +59,23 @@ public class ApplicationAnswerController {
     }
 
     public record DraftAnswerRequest(UUID jobId, UUID applicationId, String questionText) {}
-    public record UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill) {
+    /**
+     * {@code reuseAcrossJobs}: the candidate's explicit choice to let this confirmed answer fill the same
+     * question (exact wording) on other jobs. Null keeps the current choice while the answer stays confirmed.
+     */
+    public record UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill,
+                                      Boolean reuseAcrossJobs) {
+        public UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill) {
+            this(status, answerText, confirmForAutofill, null);
+        }
+
         public UpdateAnswerRequest(String status, String answerText) {
-            this(status, answerText, null);
+            this(status, answerText, null, null);
         }
     }
+
+    /** Company- or role-specific answers are never reused for another employer. */
+    private static final Set<String> NON_REUSABLE_QUESTION_TYPES = Set.of("WHY_COMPANY", "WHY_ROLE");
 
     /**
      * Lists the caller's own drafted answers for a job.
@@ -161,6 +174,23 @@ public class ApplicationAnswerController {
         if (body.confirmForAutofill() == null && body.answerText() != null) {
             humanConfirmed = false;
         }
+        boolean wasReusable = Boolean.parseBoolean(String.valueOf(
+                existing.get().validationNotes() == null ? null : existing.get().validationNotes().get("reusable")));
+        if (Boolean.TRUE.equals(body.reuseAcrossJobs())) {
+            if (!humanConfirmed) {
+                return ResponseEntity.badRequest().body(ApiError.of(400, "Bad Request",
+                        "Only a candidate-confirmed ANSWERED response can be reused across jobs",
+                        request.getRequestURI(), correlationId()));
+            }
+            if (NON_REUSABLE_QUESTION_TYPES.contains(existing.get().questionType())) {
+                return ResponseEntity.badRequest().body(ApiError.of(400, "Bad Request",
+                        "Company- or role-specific answers cannot be reused across jobs",
+                        request.getRequestURI(), correlationId()));
+            }
+        }
+        // Fail closed: an answer that is no longer candidate-confirmed is never reusable.
+        boolean reusable = humanConfirmed
+                && (body.reuseAcrossJobs() != null ? body.reuseAcrossJobs() : wasReusable);
         if ("ANSWERED".equals(status) && answerText != null && !answerText.isBlank()
                 && (body.answerText() != null || humanConfirmed)) {
             List<String> factBlockers = validateAnswerFacts(profileId, existing.get().jobId(), answerText);
@@ -171,18 +201,26 @@ public class ApplicationAnswerController {
             }
         }
         answerRepository.updateStatusForProfile(id, status, body.answerText(), humanConfirmed, profileId);
+        if (reusable != wasReusable) {
+            answerRepository.setReusableForProfile(id, reusable, profileId);
+        }
         // Phase 8.2: an edited, confirmed or unconfirmed answer changes what
         // the execution package would carry, so any approved package for the
         // application is re-evaluated instead of trusting a stale approval.
         packageGuard.answerChanged(profileId, id);
+        // A reusable answer can feed any of the candidate's applications, so a change to one (or to whether it
+        // is reusable) withdraws every approved package for the profile, as profile and preference edits do.
+        if (reusable || wasReusable) {
+            packageGuard.invalidateForProfile(profileId, "reusable application answer changed");
+        }
 
         auditLogWriter.write(new AuditEntry(
                 actorEmail(),
                 "APPLICATION_ANSWER_UPDATED",
                 "APPLICATION_ANSWER",
                 id,
-                Map.of("status", existing.get().status()),
-                Map.of("status", status, "humanConfirmed", humanConfirmed),
+                Map.of("status", existing.get().status(), "reusable", wasReusable),
+                Map.of("status", status, "humanConfirmed", humanConfirmed, "reusable", reusable),
                 request.getRemoteAddr(),
                 UuidV7.generate()
         ));

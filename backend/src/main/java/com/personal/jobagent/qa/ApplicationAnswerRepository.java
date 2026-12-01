@@ -221,6 +221,19 @@ public class ApplicationAnswerRepository {
      *
      * @return true when a row the caller owns was updated
      */
+    /**
+     * Ownership-scoped: records the candidate's choice in {@code validation_notes.reusable}, the flag
+     * {@link #findReusableConfirmedAnswers} reads. Other validation notes are kept.
+     */
+    public boolean setReusableForProfile(UUID id, boolean reusable, UUID profileId) {
+        return jdbcTemplate.update("""
+                update application_answers
+                set validation_notes = jsonb_set(coalesce(validation_notes, '{}'::jsonb), '{reusable}', to_jsonb(?::boolean)),
+                    updated_at = now()
+                where id = ? and profile_id = ?
+                """, reusable, id, profileId) > 0;
+    }
+
     public boolean updateStatusForProfile(UUID id, String status, String updatedAnswer,
                                            boolean humanConfirmed, UUID profileId) {
         // Provenance (Phase 8.2): an explicit candidate confirmation is never
