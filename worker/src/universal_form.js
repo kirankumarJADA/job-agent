@@ -778,7 +778,7 @@ async function inspectLiveFormDomOnce(page) {
         const tag = el.tagName.toUpperCase();
         const roleAttr = (el.getAttribute('role') || '').toLowerCase();
 
-        const isControl = CONTROL_TAGS.has(tag) || roleAttr === 'combobox' || roleAttr === 'radiogroup';
+        const isControl = CONTROL_TAGS.has(tag) || roleAttr === 'combobox' || roleAttr === 'radiogroup' || roleAttr === 'checkbox';
         if (isControl) {
           if (isHiddenHoneypot(el, rootNode)) continue;
           const lowerTag = tag.toLowerCase();
@@ -787,6 +787,49 @@ async function inspectLiveFormDomOnce(page) {
             : lowerTag === 'textarea' ? 'textarea'
             : (roleAttr || 'custom');
           if (['submit', 'button', 'reset', 'image'].includes(type)) continue;
+
+          if (type === 'radiogroup') {
+            const peers = Array.from(el.querySelectorAll('[role="radio"]')).filter((r) => !isHiddenHoneypot(r, rootNode));
+            if (peers.length > 0) {
+              const optionControls = peers.map((r) => {
+                const cid = String(seq++);
+                r.setAttribute('data-robin-control-id', cid);
+                const optLabel = clean(r.textContent) || clean(r.getAttribute('aria-label')) || clean(r.getAttribute('data-value'));
+                return {
+                  controlId: cid,
+                  value: clean(r.getAttribute('data-value') || optLabel),
+                  label: optLabel,
+                  checked: r.getAttribute('aria-checked') === 'true' || r.getAttribute('data-state') === 'checked',
+                };
+              });
+              const groupLabel = resolveLabel(rootNode, el)
+                || clean(el.querySelector('legend, label, h3, h4, p, .question-label')?.textContent)
+                || clean(el.getAttribute('aria-label'));
+              const req = el.getAttribute('aria-required') === 'true'
+                || peers.some((r) => r.getAttribute('aria-required') === 'true')
+                || /\*\s*$/.test(groupLabel)
+                || /\(required\)/i.test(groupLabel);
+              controls.push({
+                controlId: optionControls[0]?.controlId,
+                frameIndex,
+                inShadowDom,
+                tagName: lowerTag,
+                htmlType: 'radio',
+                role: 'radiogroup',
+                label: groupLabel,
+                nameAttr: clean(el.getAttribute('name') || el.getAttribute('data-name')),
+                idAttr: clean(el.id),
+                placeholder: '',
+                ariaLabel: clean(el.getAttribute('aria-label')),
+                required: req,
+                options: optionControls.map((o) => o.label),
+                radioOptions: optionControls,
+                currentValue: optionControls.find((o) => o.checked)?.label || '',
+                filesAttached: 0,
+              });
+              continue;
+            }
+          }
 
           if (type === 'radio') {
             const name = el.getAttribute('name') || '';
@@ -844,8 +887,9 @@ async function inspectLiveFormDomOnce(page) {
           let options = [];
           if (lowerTag === 'select') {
             options = Array.from(el.options)
+              .filter((o) => !o.disabled && String(o.value ?? '') !== '')
               .map((o) => ({ value: clean(o.value), label: clean(o.textContent) }))
-              .filter((o) => o.label && !/^select\b/i.test(o.label));
+              .filter((o) => o.label && !/^(select|choose|please\s+select)\b/i.test(o.label));
           } else if (roleAttr === 'combobox') {
             const listId = el.getAttribute('aria-controls') || el.getAttribute('aria-owns');
             const listbox = (listId && (rootNode.getElementById?.(listId) || document.getElementById(listId)))
@@ -884,8 +928,14 @@ async function inspectLiveFormDomOnce(page) {
             options: options.map((o) => o.label),
             rawOptions: options,
             currentValue: type === 'checkbox'
-              ? String(Boolean(el.checked))
-              : clean(el.value !== undefined ? el.value : (roleAttr === 'combobox' ? (el.getAttribute('data-value') || el.textContent) : '')),
+              ? String(lowerTag === 'input'
+                ? Boolean(el.checked)
+                : (el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked'))
+              : lowerTag === 'select'
+                ? ((el.selectedOptions?.[0]?.disabled || el.value === '') ? '' : clean(el.value))
+                : (roleAttr === 'combobox' && lowerTag !== 'input'
+                  ? clean(el.getAttribute('data-value') || el.textContent)
+                  : clean(el.value !== undefined ? el.value : '')),
             filesAttached: type === 'file' ? (el.files ? el.files.length : 0) : 0,
           });
           continue;
@@ -968,7 +1018,10 @@ async function inspectLiveFormDomOnce(page) {
         }
       } else if (otpInputCandidates.length > 1) {
         emailVerification = { present: true, verified: false, ambiguous: true, hasOtpInput: true, waitingForLinkOnly: false };
-      } else if (emailContextHint && /verify|confirm|activate/i.test(bodyText)) {
+      } else if (
+        /verify\s*(?:your\s*)?e-?mail|confirm\s*(?:your\s*)?e-?mail|check\s*(?:your\s*)?(?:e-?mail|inbox)|sent\s*(?:a|an|you)\s*(?:.*?)(?:verification\s*(?:link|e-?mail)|magic\s*link)/i.test(bodyText)
+        && controls.length === 0
+      ) {
         emailVerification = { present: true, verified: true, ambiguous: false, hasOtpInput: false, waitingForLinkOnly: true };
       }
     }
@@ -1164,6 +1217,19 @@ export function isArtifactCompatibleWithAccept(acceptAttr, contentType = '', fil
  * Discovers portal-mounted options for dynamic `[role="combobox"]` widgets whose
  * listbox is only mounted in the DOM upon interaction, closing the popup afterward.
  */
+export async function resolveControlLocator(page, selector, frameIndex = 0) {
+  const main = page.locator(selector);
+  if ((frameIndex ?? 0) === 0 || (await main.count().catch(() => 0)) > 0) return main;
+  if (typeof page.frames === 'function') {
+    for (const frame of page.frames()) {
+      if (frame === page.mainFrame?.()) continue;
+      const candidate = frame.locator(selector);
+      if ((await candidate.count().catch(() => 0)) > 0) return candidate;
+    }
+  }
+  return main;
+}
+
 export async function hydrateDynamicComboboxOptions(page, inspected) {
   if (!inspected || !Array.isArray(inspected.controls)) return inspected;
   const candidates = inspected.controls.filter(
@@ -1172,7 +1238,7 @@ export async function hydrateDynamicComboboxOptions(page, inspected) {
       && (!Array.isArray(c.rawOptions) || c.rawOptions.length === 0)
   ).slice(0, 15);
   for (const control of candidates) {
-    const loc = page.locator(`[data-robin-control-id="${Number(control.controlId)}"]`);
+    const loc = await resolveControlLocator(page, `[data-robin-control-id="${Number(control.controlId)}"]`, control.frameIndex);
     if (await loc.count() === 0) continue;
     try {
       await loc.click({ timeout: 2000 });
@@ -1208,6 +1274,10 @@ export async function hydrateDynamicComboboxOptions(page, inspected) {
       // keep empty options if widget does not open interactively
     } finally {
       await page.keyboard.press('Escape').catch(() => {});
+      const stillOpen = await loc.getAttribute('aria-expanded').catch(() => null);
+      if (stillOpen === 'true') {
+        await loc.click({ timeout: 1000 }).catch(() => {});
+      }
     }
   }
   return inspected;
@@ -1748,7 +1818,7 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
   const selectionGaps = [];
   for (const action of planned.actions ?? []) {
     const selector = `[data-robin-control-id="${Number(action.controlId)}"]`;
-    const loc = page.locator(selector);
+    const loc = await resolveControlLocator(page, selector, action.frameIndex ?? 1);
     if (await loc.count() === 0) {
       if (action.kind === 'select') {
         selectionGaps.push(await selectionGap(loc, action, 'combobox', [], 'CONTROL_NOT_FOUND'));
@@ -1769,12 +1839,14 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
         const expected = { label: target.toLowerCase(), value: target.toLowerCase() };
         if (!selected || !(await waitForSelectionReflected(loc, expected))) {
           const options = await loc.evaluate((el) => Array.from(el.options)
+            .filter((o) => !o.disabled && String(o.value ?? '') !== '')
             .map((o) => String(o.textContent ?? '').replace(/\s+/g, ' ').trim())
-            .filter((l) => l && !/^select\b/i.test(l))).catch(() => []);
+            .filter((l) => l && !/^(select|choose|please\s+select)\b/i.test(l))).catch(() => []);
           selectionGaps.push(await selectionGap(loc, action, 'select', options, selected ? 'NOT_REFLECTED' : 'OPTION_NOT_SELECTABLE'));
         }
       } else {
-        const opened = await loc.click({ timeout: 5000 }).then(() => true).catch(() => false);
+        const alreadyOpen = await loc.getAttribute('aria-expanded').catch(() => null) === 'true';
+        const opened = alreadyOpen || await loc.click({ timeout: 5000 }).then(() => true).catch(() => false);
         if (opened) {
           await page.locator('[role="option"]:visible').first().waitFor({ state: 'visible', timeout: 1000 }).catch(() => {});
         }
@@ -1788,10 +1860,25 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
         }
       }
     } else if (action.kind === 'radio') {
-      await loc.check({ force: false });
+      const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input');
+      if (tag === 'input') {
+        await loc.check({ force: false });
+      } else {
+        await loc.click();
+      }
     } else if (action.kind === 'checkbox') {
-      if (action.checked) await loc.check();
-      else await loc.uncheck();
+      const tag = await loc.evaluate((el) => el.tagName.toLowerCase()).catch(() => 'input');
+      if (tag === 'input') {
+        if (action.checked) await loc.check();
+        else await loc.uncheck();
+      } else {
+        const isChecked = await loc.evaluate(
+          (el) => el.getAttribute('aria-checked') === 'true' || el.getAttribute('data-state') === 'checked'
+        ).catch(() => false);
+        if (isChecked !== Boolean(action.checked)) {
+          await loc.click();
+        }
+      }
     }
   }
 
@@ -1820,7 +1907,7 @@ export async function applyUniversalControlActions(page, planned, pkg, { artifac
       }
     }
     const selector = `[data-robin-control-id="${Number(up.controlId)}"]`;
-    const loc = page.locator(selector);
+    const loc = await resolveControlLocator(page, selector, up.frameIndex ?? 1);
     if (await loc.count() > 0) {
       await loc.setInputFiles(resolved);
       const expectedName = path.basename(resolved);

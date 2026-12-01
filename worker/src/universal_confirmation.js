@@ -10,7 +10,7 @@ import {
   sanitizeContainerHtml,
   sanitizeEvidenceText,
 } from './greenhouse_evidence.js';
-import { universalPageIdentityMatches, inspectLiveFormDom } from './universal_form.js';
+import { universalPageIdentityMatches, inspectLiveFormDom, resolveControlLocator } from './universal_form.js';
 
 /**
  * Stage 3I Phase 2: the Universal browser evidence contract. v2 adds, to the v1 fields, the redirect
@@ -302,7 +302,15 @@ export function classifyUniversalSubmitOutcome({
     };
   }
 
-  const okPost = networkResponses.find((r) => ['POST', 'PUT', 'PATCH'].includes(r.method) && r.status >= 200 && r.status < 300);
+  const prgConfirmed = (navigationChain ?? []).length > 0
+    && navigationChain[navigationChain.length - 1].status >= 200
+    && navigationChain[navigationChain.length - 1].status < 300;
+  const okPost = networkResponses.find(
+    (r) => ['POST', 'PUT', 'PATCH'].includes(r.method)
+      && !r.bodyRejected
+      && ((r.status >= 200 && r.status < 300)
+        || (prgConfirmed && [301, 302, 303, 307, 308].includes(r.status)))
+  );
   const bodyText = String(domState.bodyText ?? '');
   const containerTextRaw = String(domState.containerText ?? '');
   const combinedText = `${containerTextRaw}\n${bodyText}`.trim();
@@ -437,6 +445,9 @@ export async function attachedArtifactsInForm(page, pkg) {
         for (const host of root.querySelectorAll('*')) {
           if (host.shadowRoot) visit(host.shadowRoot);
         }
+        for (const iframe of root.querySelectorAll('iframe')) {
+          try { if (iframe.contentDocument) visit(iframe.contentDocument); } catch {}
+        }
       };
       visit(document);
       return files;
@@ -468,6 +479,7 @@ export async function attachedArtifactsInForm(page, pkg) {
 export async function executeAndVerifyUniversalSubmit({
   page,
   submitSelector,
+  submitFrameIndex = 0,
   expectedUrl,
   allowLocalTestHosts = false,
   jobId = null,
@@ -504,7 +516,7 @@ export async function executeAndVerifyUniversalSubmit({
   const onResponse = async (res) => {
     try {
       const req = res.request();
-      if (req.isNavigationRequest?.() && (!res.frame || res.frame() === page.mainFrame?.())) {
+      if (req.isNavigationRequest?.() && (!res.frame || res.frame() === page.mainFrame?.() || (submitFrameIndex > 0 && universalPageIdentityMatches(expectedUrl, res.url(), { allowLocalTestHosts })))) {
         await recordNavigation(req, res);
       }
       const method = req.method();
@@ -562,22 +574,48 @@ export async function executeAndVerifyUniversalSubmit({
   try {
     if (beforeClickHook) await beforeClickHook();
     const attachedNow = await attachedArtifactsInForm(page, pkg);
-    await retryFn(() => page.locator(submitSelector).first().click());
+    const submitLoc = await resolveControlLocator(page, submitSelector, submitFrameIndex);
+    await retryFn(() => submitLoc.first().click());
     await page.waitForLoadState('domcontentloaded').catch(() => {});
     await page.waitForTimeout(400);
 
     const inspected = await inspectLiveFormDom(page);
-    const bodyText = await page.locator('body').innerText().catch(() => '');
-    const containerLoc = page.locator('[data-confirmation], .confirmation, #confirmation').first();
-    const hasConfirmationContainer = (await page.locator('[data-confirmation], .confirmation, #confirmation').count().catch(() => 0)) > 0;
-    const containerText = hasConfirmationContainer ? await containerLoc.innerText().catch(() => '') : '';
-    const containerHtml = hasConfirmationContainer ? await containerLoc.innerHTML().catch(() => '') : '';
-    const confirmationIdAttr = hasConfirmationContainer
+    let bodyText = await page.locator('body').innerText().catch(() => '');
+    let containerLoc = page.locator('[data-confirmation], .confirmation, #confirmation').first();
+    let hasConfirmationContainer = (await page.locator('[data-confirmation], .confirmation, #confirmation').count().catch(() => 0)) > 0;
+    let containerText = hasConfirmationContainer ? await containerLoc.innerText().catch(() => '') : '';
+    let containerHtml = hasConfirmationContainer ? await containerLoc.innerHTML().catch(() => '') : '';
+    let confirmationIdAttr = hasConfirmationContainer
       ? ((await containerLoc.getAttribute('data-confirmation-id').catch(() => null))
         || (await containerLoc.getAttribute('data-confirmation-number').catch(() => null)))
       : null;
 
-    const accepted = capturedResponses.filter((r) => r.status >= 200 && r.status < 300 && !r.bodyRejected);
+    if (!hasConfirmationContainer && typeof page.frames === 'function') {
+      for (const frame of page.frames()) {
+        if (frame === page.mainFrame?.()) continue;
+        const fText = await frame.locator('body').innerText().catch(() => '');
+        if (fText) bodyText = `${bodyText}\n${fText}`.trim();
+        const fCount = await frame.locator('[data-confirmation], .confirmation, #confirmation').count().catch(() => 0);
+        if (fCount > 0) {
+          hasConfirmationContainer = true;
+          containerLoc = frame.locator('[data-confirmation], .confirmation, #confirmation').first();
+          containerText = await containerLoc.innerText().catch(() => '');
+          containerHtml = await containerLoc.innerHTML().catch(() => '');
+          confirmationIdAttr = (await containerLoc.getAttribute('data-confirmation-id').catch(() => null))
+            || (await containerLoc.getAttribute('data-confirmation-number').catch(() => null));
+          break;
+        }
+      }
+    }
+
+    const prgLanded2xx = navigationChain.length > 0
+      && navigationChain[navigationChain.length - 1].status >= 200
+      && navigationChain[navigationChain.length - 1].status < 300;
+    const accepted = capturedResponses.filter(
+      (r) => !r.bodyRejected
+        && ((r.status >= 200 && r.status < 300)
+          || (prgLanded2xx && [301, 302, 303, 307, 308].includes(r.status)))
+    );
     const documentFacts = pkg ? summarizeDocumentUploads({
       pkg,
       uploadStates,
