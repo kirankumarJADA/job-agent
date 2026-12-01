@@ -111,14 +111,18 @@ export const ApplyWorkspace: React.FC<{
     }
   };
 
-  const confirmAnswer = async (answerId: string, editedText?: string) => {
+  const confirmAnswer = async (answerId: string, editedText?: string, reuseAcrossJobs?: boolean) => {
     setBusy(`answer:${answerId}`);
     setRefusal(null);
     setSuccess(null);
     try {
-      const payload = editedText !== undefined
-        ? { status: 'ANSWERED', answerText: editedText, confirmForAutofill: true }
-        : { confirmForAutofill: true };
+      // reuseAcrossJobs is sent only as an explicit opt-in; leaving it out keeps the stored choice.
+      const payload = {
+        ...(editedText !== undefined
+          ? { status: 'ANSWERED', answerText: editedText, confirmForAutofill: true }
+          : { confirmForAutofill: true }),
+        ...(reuseAcrossJobs ? { reuseAcrossJobs: true } : {}),
+      };
       await apiFetch(`/application-answers/${answerId}`, {
         method: 'PUT',
         body: JSON.stringify(payload),
@@ -444,15 +448,17 @@ const DocumentRow: React.FC<{ label: string; present: boolean; detail: string }>
 const QuestionRow: React.FC<{
   question: ApplyQuestionItem;
   busy: string | null;
-  onConfirm: (answerId: string, editedText?: string) => void;
+  onConfirm: (answerId: string, editedText?: string, reuseAcrossJobs?: boolean) => void;
 }> = ({ question, busy, onConfirm }) => {
   const initialText = question.answerText ?? '';
   const [draft, setDraft] = useState(initialText);
   const [editingConfirmed, setEditingConfirmed] = useState(false);
+  const [reuse, setReuse] = useState(false);
 
   useEffect(() => {
     setDraft(question.answerText ?? '');
     setEditingConfirmed(false);
+    setReuse(false);
   }, [question.answerId, question.answerText, question.answerState]);
 
   const needsInlineEdit = question.answerId && (question.answerState !== 'CONFIRMED' || editingConfirmed);
@@ -529,15 +535,24 @@ const QuestionRow: React.FC<{
               className="flex-1 min-w-[200px] rounded-md border border-line bg-surface px-2.5 py-1.5 text-xs text-ink"
             />
           )}
+          <label className="flex items-center gap-1.5 text-xs text-ink-muted">
+            <input
+              type="checkbox"
+              checked={reuse}
+              onChange={(e) => setReuse(e.target.checked)}
+              disabled={busy !== null}
+            />
+            Use this answer for the same question on other jobs
+          </label>
           <button
             type="button"
             className="rounded-md border border-emerald-500/40 px-3 py-1 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/10 disabled:opacity-50"
             disabled={busy !== null || ((requiresTextEntry || hasModifiedDraft) && draft.trim().length === 0)}
             onClick={() => {
               if (requiresTextEntry || hasModifiedDraft) {
-                onConfirm(question.answerId!, draft.trim());
+                onConfirm(question.answerId!, draft.trim(), reuse);
               } else {
-                onConfirm(question.answerId!);
+                onConfirm(question.answerId!, undefined, reuse);
               }
             }}
           >

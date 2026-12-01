@@ -3,6 +3,12 @@ package com.personal.jobagent.apply;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.personal.jobagent.ats.GreenhouseAdapter;
 import com.personal.jobagent.application.ApplicationPipelineService;
+import com.personal.jobagent.audit.AuditEntry;
+import com.personal.jobagent.audit.AuditLogWriter;
+import org.mockito.ArgumentMatchers;
+import org.mockito.Mockito;
+import org.springframework.boot.test.mock.mockito.SpyBean;
+import org.springframework.dao.DataAccessResourceFailureException;
 import com.personal.jobagent.common.UuidV7;
 import com.personal.jobagent.documents.DocumentFactValidator;
 import com.personal.jobagent.jobs.JobRecord;
@@ -129,6 +135,9 @@ class ApplyWorkflowIT {
     @Autowired private ApplicationIdentityService identity;
     @Autowired private ApplicationPipelineService pipeline;
     @Autowired private ApplyReadinessService readiness;
+    // Spies delegate to the real beans; only the rollback tests stub a failure (reset after each test).
+    @SpyBean private AuditLogWriter auditLogWriter;
+    @SpyBean private ApplyPackageGuard packageGuard;
 
     private MockHttpSession session;
     private UUID devProfile;
@@ -257,6 +266,100 @@ class ApplyWorkflowIT {
                         .with(csrf()).session(session))
                 .andExpect(status().is4xxClientError()).andReturn();
         assertThat(result.getResponse().getContentAsString()).contains("CV_REVIEW_REQUIRED");
+    }
+
+    // ── reusable confirmed answers: one atomic unit ──────────────────
+
+    private static final String WORK_AUTH_QUESTION = "Are you legally authorized to work in the United Kingdom?";
+
+    @Test
+    void optingAnAnswerInToReuseIsStoredAuditedAndWithdrawsApprovedPackagesOnOtherApplications() throws Exception {
+        UUID otherApp = seedApplication("apply-reuse-1a", fixtureUrl(131));
+        seedReviewedCv(otherApp, "apply-reuse-1a");
+        seedApprovedLetter(otherApp, 1, "I would love to join Fixture Co.");
+        seedConfirmedAnswer(otherApp, "apply-reuse-1a", "Why do you want to join?", "For the challenge.");
+        UUID otherPlan = createApprovedPlan(otherApp);
+        UUID app = seedApplication("apply-reuse-1b", fixtureUrl(132));
+        UUID answerId = seedConfirmedAnswer(app, "apply-reuse-1b", WORK_AUTH_QUESTION, "Yes");
+
+        mvc.perform(put("/api/v1/application-answers/{id}", answerId).with(csrf()).session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"confirmForAutofill\":true,\"reuseAcrossJobs\":true}"))
+                .andExpect(status().isOk());
+
+        assertThat(jdbc.queryForObject("select validation_notes->>'reusable' from application_answers where id = ?",
+                String.class, answerId)).isEqualTo("true");
+        assertThat(jdbc.queryForObject("""
+                select after_state->>'reusable' from audit_logs
+                where action = 'APPLICATION_ANSWER_UPDATED' and entity_id = ?
+                """, String.class, answerId)).isEqualTo("true");
+        // The reusable answer can now feed the other application, so its approval is withdrawn.
+        Map<String, Object> plan = jdbc.queryForMap(
+                "select status, submit_approved from automation_plans where id = ?", otherPlan);
+        assertThat(plan.get("status")).isEqualTo("AWAITING_APPROVAL");
+        assertThat(plan.get("submit_approved")).isEqualTo(false);
+    }
+
+    @Test
+    void aFailedAuditWriteRollsBackTheAnswerItsReuseChoiceAndTheApprovalWithdrawals() throws Exception {
+        UUID otherApp = seedApplication("apply-reuse-2a", fixtureUrl(133));
+        seedReviewedCv(otherApp, "apply-reuse-2a");
+        seedApprovedLetter(otherApp, 1, "I would love to join Fixture Co.");
+        seedConfirmedAnswer(otherApp, "apply-reuse-2a", "Why do you want to join?", "For the challenge.");
+        UUID otherPlan = createApprovedPlan(otherApp);
+        UUID app = seedApplication("apply-reuse-2b", fixtureUrl(134));
+        UUID answerId = seedConfirmedAnswer(app, "apply-reuse-2b", WORK_AUTH_QUESTION, "Yes");
+        Integer withdrawalAuditsBefore = jdbc.queryForObject(
+                "select count(*) from audit_logs where action = 'PACKAGE_APPROVAL_INVALIDATED'", Integer.class);
+
+        // The audit record is the last write of the unit: everything before it has already been executed.
+        Mockito.doThrow(new DataAccessResourceFailureException("injected audit-write failure"))
+                .when(auditLogWriter).write(ArgumentMatchers.argThat(
+                        (AuditEntry e) -> e != null && "APPLICATION_ANSWER_UPDATED".equals(e.action())));
+
+        mvc.perform(put("/api/v1/application-answers/{id}", answerId).with(csrf()).session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"status\":\"ANSWERED\",\"answerText\":\"No\",\"confirmForAutofill\":true,"
+                                + "\"reuseAcrossJobs\":true}"))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.detail").value(org.hamcrest.Matchers.containsString("Nothing was changed")));
+
+        Map<String, Object> row = jdbc.queryForMap("""
+                select answer_text, human_confirmed, answer_origin, validation_notes->>'reusable' as reusable
+                from application_answers where id = ?
+                """, answerId);
+        assertThat(row.get("answer_text")).isEqualTo("Yes");
+        assertThat(row.get("human_confirmed")).isEqualTo(true);
+        assertThat(row.get("answer_origin")).isEqualTo("CANDIDATE_CONFIRMED");
+        assertThat(row.get("reusable")).isNull();
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where action = 'APPLICATION_ANSWER_UPDATED' and entity_id = ?",
+                Integer.class, answerId)).isZero();
+        // The withdrawals ran inside the same transaction, so they were rolled back with it.
+        assertThat(jdbc.queryForObject("select submit_approved from automation_plans where id = ?",
+                Boolean.class, otherPlan)).isTrue();
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where action = 'PACKAGE_APPROVAL_INVALIDATED'", Integer.class))
+                .isEqualTo(withdrawalAuditsBefore);
+    }
+
+    @Test
+    void aFailedApprovalWithdrawalNeverLeavesTheAnswerMarkedReusable() throws Exception {
+        UUID app = seedApplication("apply-reuse-3", fixtureUrl(135));
+        UUID answerId = seedConfirmedAnswer(app, "apply-reuse-3", WORK_AUTH_QUESTION, "Yes");
+        Mockito.doThrow(new DataAccessResourceFailureException("injected withdrawal failure"))
+                .when(packageGuard).invalidateForProfile(ArgumentMatchers.any(), ArgumentMatchers.anyString());
+
+        mvc.perform(put("/api/v1/application-answers/{id}", answerId).with(csrf()).session(session)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"confirmForAutofill\":true,\"reuseAcrossJobs\":true}"))
+                .andExpect(status().isServiceUnavailable());
+
+        assertThat(jdbc.queryForObject("select validation_notes->>'reusable' from application_answers where id = ?",
+                String.class, answerId)).isNull();
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where action = 'APPLICATION_ANSWER_UPDATED' and entity_id = ?",
+                Integer.class, answerId)).isZero();
     }
 
     // ── approval invalidation on mutation ────────────────────────────

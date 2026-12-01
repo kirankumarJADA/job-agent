@@ -12,6 +12,11 @@ import com.personal.jobagent.profile.ProfileRepository;
 import com.personal.jobagent.security.AppUserDetails;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionException;
+import org.springframework.transaction.support.TransactionOperations;
+import org.springframework.transaction.support.TransactionTemplate;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
@@ -21,6 +26,7 @@ import org.springframework.web.bind.annotation.*;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 
 @RestController
@@ -33,6 +39,8 @@ public class ApplicationAnswerController {
     private final AuditLogWriter auditLogWriter;
     private final com.personal.jobagent.apply.ApplyPackageGuard packageGuard;
     private final JobRepository jobRepository;
+    /** One unit for an answer update: the answer row, approval invalidations and the audit record. */
+    private final TransactionOperations transactions;
 
     public ApplicationAnswerController(ApplicationAnswerService answerService,
                                      ApplicationAnswerRepository answerRepository,
@@ -42,27 +50,62 @@ public class ApplicationAnswerController {
         this(answerService, answerRepository, profileRepository, auditLogWriter, packageGuard, null);
     }
 
+    public ApplicationAnswerController(ApplicationAnswerService answerService,
+                                     ApplicationAnswerRepository answerRepository,
+                                     ProfileRepository profileRepository,
+                                     AuditLogWriter auditLogWriter,
+                                     com.personal.jobagent.apply.ApplyPackageGuard packageGuard,
+                                     JobRepository jobRepository) {
+        this(answerService, answerRepository, profileRepository, auditLogWriter, packageGuard, jobRepository,
+                TransactionOperations.withoutTransaction());
+    }
+
     @Autowired
     public ApplicationAnswerController(ApplicationAnswerService answerService,
                                      ApplicationAnswerRepository answerRepository,
                                      ProfileRepository profileRepository,
                                      AuditLogWriter auditLogWriter,
                                      com.personal.jobagent.apply.ApplyPackageGuard packageGuard,
-                                     @Autowired(required = false) JobRepository jobRepository) {
+                                     @Autowired(required = false) JobRepository jobRepository,
+                                     PlatformTransactionManager transactionManager) {
+        this(answerService, answerRepository, profileRepository, auditLogWriter, packageGuard, jobRepository,
+                (TransactionOperations) new TransactionTemplate(transactionManager));
+    }
+
+    private ApplicationAnswerController(ApplicationAnswerService answerService,
+                                        ApplicationAnswerRepository answerRepository,
+                                        ProfileRepository profileRepository,
+                                        AuditLogWriter auditLogWriter,
+                                        com.personal.jobagent.apply.ApplyPackageGuard packageGuard,
+                                        JobRepository jobRepository,
+                                        TransactionOperations transactions) {
         this.answerService = answerService;
         this.answerRepository = answerRepository;
         this.profileRepository = profileRepository;
         this.auditLogWriter = auditLogWriter;
         this.packageGuard = packageGuard;
         this.jobRepository = jobRepository;
+        this.transactions = transactions;
     }
 
     public record DraftAnswerRequest(UUID jobId, UUID applicationId, String questionText) {}
-    public record UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill) {
+    /**
+     * {@code reuseAcrossJobs}: the candidate's explicit choice to let this confirmed answer fill the same
+     * question (exact wording) on other jobs. Null keeps the current choice while the answer stays confirmed.
+     */
+    public record UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill,
+                                      Boolean reuseAcrossJobs) {
+        public UpdateAnswerRequest(String status, String answerText, Boolean confirmForAutofill) {
+            this(status, answerText, confirmForAutofill, null);
+        }
+
         public UpdateAnswerRequest(String status, String answerText) {
-            this(status, answerText, null);
+            this(status, answerText, null, null);
         }
     }
+
+    /** Company- or role-specific answers are never reused for another employer. */
+    private static final Set<String> NON_REUSABLE_QUESTION_TYPES = Set.of("WHY_COMPANY", "WHY_ROLE");
 
     /**
      * Lists the caller's own drafted answers for a job.
@@ -161,6 +204,23 @@ public class ApplicationAnswerController {
         if (body.confirmForAutofill() == null && body.answerText() != null) {
             humanConfirmed = false;
         }
+        boolean wasReusable = Boolean.parseBoolean(String.valueOf(
+                existing.get().validationNotes() == null ? null : existing.get().validationNotes().get("reusable")));
+        if (Boolean.TRUE.equals(body.reuseAcrossJobs())) {
+            if (!humanConfirmed) {
+                return ResponseEntity.badRequest().body(ApiError.of(400, "Bad Request",
+                        "Only a candidate-confirmed ANSWERED response can be reused across jobs",
+                        request.getRequestURI(), correlationId()));
+            }
+            if (NON_REUSABLE_QUESTION_TYPES.contains(existing.get().questionType())) {
+                return ResponseEntity.badRequest().body(ApiError.of(400, "Bad Request",
+                        "Company- or role-specific answers cannot be reused across jobs",
+                        request.getRequestURI(), correlationId()));
+            }
+        }
+        // Fail closed: an answer that is no longer candidate-confirmed is never reusable.
+        boolean reusable = humanConfirmed
+                && (body.reuseAcrossJobs() != null ? body.reuseAcrossJobs() : wasReusable);
         if ("ANSWERED".equals(status) && answerText != null && !answerText.isBlank()
                 && (body.answerText() != null || humanConfirmed)) {
             List<String> factBlockers = validateAnswerFacts(profileId, existing.get().jobId(), answerText);
@@ -170,22 +230,41 @@ public class ApplicationAnswerController {
                         request.getRequestURI(), correlationId()));
             }
         }
-        answerRepository.updateStatusForProfile(id, status, body.answerText(), humanConfirmed, profileId);
-        // Phase 8.2: an edited, confirmed or unconfirmed answer changes what
-        // the execution package would carry, so any approved package for the
-        // application is re-evaluated instead of trusting a stale approval.
-        packageGuard.answerChanged(profileId, id);
-
-        auditLogWriter.write(new AuditEntry(
-                actorEmail(),
-                "APPLICATION_ANSWER_UPDATED",
-                "APPLICATION_ANSWER",
-                id,
-                Map.of("status", existing.get().status()),
-                Map.of("status", status, "humanConfirmed", humanConfirmed),
-                request.getRemoteAddr(),
-                UuidV7.generate()
-        ));
+        final boolean confirmed = humanConfirmed;
+        final String actor = actorEmail();
+        final String previousStatus = existing.get().status();
+        // One transaction: the answer and its reuse choice (a single statement), the approval withdrawals and
+        // the audit record either all commit or none do. A failure part-way never leaves a reusable answer
+        // without its audit record, or a changed reusable answer next to packages that are still approved.
+        try {
+            transactions.executeWithoutResult(tx -> {
+                answerRepository.updateStatusForProfile(id, status, body.answerText(), confirmed,
+                        reusable != wasReusable ? reusable : null, profileId);
+                // Phase 8.2: an edited, confirmed or unconfirmed answer changes what
+                // the execution package would carry, so any approved package for the
+                // application is re-evaluated instead of trusting a stale approval.
+                packageGuard.answerChanged(profileId, id);
+                // A reusable answer can feed any of the candidate's applications, so a change to one (or to whether
+                // it is reusable) withdraws every approved package for the profile, as profile and preference edits do.
+                if (reusable || wasReusable) {
+                    packageGuard.invalidateForProfile(profileId, "reusable application answer changed");
+                }
+                auditLogWriter.write(new AuditEntry(
+                        actor,
+                        "APPLICATION_ANSWER_UPDATED",
+                        "APPLICATION_ANSWER",
+                        id,
+                        Map.of("status", previousStatus, "reusable", wasReusable),
+                        Map.of("status", status, "humanConfirmed", confirmed, "reusable", reusable),
+                        request.getRemoteAddr(),
+                        UuidV7.generate()
+                ));
+            });
+        } catch (DataAccessException | TransactionException e) {
+            return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(ApiError.of(503, "Service Unavailable",
+                    "The answer could not be saved. Nothing was changed; please try again.",
+                    request.getRequestURI(), correlationId()));
+        }
 
         return ResponseEntity.ok(answerRepository.findByIdForProfile(id, profileId).orElseThrow());
     }

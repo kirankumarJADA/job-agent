@@ -1618,8 +1618,11 @@ class CrossProcessAutonomousApplyE2EIT {
                 if ("NEEDS_USER_INPUT".equals(qRow.get("status")) || !Boolean.TRUE.equals(qRow.get("humanConfirmed"))) {
                     String qText = String.valueOf(qRow.get("questionText")).toLowerCase();
                     String ans = qText.contains("notice") ? "6 weeks" : "Yes";
+                    // The candidate opts only the work-authorisation answer in to reuse on other jobs.
+                    boolean reuse = qText.matches(".*authori[sz]ed to work.*");
                     HttpResponse<String> upd = candidatePut("/api/v1/application-answers/" + qRow.get("id"), Map.of(
-                            "status", "ANSWERED", "answerText", ans, "confirmForAutofill", true));
+                            "status", "ANSWERED", "answerText", ans, "confirmForAutofill", true,
+                            "reuseAcrossJobs", reuse));
                     assertThat(upd.statusCode()).as("answer update round %d body=%s", round, upd.body()).isEqualTo(200);
                     answeredAny = true;
                 }
@@ -1708,8 +1711,8 @@ class CrossProcessAutonomousApplyE2EIT {
             appId2 = app2List.get(0);
         }
 
-        // PREP: no answer is pre-confirmed for job2. job1's confirmed answers are not marked reusable, so the
-        // work-authorisation question must be discovered by the real worker on step 1 and answered by the candidate.
+        // PREP: nothing is written to job2's answers. The only carried-over answer is job1's work-authorisation
+        // answer, which the candidate confirmed and explicitly opted in to reuse; the notice period was not.
         awaitCondition(() -> {
             Integer d = jdbc.queryForObject(
                     "select count(*) from application_events where application_id = ? and type = 'EXECUTION_PACKAGE_DEFERRED'",
@@ -1733,12 +1736,11 @@ class CrossProcessAutonomousApplyE2EIT {
                 "select id from automation_plans where application_id = ? order by created_at desc limit 1",
                 UUID.class, appId2);
 
-        // EXCEPTIONS (job2), one round per form step. The real worker asks only for the questions visible on the
-        // step it is on: round 1 is step 1 (work authorisation), round 2 is step 2 (notice period; the employer's
-        // prefilled default is never treated as the candidate's answer). An answered step is not asked again.
-        // Standing permission must not submit, or reach the pre-submit fence, while any question is unresolved.
+        // EXCEPTIONS (job2). Step 1's work-authorisation question is filled from the reused confirmed answer, so the
+        // real worker passes step 1 unaided and asks only for step 2's notice period (the employer's prefilled
+        // default is never treated as the candidate's answer). Standing permission must not submit, or reach the
+        // pre-submit fence, while that question is unresolved.
         String[][] job2Rounds = {
-                {"authori[sz]ed to work", "Yes"},
                 {"notice period", "6 weeks"},
         };
         for (int round = 0; round < job2Rounds.length; round++) {
@@ -1782,6 +1784,11 @@ class CrossProcessAutonomousApplyE2EIT {
         List<Map<String, Object>> job2Submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
         Map<String, Object> job2Submission = job2Submissions.get(job2Submissions.size() - 1);
         assertThat(job2Submission.get("workAuth")).isEqualTo("Yes");
+        // ...and the work-authorisation answer came from the reused confirmed answer: job2 never asked for it.
+        assertThat(jdbc.queryForObject("""
+                select count(*) from application_answers
+                where application_id = ? and lower(question_text) ~ 'authori[sz]ed to work'
+                """, Integer.class, appId2)).isZero();
         assertThat(job2Submission.get("noticePeriod")).isEqualTo("6 weeks");
         assertThat(fenceCount(planId2)).isEqualTo(1);
         assertThat(jdbc.queryForObject(
