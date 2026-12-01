@@ -287,6 +287,9 @@ export function classifyUniversalSubmitOutcome({
   const serverRejected = networkResponses.find((r) => r.status >= 400 || r.bodyRejected === true);
   if (serverRejected || (Array.isArray(domState.validationErrors) && domState.validationErrors.length > 0)) {
     const errText = domState.validationErrors?.[0] || serverRejected?.errorMessage || `HTTP ${serverRejected?.status}`;
+    const validationErrors = Array.isArray(domState.validationErrors) && domState.validationErrors.length > 0
+      ? domState.validationErrors
+      : (serverRejected?.errorMessage ? [String(serverRejected.errorMessage)] : []);
     return {
       confirmed: false,
       category: serverRejected?.status >= 400 && !(domState.validationErrors?.length > 0)
@@ -294,6 +297,8 @@ export function classifyUniversalSubmitOutcome({
         : UniversalSubmitCategory.VALIDATION_ERROR,
       evidence: `Employer rejected submission: ${redactSecrets(String(errText)).slice(0, 200)}`,
       signals: ['UNIVERSAL_SUBMISSION_VALIDATION_OR_4XX'],
+      validationErrors,
+      validationErrorDetails: Array.isArray(domState.validationErrorDetails) ? domState.validationErrorDetails : [],
     };
   }
 

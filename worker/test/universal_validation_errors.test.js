@@ -218,13 +218,126 @@ test('a step rejected only through aria-invalid and aria-errormessage pauses wit
       if (err instanceof HardStopError) assert.fail(`The rejected step stopped the run with ${err.reason} instead of pausing`);
       throw err;
     }
-    const univ = computePlanOutcome(plan, run).result[0];
+    const out = computePlanOutcome(plan, run);
+    const univ = out.result[0];
     assert.equal(clicks, 1, 'Continue is clicked once');
     assert.equal(step1Posts, 0);
     assert.deepEqual(univ.validationErrors, ['Phone: Enter a US phone number starting with +1']);
+    assert.equal(univ.validationErrorDetails.length, 1);
+    assert.deepEqual(
+      {
+        message: univ.validationErrorDetails[0].message,
+        label: univ.validationErrorDetails[0].label,
+        questionKey: univ.validationErrorDetails[0].questionKey,
+        scope: univ.validationErrorDetails[0].scope,
+        source: univ.validationErrorDetails[0].source,
+      },
+      {
+        message: 'Enter a US phone number starting with +1',
+        label: 'Phone*',
+        questionKey: 'phone',
+        scope: 'field',
+        source: 'aria-errormessage',
+      }
+    );
+    assert.match(out.detail, /validation error\(s\)/i);
     assert.deepEqual(univ.completedPages, []);
     assert.equal(univ.pageIndex, 1);
-    assert.ok(steps.some((s) => s.result?.phase === 'PAUSED'));
+    const pausedStep = steps.find((s) => s.result?.phase === 'PAUSED');
+    assert.ok(pausedStep);
+    assert.deepEqual(pausedStep.result.validationErrors, ['Phone: Enter a US phone number starting with +1']);
+    assert.equal(pausedStep.result.validationErrorDetails.length, 1);
+    assert.equal(pausedStep.result.validationErrorDetails[0].questionKey, 'phone');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Pass 2 UNIVERSAL_SUBMIT_CLICK propagates structured validationErrorDetails before clicking or after 422 rejection', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'univ-submit-val-'));
+  const SUBMIT_FORM = (preInvalid) => `<!doctype html><html><body><main>
+    <form id="app" novalidate>
+      <div class="field"><label for="fn">First name*</label><input id="fn" name="firstName" value="Ada" required></div>
+      <div class="field"><label for="ph">Phone*</label>
+        <input id="ph" name="phone" value="+44 7700 900077" required aria-invalid="${preInvalid ? 'true' : 'false'}" aria-errormessage="ph-err">
+        <span id="ph-err" ${preInvalid ? '' : 'hidden'}>Enter a US phone number starting with +1</span></div>
+      <button type="submit">Submit Application</button>
+    </form>
+    <script>
+      document.getElementById('app').addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const r = await fetch('/submit', { method: 'POST', body: '{}' });
+        if (!r.ok) {
+          document.getElementById('ph').setAttribute('aria-invalid', 'true');
+          document.getElementById('ph-err').hidden = false;
+        }
+      });
+    </script>
+  </main></body></html>`;
+
+  let fenceRequests = 0;
+  let submitPosts = 0;
+  let preInvalid = true;
+  const server = http.createServer(async (req, res) => {
+    for await (const _ of req) { /* drain */ }
+    if (req.method === 'GET' && req.url === '/apply') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      return res.end(SUBMIT_FORM(preInvalid));
+    }
+    if (req.method === 'POST' && req.url === '/submit') {
+      submitPosts += 1;
+      res.writeHead(422, { 'Content-Type': 'application/json' });
+      return res.end('{"ok":false,"error":"Phone invalid"}');
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const targetUrl = `http://127.0.0.1:${server.address().port}/apply`;
+    const makeSubmitPlan = (planId) => {
+      const base = buildPlan(root, targetUrl, planId);
+      base.submitApproved = true;
+      base.completedSteps = [{ stepId: 'universal-apply', status: 'COMPLETED', result: { completedPage: 1 } }];
+      base.steps.push({ id: 'universal-submit-click', type: StepType.UNIVERSAL_SUBMIT_CLICK, policy: 'AUTO', params: {} });
+      return base;
+    };
+
+    // 1. Pre-click visible validation error blocks BEFORE pre-submit fence and propagates structured details
+    const plan1 = makeSubmitPlan('plan-val-preclick');
+    const worker1 = new BrowserWorker({
+      statePath: path.join(root, 's1.json'),
+      artifactDir: root,
+      stepsReporter: async (_p, body) => {
+        if (body.result?.phase === 'PRE_SUBMIT_ATTEMPTING') fenceRequests += 1;
+        return { ok: true };
+      },
+    });
+    const run1 = await worker1.execute(plan1, { approve: true, headless: true });
+    const out1 = computePlanOutcome(plan1, run1);
+    assert.equal(fenceRequests, 0, 'Pre-click visible validation error must not burn the pre-submit fence');
+    assert.equal(submitPosts, 0);
+    assert.deepEqual(out1.result[0].validationErrors, ['Phone: Enter a US phone number starting with +1']);
+    assert.equal(out1.result[0].validationErrorDetails[0].questionKey, 'phone');
+    assert.equal(out1.result[0].validationErrorDetails[0].scope, 'field');
+
+    // 2. Post-click 422 revealing aria-errormessage propagates structured details through SUBMISSION_RECONCILIATION
+    preInvalid = false;
+    const plan2 = makeSubmitPlan('plan-val-postclick');
+    const worker2 = new BrowserWorker({
+      statePath: path.join(root, 's2.json'),
+      artifactDir: root,
+      stepsReporter: async () => ({ ok: true }),
+    });
+    const run2 = await worker2.execute(plan2, { approve: true, headless: true });
+    const out2 = computePlanOutcome(plan2, run2);
+    assert.equal(submitPosts, 1);
+    assert.equal(out2.outcome, 'RECONCILIATION_REQUIRED');
+    assert.equal(out2.result[0].category, 'VALIDATION_ERROR');
+    assert.deepEqual(out2.result[0].validationErrors, ['Phone: Enter a US phone number starting with +1']);
+    assert.equal(out2.result[0].validationErrorDetails[0].questionKey, 'phone');
+    assert.equal(out2.result[0].validationErrorDetails[0].source, 'aria-errormessage');
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });

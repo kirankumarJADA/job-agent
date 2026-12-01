@@ -1205,6 +1205,10 @@ public class AutomationController {
         if (outcome.get("requiredGaps") instanceof List<?> gaps && !gaps.isEmpty()) {
             return "unresolved human-required fields remain (" + gaps.size() + ")";
         }
+        if ((outcome.get("validationErrors") instanceof List<?> errs && !errs.isEmpty())
+                || (outcome.get("validationErrorDetails") instanceof List<?> errDetails && !errDetails.isEmpty())) {
+            return "unresolved form validation errors remain";
+        }
         Map<String, Object> correlation = asObjectMap(stored.get("correlation"));
         UUID applicationId = uuid(correlation.get("applicationId"));
         UUID jobId = uuid(correlation.get("jobId"));
@@ -1238,6 +1242,10 @@ public class AutomationController {
         }
         if (outcome.get("requiredGaps") instanceof List<?> gaps && !gaps.isEmpty()) {
             return "unresolved human-required fields remain (" + gaps.size() + ")";
+        }
+        if ((outcome.get("validationErrors") instanceof List<?> errs && !errs.isEmpty())
+                || (outcome.get("validationErrorDetails") instanceof List<?> errDetails && !errDetails.isEmpty())) {
+            return "unresolved form validation errors remain";
         }
         Map<String, Object> correlation = asObjectMap(stored.get("correlation"));
         UUID applicationId = uuid(correlation.get("applicationId"));
@@ -1282,6 +1290,10 @@ public class AutomationController {
         }
         if (outcome.get("requiredGaps") instanceof List<?> gaps && !gaps.isEmpty()) {
             return "unresolved human-required fields remain (" + gaps.size() + ")";
+        }
+        if ((outcome.get("validationErrors") instanceof List<?> errs && !errs.isEmpty())
+                || (outcome.get("validationErrorDetails") instanceof List<?> errDetails && !errDetails.isEmpty())) {
+            return "unresolved form validation errors remain";
         }
         Map<String, Object> correlation = asObjectMap(stored.get("correlation"));
         UUID applicationId = uuid(correlation.get("applicationId"));

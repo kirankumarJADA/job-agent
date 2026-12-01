@@ -457,7 +457,7 @@ export async function installUniversalNavigationGuard(
       }
     } catch {
       recordBlocked(reqUrl, resourceType, 'FETCH_ERROR');
-      await route.abort('failed');
+      await route.abort('failed').catch(() => {});
     }
   });
 
@@ -1167,7 +1167,9 @@ export function isArtifactCompatibleWithAccept(acceptAttr, contentType = '', fil
 export async function hydrateDynamicComboboxOptions(page, inspected) {
   if (!inspected || !Array.isArray(inspected.controls)) return inspected;
   const candidates = inspected.controls.filter(
-    (c) => (c.role === 'combobox' || c.htmlType === 'combobox') && (!Array.isArray(c.rawOptions) || c.rawOptions.length === 0)
+    (c) => !c.typeahead
+      && (c.role === 'combobox' || c.htmlType === 'combobox')
+      && (!Array.isArray(c.rawOptions) || c.rawOptions.length === 0)
   ).slice(0, 15);
   for (const control of candidates) {
     const loc = page.locator(`[data-robin-control-id="${Number(control.controlId)}"]`);

@@ -113,6 +113,9 @@ class CrossProcessAutonomousApplyE2EIT {
     @Autowired
     private AutomationPlanRepository planRepository;
 
+    @Autowired
+    private org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
+
     private UUID devProfileId;
     private HttpClient candidateHttp;
     private CookieManager cookieManager;
@@ -1462,6 +1465,347 @@ class CrossProcessAutonomousApplyE2EIT {
         assertThat(row.get("answer_text")).isEqualTo(yesOption);
         assertThat(row.get("status")).isEqualTo("ANSWERED");
         assertThat(row.get("human_confirmed")).isEqualTo(true);
+    }
+
+    /**
+     * Complete synthetic end-to-end journey through Robin's real HTTP APIs, PostgreSQL outbox,
+     * real Node worker process, and real headless Chromium — without direct SQL shortcuts for jobs,
+     * matches, applications, or CVs:
+     *   1. FIND (operator POST /discovery/ingest) -> MATCH (outbox pipeline) -> PREP (tailor/review CV)
+     *      -> EXCEPTIONS & RESUME (NEEDS_USER_INPUT pause -> candidate answer -> /resume)
+     *      -> APPLY (explicit approve-submit + prepare-submit) -> TRACK
+     *   2. FIND -> MATCH -> PREP -> AUTO-APPLY (explicit standing permission) -> TRACK.
+     */
+    @Test
+    void completeSyntheticJourney_findMatchPrepExceptionsResumeApplyAutoApplyAndTrack() throws Exception {
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", true));
+
+        // Ensure verified skills & work history exist for deterministic MATCH score (>= 80) and PREP fact validation.
+        jdbc.update("delete from skills where profile_id = ?", devProfileId);
+        jdbc.update("insert into skills (id, profile_id, name, category, mastery) values (?, ?, 'Java', 'Backend', 4)",
+                UuidV7.generate(), devProfileId);
+        jdbc.update("insert into skills (id, profile_id, name, category, mastery) values (?, ?, 'Spring', 'Backend', 4)",
+                UuidV7.generate(), devProfileId);
+        Integer expCount = jdbc.queryForObject(
+                "select count(*) from work_experiences where profile_id = ?", Integer.class, devProfileId);
+        if (expCount == null || expCount == 0) {
+            jdbc.update("""
+                    insert into work_experiences (id, profile_id, company, title, start_month, end_month, location, bullets, sort_order)
+                    values (?, ?, 'Synthetic Works', 'Backend Engineer', date '2021-01-01', null, 'London',
+                            '[{"text":"Designed resilient Java and Spring platform services."}]'::jsonb, 1)
+                    """, UuidV7.generate(), devProfileId);
+        }
+
+        // Provision a distinct OPERATOR account for FIND (/api/v1/discovery/ingest).
+        String operatorEmail = "operator-journey@example.local";
+        jdbc.update("""
+                insert into users (id, email, password_hash, display_name, role, auth_provider)
+                values (?, ?, ?, 'Stage Journey Operator', 'OPERATOR', 'LOCAL')
+                on conflict (email) do update set password_hash = excluded.password_hash, role = 'OPERATOR'
+                """, UuidV7.generate(), operatorEmail, passwordEncoder.encode("OperatorPass1!"));
+        CookieManager opCookies = new CookieManager(null, CookiePolicy.ACCEPT_ALL);
+        HttpClient opHttp = HttpClient.newBuilder().cookieHandler(opCookies).connectTimeout(Duration.ofSeconds(5)).build();
+        opHttp.send(HttpRequest.newBuilder(URI.create(backendBaseUrl() + "/api/v1/auth/registration-policy")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+        HttpResponse<String> opLogin = opHttp.send(buildJsonPost(opCookies, "/api/v1/auth/login",
+                        Map.of("email", operatorEmail, "password", "OperatorPass1!")),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(opLogin.statusCode()).as("operator login body=%s", opLogin.body()).isEqualTo(200);
+        // Materialize fresh authenticated XSRF cookie for operator session.
+        opHttp.send(HttpRequest.newBuilder(URI.create(backendBaseUrl() + "/api/v1/sources")).GET().build(),
+                HttpResponse.BodyHandlers.ofString());
+
+        // Vacancy 1: Standing auto-submit OFF -> exercises EXCEPTIONS & RESUME + explicit human-approved APPLY.
+        HttpResponse<String> disableStanding = candidatePut("/api/v1/approval-rules", Map.of(
+                "autoApproveEnabled", true,
+                "minScore", 70,
+                "standingAutoSubmitEnabled", false,
+                "standingMinScore", 80,
+                "dailySubmitCap", 2,
+                "allowedCountries", List.of("United Kingdom", "UK"),
+                "permittedRoles", List.of("Platform Engineer")));
+        assertThat(disableStanding.statusCode()).isEqualTo(200);
+
+        String applyUrl1 = fixtureA.origin + "/careers/apply?role=journey-apply";
+        HttpResponse<String> ingest1Res = opHttp.send(buildJsonPost(opCookies, "/api/v1/discovery/ingest", Map.ofEntries(
+                Map.entry("sourceId", GENERIC_SOURCE.toString()),
+                Map.entry("externalId", "journey-apply-1"),
+                Map.entry("companyNameRaw", "Acme Synthetic One"),
+                Map.entry("title", "Platform Engineer"),
+                Map.entry("locationRaw", "London, United Kingdom"),
+                Map.entry("city", "London"),
+                Map.entry("country", "United Kingdom"),
+                Map.entry("remoteType", "HYBRID"),
+                Map.entry("employmentType", "FULL_TIME"),
+                Map.entry("experienceLevel", "MID"),
+                Map.entry("salaryMin", 75000),
+                Map.entry("salaryMax", 95000),
+                Map.entry("salaryCurrency", "GBP"),
+                Map.entry("descriptionText", "Build scalable Java and Spring platform services in London."),
+                Map.entry("skillsExtracted", List.of("Java", "Spring")),
+                Map.entry("applicationUrl", applyUrl1),
+                Map.entry("canonicalUrl", applyUrl1))),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(ingest1Res.statusCode()).as("ingest1 body=%s", ingest1Res.body()).isEqualTo(201);
+        UUID jobId1 = UUID.fromString(String.valueOf(json.readValue(ingest1Res.body(), Map.class).get("jobId")));
+
+        // MATCH: Outbox job.discovered creates job_matches & application automatically (or via POST /jobs/{id}/apply if REVIEW).
+        awaitCondition(() -> {
+            Integer m = jdbc.queryForObject(
+                    "select count(*) from job_matches where profile_id = ? and job_id = ?",
+                    Integer.class, devProfileId, jobId1);
+            return m != null && m == 1;
+        }, Duration.ofSeconds(20), "MATCH job_matches row for job1");
+        List<UUID> app1List = jdbc.queryForList(
+                "select id from applications where profile_id = ? and job_id = ?", UUID.class, devProfileId, jobId1);
+        UUID appId1;
+        if (app1List.isEmpty()) {
+            HttpResponse<String> createApp1 = candidatePost("/api/v1/jobs/" + jobId1 + "/apply", Map.of());
+            assertThat(createApp1.statusCode()).isIn(200, 201);
+            appId1 = UUID.fromString(String.valueOf(json.readValue(createApp1.body(), Map.class).get("application_id")));
+        } else {
+            appId1 = app1List.get(0);
+        }
+
+        // PREP: Wait for outbox preparation (EXECUTION_PACKAGE_DEFERRED on unreviewed CV), then tailor/review CV via HTTP.
+        awaitCondition(() -> {
+            Integer d = jdbc.queryForObject(
+                    "select count(*) from application_events where application_id = ? and type = 'EXECUTION_PACKAGE_DEFERRED'",
+                    Integer.class, appId1);
+            return d != null && d >= 1;
+        }, Duration.ofSeconds(20), "outbox PREP deferred event for job1");
+        HttpResponse<String> tailor1 = candidatePost("/api/v1/resume-intelligence/tailor", Map.of(
+                "jobId", jobId1.toString(), "applicationId", appId1.toString()));
+        assertThat(tailor1.statusCode()).as("tailor1 body=%s", tailor1.body()).isEqualTo(200);
+        UUID cv1 = UUID.fromString(String.valueOf(json.readValue(tailor1.body(), Map.class).get("cvVersionId")));
+        HttpResponse<String> review1 = candidatePut("/api/v1/resume-intelligence/cv/" + cv1 + "/review", Map.of("approved", true));
+        assertThat(review1.statusCode()).as("review1 body=%s", review1.body()).isEqualTo(200);
+        HttpResponse<String> readiness1 = candidateGet("/api/v1/prep/jobs/" + jobId1 + "/readiness?applicationId=" + appId1);
+        assertThat(readiness1.statusCode()).isEqualTo(200);
+
+        awaitCondition(() -> {
+            Integer p = jdbc.queryForObject("select count(*) from automation_plans where application_id = ?",
+                    Integer.class, appId1);
+            return p != null && p >= 1;
+        }, Duration.ofSeconds(15), "automation_plan creation after CV approval for job1");
+        UUID planId1 = jdbc.queryForObject(
+                "select id from automation_plans where application_id = ? order by created_at desc limit 1",
+                UUID.class, appId1);
+
+        Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+
+        // EXCEPTIONS & RESUME: Multi-step forms may discover questions page-by-page.
+        // Pass 1 fills step 1, discovers mandatory questions, and pauses cleanly at AWAITING_APPROVAL.
+        awaitPlanStatus(planId1, "AWAITING_APPROVAL", Duration.ofSeconds(30));
+        awaitCondition(() -> {
+            Integer q = jdbc.queryForObject(
+                    "select count(*) from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT'",
+                    Integer.class, appId1);
+            return q != null && q >= 1;
+        }, Duration.ofSeconds(10), "NEEDS_USER_INPUT answers from real worker Pass 1");
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+        // Answer all NEEDS_USER_INPUT questions discovered so far, resume, and repeat
+        // until no new NEEDS_USER_INPUT questions remain (handles multi-page form discovery).
+        for (int round = 1; round <= 3; round++) {
+            HttpResponse<String> qListRes = candidateGet("/api/v1/application-answers/job/" + jobId1);
+            assertThat(qListRes.statusCode()).isEqualTo(200);
+            List<Map<String, Object>> qRows = json.readValue(qListRes.body(),
+                    json.getTypeFactory().constructCollectionType(List.class, Map.class));
+            boolean answeredAny = false;
+            for (Map<String, Object> qRow : qRows) {
+                if ("NEEDS_USER_INPUT".equals(qRow.get("status")) || !Boolean.TRUE.equals(qRow.get("humanConfirmed"))) {
+                    String qText = String.valueOf(qRow.get("questionText")).toLowerCase();
+                    String ans = qText.contains("notice") ? "6 weeks" : "Yes";
+                    HttpResponse<String> upd = candidatePut("/api/v1/application-answers/" + qRow.get("id"), Map.of(
+                            "status", "ANSWERED", "answerText", ans, "confirmForAutofill", true));
+                    assertThat(upd.statusCode()).as("answer update round %d body=%s", round, upd.body()).isEqualTo(200);
+                    answeredAny = true;
+                }
+            }
+            if (!answeredAny) break; // All questions answered — ready for approval.
+            HttpResponse<String> resumeRes = candidatePost("/api/v1/automation/plans/" + planId1 + "/resume", Map.of());
+            assertThat(resumeRes.statusCode()).as("resume round %d body=%s", round, resumeRes.body()).isEqualTo(200);
+            awaitPlanStatus(planId1, "AWAITING_APPROVAL", Duration.ofSeconds(35));
+        }
+        assertThat(submitApproved(planId1)).isFalse();
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+        // APPLY: Candidate explicitly approves & queues Pass 2 submission.
+        HttpResponse<String> approve1 = candidatePost("/api/v1/automation/plans/" + planId1 + "/approve-submit", Map.of());
+        assertThat(approve1.statusCode()).as("approve1 body=%s", approve1.body()).isEqualTo(200);
+        HttpResponse<String> prepare1 = candidatePost("/api/v1/automation/plans/" + planId1 + "/prepare-submit", Map.of());
+        assertThat(prepare1.statusCode()).as("prepare1 body=%s", prepare1.body()).isEqualTo(200);
+        awaitPlanStatus(planId1, "SUBMITTED", Duration.ofSeconds(45));
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId1)).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where entity_id = ? and action = 'STANDING_SUBMIT_AUTHORIZED'",
+                Integer.class, planId1)).isZero();
+
+        // TRACK (Vacancy 1): Honest BROWSER_OBSERVED / UNVERIFIED receipt & durable evidence.
+        Map<?, ?> track1 = json.readValue(candidateGet("/api/v1/applications/" + appId1 + "/track").body(), Map.class);
+        assertThat(track1.get("status")).isEqualTo("APPLIED");
+        assertThat(track1.get("basis")).isEqualTo("UNVERIFIED");
+        assertThat(((Map<?, ?>) track1.get("submission")).get("verificationLevel")).isEqualTo("BROWSER_OBSERVED");
+        HttpResponse<String> receipt1 = candidateGet("/api/v1/applications/" + appId1 + "/receipt");
+        assertThat(receipt1.statusCode()).isEqualTo(200);
+        assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?",
+                Integer.class, appId1)).isEqualTo(1);
+
+        // Vacancy 2: Standing auto-submit ON -> FIND -> MATCH -> PREP -> AUTO-APPLY -> TRACK.
+        fixtureA.configure(Map.of("includeUnknownQuestion", false));
+        // configure() rebuilds the fixture app with a fresh store, so job2 submissions are counted from here.
+        Object acceptedBeforeJob2 = fixtureA.diagnostics().get("acceptedSubmissions");
+        HttpResponse<String> enableStanding = candidatePut("/api/v1/approval-rules", Map.of(
+                "autoApproveEnabled", true,
+                "minScore", 70,
+                "standingAutoSubmitEnabled", true,
+                "standingMinScore", 80,
+                "dailySubmitCap", 2,
+                "allowedCountries", List.of("United Kingdom", "UK"),
+                "permittedRoles", List.of("Platform Engineer")));
+        assertThat(enableStanding.statusCode()).isEqualTo(200);
+
+        String applyUrl2 = fixtureA.origin + "/careers/apply?role=journey-auto";
+        HttpResponse<String> ingest2Res = opHttp.send(buildJsonPost(opCookies, "/api/v1/discovery/ingest", Map.ofEntries(
+                Map.entry("sourceId", GENERIC_SOURCE.toString()),
+                Map.entry("externalId", "journey-auto-2"),
+                Map.entry("companyNameRaw", "Acme Synthetic Two"),
+                Map.entry("title", "Platform Engineer"),
+                Map.entry("locationRaw", "London, United Kingdom"),
+                Map.entry("city", "London"),
+                Map.entry("country", "United Kingdom"),
+                Map.entry("remoteType", "HYBRID"),
+                Map.entry("employmentType", "FULL_TIME"),
+                Map.entry("experienceLevel", "MID"),
+                Map.entry("salaryMin", 75000),
+                Map.entry("salaryMax", 95000),
+                Map.entry("salaryCurrency", "GBP"),
+                Map.entry("descriptionText", "Build scalable Java and Spring platform services in London."),
+                Map.entry("skillsExtracted", List.of("Java", "Spring")),
+                Map.entry("applicationUrl", applyUrl2),
+                Map.entry("canonicalUrl", applyUrl2))),
+                HttpResponse.BodyHandlers.ofString());
+        assertThat(ingest2Res.statusCode()).as("ingest2 body=%s", ingest2Res.body()).isEqualTo(201);
+        UUID jobId2 = UUID.fromString(String.valueOf(json.readValue(ingest2Res.body(), Map.class).get("jobId")));
+
+        awaitCondition(() -> {
+            Integer m = jdbc.queryForObject(
+                    "select count(*) from job_matches where profile_id = ? and job_id = ?",
+                    Integer.class, devProfileId, jobId2);
+            return m != null && m == 1;
+        }, Duration.ofSeconds(20), "MATCH job_matches row for job2");
+        List<UUID> app2List = jdbc.queryForList(
+                "select id from applications where profile_id = ? and job_id = ?", UUID.class, devProfileId, jobId2);
+        UUID appId2;
+        if (app2List.isEmpty()) {
+            HttpResponse<String> createApp2 = candidatePost("/api/v1/jobs/" + jobId2 + "/apply", Map.of());
+            assertThat(createApp2.statusCode()).isIn(200, 201);
+            appId2 = UUID.fromString(String.valueOf(json.readValue(createApp2.body(), Map.class).get("application_id")));
+        } else {
+            appId2 = app2List.get(0);
+        }
+
+        // PREP: no answer is pre-confirmed for job2. job1's confirmed answers are not marked reusable, so the
+        // work-authorisation question must be discovered by the real worker on step 1 and answered by the candidate.
+        awaitCondition(() -> {
+            Integer d = jdbc.queryForObject(
+                    "select count(*) from application_events where application_id = ? and type = 'EXECUTION_PACKAGE_DEFERRED'",
+                    Integer.class, appId2);
+            return d != null && d >= 1;
+        }, Duration.ofSeconds(20), "outbox PREP deferred event for job2");
+        HttpResponse<String> tailor2 = candidatePost("/api/v1/resume-intelligence/tailor", Map.of(
+                "jobId", jobId2.toString(), "applicationId", appId2.toString()));
+        assertThat(tailor2.statusCode()).isEqualTo(200);
+        UUID cv2 = UUID.fromString(String.valueOf(json.readValue(tailor2.body(), Map.class).get("cvVersionId")));
+
+        HttpResponse<String> review2 = candidatePut("/api/v1/resume-intelligence/cv/" + cv2 + "/review", Map.of("approved", true));
+        assertThat(review2.statusCode()).isEqualTo(200);
+
+        awaitCondition(() -> {
+            Integer p = jdbc.queryForObject("select count(*) from automation_plans where application_id = ?",
+                    Integer.class, appId2);
+            return p != null && p >= 1;
+        }, Duration.ofSeconds(15), "automation_plan creation after CV approval for job2");
+        UUID planId2 = jdbc.queryForObject(
+                "select id from automation_plans where application_id = ? order by created_at desc limit 1",
+                UUID.class, appId2);
+
+        // EXCEPTIONS (job2), one round per form step. The real worker asks only for the questions visible on the
+        // step it is on: round 1 is step 1 (work authorisation), round 2 is step 2 (notice period; the employer's
+        // prefilled default is never treated as the candidate's answer). An answered step is not asked again.
+        // Standing permission must not submit, or reach the pre-submit fence, while any question is unresolved.
+        String[][] job2Rounds = {
+                {"authori[sz]ed to work", "Yes"},
+                {"notice period", "6 weeks"},
+        };
+        for (int round = 0; round < job2Rounds.length; round++) {
+            String expectedPattern = job2Rounds[round][0];
+            final int r = round + 1;
+            awaitCondition(() -> {
+                String status = jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId2);
+                Integer q = jdbc.queryForObject(
+                        "select count(*) from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT'",
+                        Integer.class, appId2);
+                return "AWAITING_APPROVAL".equals(status) && q != null && q >= 1;
+            }, Duration.ofSeconds(35), "job2 round " + r + ": real worker paused on a step with an unanswered question");
+            assertThat(submitApproved(planId2)).isFalse();
+            assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(acceptedBeforeJob2);
+            assertThat(fenceCount(planId2)).isZero();
+
+            HttpResponse<String> qList2Res = candidateGet("/api/v1/application-answers/job/" + jobId2);
+            assertThat(qList2Res.statusCode()).isEqualTo(200);
+            List<Map<String, Object>> qRows2 = json.readValue(qList2Res.body(),
+                    json.getTypeFactory().constructCollectionType(List.class, Map.class));
+            List<Map<String, Object>> pending2 = qRows2.stream()
+                    .filter(q -> "NEEDS_USER_INPUT".equals(q.get("status")))
+                    .toList();
+            assertThat(pending2).as("job2 round %d asks only for the visible step's question", r).hasSize(1);
+            assertThat(String.valueOf(pending2.get(0).get("questionText")).toLowerCase()).containsPattern(expectedPattern);
+            HttpResponse<String> upd = candidatePut("/api/v1/application-answers/" + pending2.get(0).get("id"), Map.of(
+                    "status", "ANSWERED", "answerText", job2Rounds[round][1], "confirmForAutofill", true));
+            assertThat(upd.statusCode()).as("job2 round %d answer body=%s", r, upd.body()).isEqualTo(200);
+            HttpResponse<String> resume2 = candidatePost("/api/v1/automation/plans/" + planId2 + "/resume", Map.of());
+            assertThat(resume2.statusCode()).as("job2 round %d resume body=%s", r, resume2.body()).isEqualTo(200);
+        }
+
+        // AUTO-APPLY: Standing authorization triggers automatically after Pass 1 and submits once behind pre-submit fence!
+        awaitPlanStatus(planId2, "SUBMITTED", Duration.ofSeconds(60));
+        worker.destroyForcibly();
+
+        assertThat(((Number) fixtureA.diagnostics().get("acceptedSubmissions")).intValue())
+                .isEqualTo(((Number) acceptedBeforeJob2).intValue() + 1);
+        // The one accepted submission carries the step-1 and step-2 answers the candidate gave.
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> job2Submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        Map<String, Object> job2Submission = job2Submissions.get(job2Submissions.size() - 1);
+        assertThat(job2Submission.get("workAuth")).isEqualTo("Yes");
+        assertThat(job2Submission.get("noticePeriod")).isEqualTo("6 weeks");
+        assertThat(fenceCount(planId2)).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from audit_logs where entity_id = ? and action = 'STANDING_SUBMIT_AUTHORIZED'",
+                Integer.class, planId2)).isEqualTo(1);
+        Map<?, ?> track2 = json.readValue(candidateGet("/api/v1/applications/" + appId2 + "/track").body(), Map.class);
+        assertThat(track2.get("status")).isEqualTo("APPLIED");
+        assertThat(track2.get("basis")).isEqualTo("UNVERIFIED");
+        assertThat(((Map<?, ?>) track2.get("submission")).get("verificationLevel")).isEqualTo("BROWSER_OBSERVED");
+        assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?",
+                Integer.class, appId2)).isEqualTo(1);
+    }
+
+    private HttpRequest buildJsonPost(CookieManager cm, String path, Map<String, Object> body) throws Exception {
+        HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(backendBaseUrl() + path))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+        for (HttpCookie c : cm.getCookieStore().getCookies()) {
+            if ("XSRF-TOKEN".equals(c.getName())) {
+                b.header("X-XSRF-TOKEN", c.getValue());
+                break;
+            }
+        }
+        return b.build();
     }
 
     // ── Helpers ──────────────────────────────────────────────────────────────

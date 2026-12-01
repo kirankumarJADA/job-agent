@@ -235,5 +235,71 @@ class StrictMatchingAndStandingPolicyTest {
         assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
         verify(plans, never()).authorizeStandingSubmission(any(), anyString());
         verify(quota, never()).tryReserve(any(), anyString(), anyInt(), anyInt());
+
+        // 3. Real worker outcome contract mismatches MUST also defer safely (never pass checkPreparedOutcome):
+        //    a) Greenhouse ApprovalRequiredError pause emits PLAN_ERROR + outcome=HUMAN_REQUIRED
+        when(plans.findById(PLAN_ID)).thenReturn(Optional.of(new AutomationPlanRepository.PlanRow(
+                PLAN_ID, APP_ID, "https://boards.greenhouse.io/acme/jobs/42",
+                "AWAITING_APPROVAL",
+                Map.of(
+                        "planType", "GREENHOUSE",
+                        "correlation", Map.of("jobId", JOB_ID.toString(), "applicationId", APP_ID.toString()),
+                        "package", Map.of(
+                                "planId", PLAN_ID.toString(),
+                                "expectedUrl", "https://boards.greenhouse.io/acme/jobs/42"),
+                        "steps", List.of(Map.of("id", "g1", "type", "FILL_FIELD"))),
+                List.of(Map.of(
+                        "type", "PLAN_ERROR",
+                        "outcome", "HUMAN_REQUIRED",
+                        "reason", "EMPLOYER_CREDENTIAL_NOT_FOUND",
+                        "message", "No saved portal credential")),
+                false, null, Instant.now())));
+        assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
+
+        //    b) WORKDAY_OUTCOME (login/create-account readiness check) must never auto-authorize as an application
+        when(plans.findById(PLAN_ID)).thenReturn(Optional.of(new AutomationPlanRepository.PlanRow(
+                PLAN_ID, APP_ID, "https://acme.wd5.myworkdayjobs.com/jobs/42",
+                "AWAITING_APPROVAL",
+                Map.of("planType", "WORKDAY", "steps", List.of(Map.of("id", "wd1", "type", "WORKDAY_LOGIN"))),
+                List.of(Map.of(
+                        "type", "WORKDAY_OUTCOME",
+                        "planType", "WORKDAY",
+                        "credentialSaved", false,
+                        "loginStatus", "CREDENTIAL_REQUIRED")),
+                false, null, Instant.now())));
+        assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
+
+        //    c) ASHBY_OUTCOME with formFound=false or rejected CV must defer safely
+        when(plans.findById(PLAN_ID)).thenReturn(Optional.of(new AutomationPlanRepository.PlanRow(
+                PLAN_ID, APP_ID, "https://jobs.ashbyhq.com/acme/42",
+                "AWAITING_APPROVAL",
+                Map.of("planType", "ASHBY", "steps", List.of(Map.of("id", "a1", "type", "ASHBY_APPLY"))),
+                List.of(Map.of(
+                        "type", "ASHBY_OUTCOME",
+                        "planType", "ASHBY",
+                        "formFound", false,
+                        "requiredGaps", List.of())),
+                false, null, Instant.now())));
+        assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
+
+        //    d) UNIVERSAL_OUTCOME with validationErrorDetails / pausedForInput / rejected CV must defer cleanly
+        when(plans.findById(PLAN_ID)).thenReturn(Optional.of(new AutomationPlanRepository.PlanRow(
+                PLAN_ID, APP_ID, "https://careers.acme.example/apply",
+                "AWAITING_APPROVAL",
+                planBody,
+                List.of(Map.of(
+                        "type", "UNIVERSAL_OUTCOME",
+                        "planType", "UNIVERSAL",
+                        "requiredGaps", List.of(),
+                        "validationErrorDetails", List.of(Map.of(
+                                "message", "Enter a US phone number starting with +1",
+                                "label", "Phone*",
+                                "questionKey", "phone",
+                                "scope", "field",
+                                "source", "aria-errormessage")))),
+                false, null, Instant.now())));
+        assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
+        verify(plans, never()).authorizeStandingSubmission(any(), anyString());
+        verify(quota, never()).tryReserve(any(), anyString(), anyInt(), anyInt());
     }
 }

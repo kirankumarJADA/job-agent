@@ -406,11 +406,23 @@ export interface WorkdayApplicationOutcome {
  * real submit click could not be confirmed, persisted verbatim in the
  * automation plan's `result` column.
  */
+export interface ValidationErrorDetail {
+  message: string;
+  label?: string | null;
+  questionKey?: string | null;
+  controlId?: string | null;
+  frameIndex?: number | null;
+  scope?: string;
+  source?: string;
+}
+
 export interface SubmissionReconciliationResult {
   type: 'SUBMISSION_RECONCILIATION';
   planType: 'GREENHOUSE' | 'ASHBY' | 'WORKDAY' | 'UNIVERSAL';
   category: string;
   evidence: string;
+  validationErrors?: string[];
+  validationErrorDetails?: ValidationErrorDetail[];
 }
 
 export interface UniversalOutcome {
@@ -428,6 +440,7 @@ export interface UniversalOutcome {
   blockedResources?: Array<{ url: string; resourceType: string; reason: string }>;
   closedShadowHosts?: string[];
   validationErrors?: string[];
+  validationErrorDetails?: ValidationErrorDetail[];
   loginSucceeded?: boolean;
 }
 
