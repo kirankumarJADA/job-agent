@@ -1943,6 +1943,215 @@ class CrossProcessAutonomousApplyE2EIT {
                 Integer.class, appId2)).isEqualTo(1);
     }
 
+    /**
+     * Cross-process backend + PostgreSQL + real Node worker + real Chromium test for a traditional
+     * server-rendered multi-page HTML {@code <form method="POST">} employer with HTTP 303 PRG redirects,
+     * unknown mandatory questions across Step 1 &amp; Step 2, multipart CV + approved Cover Letter SHA-256
+     * verification at the employer, pre-submit fence, /track receipt, and duplicate-submit protection.
+     */
+    @Test
+    void traditionalMpa_post303Redirect_crossProcess_lifecycle_pauseResume_fence_and_employerVerification() throws Exception {
+        HttpResponse<String> disableStanding = candidatePut("/api/v1/approval-rules", Map.of(
+                "autoApproveEnabled", true,
+                "minScore", 80,
+                "standingAutoSubmitEnabled", false,
+                "dailySubmitCap", 5
+        ));
+        assertThat(disableStanding.statusCode()).isEqualTo(200);
+
+        try (FixtureProcess mpa = FixtureProcess.start("test/fixtures/distinct_employer_patterns.js", "--serve", "traditional-mpa")) {
+            String targetUrl = mpa.origin + "/mpa/apply/step-1";
+            SeededApp app = seedEligibleApplication("xproc-mpa", targetUrl, false);
+            StoredLetter letter = approvedCoverLetterThroughService(app);
+            UUID planId = createPackage(app.appId());
+
+            Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+            awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(30));
+
+            for (int round = 1; round <= 3; round++) {
+                HttpResponse<String> qListRes = candidateGet("/api/v1/application-answers/job/" + app.jobId());
+                assertThat(qListRes.statusCode()).isEqualTo(200);
+                List<Map<String, Object>> qRows = json.readValue(qListRes.body(),
+                        json.getTypeFactory().constructCollectionType(List.class, Map.class));
+                boolean answeredAny = false;
+                for (Map<String, Object> qRow : qRows) {
+                    if ("NEEDS_USER_INPUT".equals(qRow.get("status")) || !Boolean.TRUE.equals(qRow.get("humanConfirmed"))) {
+                        String qText = String.valueOf(qRow.get("questionText")).toLowerCase();
+                        String ans = qText.contains("office") ? "London, UK"
+                                : qText.contains("notice") ? "6 weeks"
+                                : "Yes";
+                        HttpResponse<String> upd = candidatePut("/api/v1/application-answers/" + qRow.get("id"), Map.of(
+                                "status", "ANSWERED", "answerText", ans, "confirmForAutofill", true));
+                        assertThat(upd.statusCode()).as("mpa answer round %d body=%s", round, upd.body()).isEqualTo(200);
+                        answeredAny = true;
+                    }
+                }
+                if (!answeredAny) break;
+                assertThat(mpa.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+                HttpResponse<String> resumeRes = candidatePost("/api/v1/automation/plans/" + planId + "/resume", Map.of());
+                assertThat(resumeRes.statusCode()).as("mpa resume round %d body=%s", round, resumeRes.body()).isEqualTo(200);
+                awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(35));
+            }
+            assertThat(submitApproved(planId)).isFalse();
+            assertThat(mpa.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+            HttpResponse<String> approveRes = candidatePost("/api/v1/automation/plans/" + planId + "/approve-submit", Map.of());
+            assertThat(approveRes.statusCode()).as("mpa approve body=%s", approveRes.body()).isEqualTo(200);
+            HttpResponse<String> prepareRes = candidatePost("/api/v1/automation/plans/" + planId + "/prepare-submit", Map.of());
+            assertThat(prepareRes.statusCode()).as("mpa prepare body=%s", prepareRes.body()).isEqualTo(200);
+
+            awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(45));
+            worker.destroyForcibly();
+
+            assertThat(fenceCount(planId)).isEqualTo(1);
+            assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?",
+                    Integer.class, app.appId())).isEqualTo(1);
+
+            Map<?, ?> track = json.readValue(candidateGet("/api/v1/applications/" + app.appId() + "/track").body(), Map.class);
+            assertThat(track.get("status")).isEqualTo("APPLIED");
+            assertThat(track.get("basis")).isEqualTo("UNVERIFIED");
+            assertThat(((Map<?, ?>) track.get("submission")).get("verificationLevel")).isEqualTo("BROWSER_OBSERVED");
+            assertThat(candidateGet("/api/v1/applications/" + app.appId() + "/receipt").statusCode()).isEqualTo(200);
+
+            // Verify exact employer-received fields & uploaded document SHA-256 digests
+            Map<String, Object> diag = mpa.diagnostics();
+            assertThat(diag.get("acceptedSubmissions")).isEqualTo(1);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> submissions = (List<Map<String, Object>>) diag.get("submissions");
+            assertThat(submissions).hasSize(1);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> fields = (Map<String, Object>) submissions.get(0).get("fields");
+            assertThat(fields.get("first_name")).isEqualTo("Ada");
+            assertThat(fields.get("last_name")).isEqualTo("Lovelace");
+            assertThat(fields.get("email")).isEqualTo("dev@example.local");
+            assertThat(fields.get("office_location")).isEqualTo("London, UK");
+            assertThat(fields.get("work_auth")).isEqualTo("Yes");
+            assertThat(fields.get("notice_period")).isEqualTo("6 weeks");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> files = (List<Map<String, Object>>) submissions.get(0).get("files");
+            assertThat(files).extracting(f -> f.get("field") + ":" + f.get("sha256"))
+                    .containsExactlyInAnyOrder("resume_file:" + app.cvSha(), "cover_letter_file:" + letter.sha256());
+
+            // Duplicate-submit protection: a second plan for the same application is blocked at the pre-submit fence
+            assertDuplicatePreSubmitFenceBlocked(planId, app.appId(), targetUrl);
+        }
+    }
+
+    /**
+     * Cross-process backend + PostgreSQL + real Node worker + real Chromium test for a React-style
+     * application with custom ARIA {@code role="radiogroup"}, {@code role="checkbox"}, body-portal
+     * {@code role="combobox"}, and async typeahead widgets.
+     */
+    @Test
+    void reactCustomControls_ariaWidgets_crossProcess_lifecycle_pauseResume_fence_and_employerVerification() throws Exception {
+        HttpResponse<String> disableStanding = candidatePut("/api/v1/approval-rules", Map.of(
+                "autoApproveEnabled", true,
+                "minScore", 80,
+                "standingAutoSubmitEnabled", false,
+                "dailySubmitCap", 5
+        ));
+        assertThat(disableStanding.statusCode()).isEqualTo(200);
+
+        try (FixtureProcess react = FixtureProcess.start("test/fixtures/distinct_employer_patterns.js", "--serve", "react-custom-controls")) {
+            String targetUrl = react.origin + "/react/apply";
+            SeededApp app = seedEligibleApplication("xproc-react", targetUrl, false);
+            UUID planId = createPackage(app.appId());
+
+            Process worker = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+            awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(30));
+            awaitCondition(() -> {
+                Integer q = jdbc.queryForObject(
+                        "select count(*) from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT'",
+                        Integer.class, app.appId());
+                return q != null && q >= 2;
+            }, Duration.ofSeconds(10), "NEEDS_USER_INPUT answers for React combobox + typeahead");
+            assertThat(react.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+            HttpResponse<String> qListRes = candidateGet("/api/v1/application-answers/job/" + app.jobId());
+            assertThat(qListRes.statusCode()).isEqualTo(200);
+            List<Map<String, Object>> qRows = json.readValue(qListRes.body(),
+                    json.getTypeFactory().constructCollectionType(List.class, Map.class));
+            for (Map<String, Object> qRow : qRows) {
+                if ("NEEDS_USER_INPUT".equals(qRow.get("status")) || !Boolean.TRUE.equals(qRow.get("humanConfirmed"))) {
+                    String qText = String.valueOf(qRow.get("questionText")).toLowerCase();
+                    String ans = qText.contains("arrangement") ? "Hybrid"
+                            : qText.contains("language") ? "Java"
+                            : "Yes";
+                    HttpResponse<String> upd = candidatePut("/api/v1/application-answers/" + qRow.get("id"), Map.of(
+                            "status", "ANSWERED", "answerText", ans, "confirmForAutofill", true));
+                    assertThat(upd.statusCode()).as("react answer body=%s", upd.body()).isEqualTo(200);
+                }
+            }
+            HttpResponse<String> resumeRes = candidatePost("/api/v1/automation/plans/" + planId + "/resume", Map.of());
+            assertThat(resumeRes.statusCode()).as("react resume body=%s", resumeRes.body()).isEqualTo(200);
+            awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(35));
+            assertThat(submitApproved(planId)).isFalse();
+            assertThat(react.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+            HttpResponse<String> approveRes = candidatePost("/api/v1/automation/plans/" + planId + "/approve-submit", Map.of());
+            assertThat(approveRes.statusCode()).as("react approve body=%s", approveRes.body()).isEqualTo(200);
+            HttpResponse<String> prepareRes = candidatePost("/api/v1/automation/plans/" + planId + "/prepare-submit", Map.of());
+            assertThat(prepareRes.statusCode()).as("react prepare body=%s", prepareRes.body()).isEqualTo(200);
+
+            awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(45));
+            worker.destroyForcibly();
+
+            assertThat(fenceCount(planId)).isEqualTo(1);
+            assertThat(jdbc.queryForObject("select count(*) from submission_evidence where application_id = ?",
+                    Integer.class, app.appId())).isEqualTo(1);
+
+            Map<?, ?> track = json.readValue(candidateGet("/api/v1/applications/" + app.appId() + "/track").body(), Map.class);
+            assertThat(track.get("status")).isEqualTo("APPLIED");
+            assertThat(track.get("basis")).isEqualTo("UNVERIFIED");
+            assertThat(((Map<?, ?>) track.get("submission")).get("verificationLevel")).isEqualTo("BROWSER_OBSERVED");
+            assertThat(candidateGet("/api/v1/applications/" + app.appId() + "/receipt").statusCode()).isEqualTo(200);
+
+            Map<String, Object> diag = react.diagnostics();
+            assertThat(diag.get("acceptedSubmissions")).isEqualTo(1);
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> submissions = (List<Map<String, Object>>) diag.get("submissions");
+            assertThat(submissions).hasSize(1);
+            @SuppressWarnings("unchecked")
+            Map<String, Object> fields = (Map<String, Object>) submissions.get(0).get("fields");
+            assertThat(fields.get("firstName")).isEqualTo("Ada");
+            assertThat(fields.get("lastName")).isEqualTo("Lovelace");
+            assertThat(fields.get("email")).isEqualTo("dev@example.local");
+            assertThat(fields.get("workAuth")).isEqualTo("Yes");
+            assertThat(fields.get("arrangement")).isEqualTo("Hybrid");
+            assertThat(fields.get("language")).isEqualTo("Java");
+            @SuppressWarnings("unchecked")
+            List<Map<String, Object>> files = (List<Map<String, Object>>) submissions.get(0).get("files");
+            assertThat(files).extracting(f -> f.get("field") + ":" + f.get("sha256"))
+                    .containsExactly("cv:" + app.cvSha());
+
+            assertDuplicatePreSubmitFenceBlocked(planId, app.appId(), targetUrl);
+        }
+    }
+
+    private void assertDuplicatePreSubmitFenceBlocked(UUID existingPlanId, UUID appId, String targetUrl) throws Exception {
+        UUID secondPlanId = UuidV7.generate();
+        Map<String, Object> dupPlanJson = json.readValue(
+                jdbc.queryForObject("select plan::text from automation_plans where id = ?", String.class, existingPlanId), Map.class);
+        jdbc.update("""
+                insert into automation_plans (id, application_id, profile_id, target_url, status, plan, submit_approved, idempotency_key, created_at, updated_at)
+                values (?, ?, ?, ?, 'RUNNING', ?::jsonb, true, ?, now(), now())
+                """, secondPlanId, appId, devProfileId, targetUrl,
+                json.writeValueAsString(dupPlanJson), "dup-plan-" + secondPlanId);
+        HttpResponse<String> dupFence = workerPost("/api/v1/automation/plans/" + secondPlanId + "/steps", Map.of(
+                "index", 99,
+                "stepId", "pre-submit-attempting",
+                "status", "RUNNING",
+                "result", Map.of(
+                        "phase", "PRE_SUBMIT_ATTEMPTING",
+                        "atsPlatform", "UNIVERSAL",
+                        "stepType", "UNIVERSAL_SUBMIT_CLICK",
+                        "currentUrl", targetUrl)));
+        assertThat(dupFence.statusCode()).isEqualTo(409);
+        assertThat(dupFence.body()).containsAnyOf("APPLICATION_ALREADY_SUBMITTED", "APPLICATION_NOT_ELIGIBLE");
+        assertThat(fenceCount(secondPlanId)).isZero();
+        retirePlan(secondPlanId);
+    }
+
     private HttpRequest buildJsonPost(CookieManager cm, String path, Map<String, Object> body) throws Exception {
         HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(backendBaseUrl() + path))
                 .header("Content-Type", "application/json")
@@ -2227,8 +2436,15 @@ class CrossProcessAutonomousApplyE2EIT {
         }
 
         static FixtureProcess start() throws Exception {
+            return start("test/fixtures/cross_process_fixture_server.mjs");
+        }
+
+        static FixtureProcess start(String... scriptAndArgs) throws Exception {
             Path workerDir = resolveWorkerDir();
-            ProcessBuilder pb = new ProcessBuilder("node", "test/fixtures/cross_process_fixture_server.mjs");
+            List<String> cmd = new ArrayList<>();
+            cmd.add("node");
+            cmd.addAll(List.of(scriptAndArgs));
+            ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.directory(workerDir.toFile());
             pb.redirectErrorStream(true);
             Process p = pb.start();

@@ -1,5 +1,6 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
 
 function sha256Hex(buf) {
   return crypto.createHash('sha256').update(buf).digest('hex');
@@ -705,6 +706,28 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
         }
       }
 
+      if (req.method === 'GET' && url.pathname === '/__test/diagnostics') {
+        return sendJson(200, {
+          pattern,
+          acceptedSubmissions: state.submissions.length,
+          submissions: state.submissions,
+          uploads: state.uploads,
+          rejectedValidationCount: state.rejectedValidationCount,
+          rejectedDuplicates: state.rejectedDuplicates,
+          sessionResets: state.sessionResets,
+        });
+      }
+
+      if (req.method === 'POST' && url.pathname === '/__test/reset') {
+        state.submissions = [];
+        state.uploads = [];
+        state.rejectedValidationCount = 0;
+        state.rejectedDuplicates = 0;
+        state.sessionResets = 0;
+        state.sessions.clear();
+        return sendJson(200, { ok: true });
+      }
+
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('Not found');
     } catch (err) {
@@ -739,4 +762,14 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
     }),
     close: () => new Promise((resolve) => server.close(resolve)),
   };
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href && process.argv.includes('--serve')) {
+  const idx = process.argv.indexOf('--serve');
+  const pattern = process.argv[idx + 1];
+  const fx = await startDistinctEmployerPattern(pattern);
+  process.stdout.write(`READY ${fx.baseUrl}\n`);
+  const shutdown = () => fx.close().then(() => process.exit(0));
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
 }
