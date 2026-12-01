@@ -194,8 +194,9 @@ test('a value the live form rejects via its own validity constraint is reported 
 test('a résumé is uploaded only once its artifact correlation and checksum both verify', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lever-resume-upload-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'exact-cv-bytes');
-  const digest = hash('exact-cv-bytes');
+  const cvBytes = '%PDF-1.4\nexact-cv-bytes\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
+  const digest = hash(cvBytes);
   const html = '<!doctype html><html><body><input name="name"><input type="file" name="resume"></body></html>';
   const fields = [field(), field({ key: 'resume', htmlType: 'file', selector: '[name="resume"]', value: '', label: 'Resume' })];
   const plan = leverPlan(root, {
@@ -213,12 +214,13 @@ test('a résumé is uploaded only once its artifact correlation and checksum bot
 test('résumé upload hard-stops on a cross-application artifact correlation mismatch', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lever-resume-mismatch-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'bytes');
+  const cvBytes = '%PDF-1.4\ncross-app-bytes\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
   const html = '<!doctype html><html><body><input type="file" name="resume"></body></html>';
   const fields = [field({ key: 'resume', htmlType: 'file', selector: '[name="resume"]', value: '', label: 'Resume' })];
   const plan = leverPlan(root, {
     fields, extraSteps: [applyStep(fields)],
-    pkg: { cv: { path: file, versionId: 'cv-v1', sha256: hash('bytes'), jobId: 'WRONG_JOB', applicationId: 'app-1' } },
+    pkg: { cv: { path: file, versionId: 'cv-v1', sha256: hash(cvBytes), jobId: 'WRONG_JOB', applicationId: 'app-1' } },
   });
   const instance = routedWorker(root, (route) => route.fulfill({ contentType: 'text/html', body: html }));
   await assert.rejects(() => instance.execute(plan), (error) => error instanceof HardStopError

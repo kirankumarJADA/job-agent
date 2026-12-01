@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { canonicalHost, evaluateHostName } from './egress_proxy.js';
 
 export const StepType = Object.freeze({
   NAVIGATE: 'NAVIGATE',
@@ -93,7 +94,12 @@ export const StepType = Object.freeze({
   // Phase 19: Workday application form filling and guarded submission
   WORKDAY_APPLY: 'WORKDAY_APPLY',
   WORKDAY_SUBMIT_CLICK: 'WORKDAY_SUBMIT_CLICK',
+  // Stage 3B: Universal ordinary-website engine steps
+  UNIVERSAL_APPLY: 'UNIVERSAL_APPLY',
+  UNIVERSAL_SUBMIT_CLICK: 'UNIVERSAL_SUBMIT_CLICK',
 });
+
+export { universalPageIdentityMatches } from './universal_form.js';
 
 export const Policy = Object.freeze({ AUTO: 'AUTO', REQUIRES_APPROVAL: 'REQUIRES_APPROVAL', FORBIDDEN: 'FORBIDDEN' });
 
@@ -527,4 +533,97 @@ export function buildAccountLifecyclePlan({ baseUrl, employerDomain, application
   if (!managedIdentity) correlation.mailboxAddress = accountEmail;
   return { planId: `plan-lifecycle-${applicationId}`, version: 1, correlation, steps,
     safetyContract: 'NO_SUBMIT' };
+}
+
+/**
+ * Stage 3I Phase 9.4: exact, documented platform-level cross-origin upload/submission
+ * destinations per dedicated ATS — NO wildcards. Unrecognized cross-origin upload
+ * targets are refused fail-closed unless explicitly authorized per-plan via an exact
+ * origin entry in `authorizedUploadOrigins`.
+ */
+export const DEDICATED_ATS_UPLOAD_ORIGINS = Object.freeze({
+  GREENHOUSE: Object.freeze(['https://boards.greenhouse.io', 'https://job-boards.greenhouse.io']),
+  ASHBY: Object.freeze(['https://api.ashbyhq.com']),
+  WORKDAY: Object.freeze([]),
+  ZOHO_RECRUIT: Object.freeze([]),
+  LEVER: Object.freeze([]),
+});
+
+function isLoopbackHostForUploadOrigin(hostname) {
+  const h = canonicalHost(hostname);
+  return h === 'localhost' || h === '127.0.0.1' || h === '::1';
+}
+
+export function normalizeAuthorizedOrigin(rawOrigin, { allowLocalTestHosts = false } = {}) {
+  if (typeof rawOrigin !== 'string') {
+    throw new Error('INVALID_AUTHORIZED_UPLOAD_ORIGIN:non_string');
+  }
+  const trimmed = rawOrigin.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f*\s]/.test(trimmed) || trimmed.includes('?') || trimmed.includes('#')) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:${trimmed || 'empty'}`);
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:${trimmed}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:userinfo`);
+  }
+  if (parsed.pathname !== '/' || parsed.search || parsed.hash) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:path_not_allowed`);
+  }
+  const afterScheme = trimmed.slice(parsed.protocol.length + 2).replace(/\/+$/, '');
+  if (!afterScheme || afterScheme.includes('/')) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:path_not_allowed`);
+  }
+  const isLoopback = isLoopbackHostForUploadOrigin(parsed.hostname);
+  const protocolOk = parsed.protocol === 'https:'
+    || (allowLocalTestHosts && parsed.protocol === 'http:' && isLoopback);
+  if (!protocolOk) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:scheme`);
+  }
+  if (!evaluateHostName(parsed.hostname, { allowLocalTestHosts }).allowed) {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:host`);
+  }
+  if (!(allowLocalTestHosts && isLoopback) && parsed.port !== '' && parsed.port !== '443') {
+    throw new Error(`INVALID_AUTHORIZED_UPLOAD_ORIGIN:port`);
+  }
+  return parsed.origin;
+}
+
+export function resolveAuthorizedUploadOrigins(plan, { allowLocalTestHosts = false } = {}) {
+  const origins = new Set();
+  const localAllowed = Boolean(allowLocalTestHosts || plan?.package?.allowLocalTestHosts);
+  const rawUrl = plan?.targetUrl
+    ?? plan?.package?.expectedUrl
+    ?? plan?.steps?.find((s) => s?.type === StepType.NAVIGATE)?.params?.url
+    ?? null;
+  if (rawUrl) {
+    const targetParsed = new URL(rawUrl);
+    if ((targetParsed.protocol === 'http:' || targetParsed.protocol === 'https:')
+        && !targetParsed.username && !targetParsed.password) {
+      origins.add(targetParsed.origin);
+    }
+  }
+
+  const planType = plan?.planType;
+  if (planType === 'GREENHOUSE' && rawUrl && greenhousePageIdentityMatches(rawUrl, rawUrl)) {
+    for (const o of DEDICATED_ATS_UPLOAD_ORIGINS.GREENHOUSE) origins.add(o);
+  } else if (planType === 'ASHBY' && rawUrl && ashbyPageIdentityMatches(rawUrl, rawUrl)) {
+    for (const o of DEDICATED_ATS_UPLOAD_ORIGINS.ASHBY) origins.add(o);
+  }
+
+  for (const field of [plan?.package?.authorizedUploadOrigins, plan?.authorizedUploadOrigins]) {
+    if (field === undefined || field === null) continue;
+    if (!Array.isArray(field)) {
+      throw new Error('INVALID_AUTHORIZED_UPLOAD_ORIGIN:expected_array');
+    }
+    for (const entry of field) {
+      origins.add(normalizeAuthorizedOrigin(entry, { allowLocalTestHosts: localAllowed }));
+    }
+  }
+
+  return Array.from(origins).sort();
 }

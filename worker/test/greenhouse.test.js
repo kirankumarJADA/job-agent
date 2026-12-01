@@ -80,8 +80,9 @@ test('Greenhouse plan rejects a fill unsupported by the field classification', a
 test('Greenhouse upload is bound to the exact artifact version, job, application and digest', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'greenhouse-upload-'));
   const file = path.join(root, 'cv.pdf');
-  fs.writeFileSync(file, 'exact-cv');
-  const digest = hash('exact-cv');
+  const cvBytes = '%PDF-1.4\nexact-cv\n%%EOF\n';
+  fs.writeFileSync(file, cvBytes);
+  const digest = hash(cvBytes);
   const cv = { versionId: 'cv-v1', sha256: digest, jobId: 'job-1', applicationId: 'app-1', path: file };
   const formField = field('resume', { type: 'file', classification: 'SUPPORTED_AUTO', source: 'cv_versions/files' });
   const upload = { id: 'upload-resume', type: StepType.UPLOAD_FILE, policy: 'AUTO', params: {
@@ -186,10 +187,12 @@ function greenhouseSubmitPlan(root, { expectedConfirmationText } = {}) {
   return plan;
 }
 
-function routedWorker(root, routeHandler) {
+function routedWorker(root, routeHandler, opts = {}) {
   return new BrowserWorker({
     statePath: path.join(root, 'state.json'), artifactDir: root,
+    stepsReporter: async () => ({ ok: true }),
     onPageCreated: async (page) => { await page.route(`${URL}**`, routeHandler); },
+    ...opts,
   });
 }
 
@@ -292,6 +295,7 @@ test('a click whose resulting navigation never completes times out as a genuine 
   const plan = greenhouseSubmitPlan(root, { expectedConfirmationText: 'Thanks for applying' });
   const instance = new BrowserWorker({
     statePath: path.join(root, 'state.json'), artifactDir: root,
+    stepsReporter: async () => ({ ok: true }),
     onPageCreated: async (page) => {
       page.setDefaultTimeout(300);
       page.setDefaultNavigationTimeout(300);

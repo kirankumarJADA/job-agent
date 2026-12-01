@@ -207,6 +207,7 @@ class AshbyExecutionPlanServiceTest {
         assertThat(body).contains("\"sha256\":\"deadbeef\"");
         assertThat(body).contains("/artifacts/cv?versionId=" + cvVersion);
         assertThat(body).contains("\"artifacts\"");
+        assertThat(body).contains("\"authorizedUploadOrigins\":[\"https://api.ashbyhq.com\"]");
     }
 
     @Test

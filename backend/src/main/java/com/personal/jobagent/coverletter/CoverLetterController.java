@@ -145,6 +145,7 @@ public class CoverLetterController {
         // execution package may carry, so a change re-evaluates any approved
         // package instead of leaving a stale approval behind.
         packageGuard.letterChanged(profileId, id);
+        if (body.approved()) packageGuard.letterApproved(profileId, id);
 
         auditLogWriter.write(new AuditEntry(
                 actorEmail(),

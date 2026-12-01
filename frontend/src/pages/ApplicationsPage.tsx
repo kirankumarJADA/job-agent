@@ -7,6 +7,7 @@ import { ZohoRecruitReviewPanel } from '../components/ZohoRecruitReviewPanel';
 import { LeverReviewPanel } from '../components/LeverReviewPanel';
 import { WorkdayReviewPanel } from '../components/WorkdayReviewPanel';
 import { AshbyReviewPanel } from '../components/AshbyReviewPanel';
+import { UniversalReviewPanel } from '../components/UniversalReviewPanel';
 import { HandoffModal } from '../components/HandoffModal';
 import { ApplicationTrackPanel } from '../components/ApplicationTrackPanel';
 import { GmailMailboxCard } from '../components/GmailMailboxCard';
@@ -52,7 +53,7 @@ function extractErrorMessage(err: unknown, fallback: string): string {
 
 function isSubmissionCapablePlan(planType?: string | null, planId?: string | null): boolean {
   if (!planId || !planType) return false;
-  return planType === 'GREENHOUSE' || planType === 'ASHBY';
+  return planType === 'GREENHOUSE' || planType === 'ASHBY' || planType === 'UNIVERSAL';
 }
 
 export const ApplicationsPage: React.FC = () => {
@@ -346,6 +347,18 @@ export const ApplicationsPage: React.FC = () => {
                 </div>
               )}
 
+              {application.planId && application.planType === 'UNIVERSAL' && (
+                <div className="mt-3">
+                  <UniversalReviewPanel
+                    planId={application.planId}
+                    planStatus={application.planStatus}
+                    applicationId={application.id}
+                    embedded
+                    onChanged={fetchApplications}
+                  />
+                </div>
+              )}
+
               {application.planId && application.planType === 'INSPECTION' && (
                 <div className="mt-3 rounded-lg border border-line bg-surface-sunken px-3 py-2">
                   <div className="flex items-center gap-3 text-sm">
@@ -384,9 +397,7 @@ export const ApplicationsPage: React.FC = () => {
                       </span>
                     )}
                     {application.planStatus === 'SUBMITTED' && (
-                      <span className="text-green-400 text-xs font-medium">
-                        Confirmed submitted by the employer&apos;s own form
-                      </span>
+                      <SubmittedPlanNotice track={application.track} />
                     )}
                     {application.planStatus === 'AWAITING_SUBMIT_APPROVAL' && (
                       <span className="text-red-400 text-xs font-medium">Submission is disabled</span>
@@ -513,6 +524,10 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
     if (open && !data && !error) load();
   }, [open, data, error, load]);
 
+  // Only a GREENHOUSE package has `candidate`; a UNIVERSAL one carries the same facts as `profileFacts`.
+  const known = data?.pkg.candidate ?? data?.pkg.profileFacts ?? {};
+  const requiredGaps = data?.pkg.requiredGaps ?? [];
+
   const blockedEvents = (data?.timeline ?? []).filter((event) =>
     event.type === 'AUTOMATION_PLAN_FAILED'
     || event.type === 'HARD_STOP'
@@ -536,9 +551,9 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
               <div>
                 <p className="font-semibold text-ink-soft">What Robin knows about you</p>
                 <p className="mt-1 text-ink-muted">
-                  {data.pkg.candidate.fullName || '—'} · {data.pkg.candidate.email || '—'}
-                  {data.pkg.candidate.phone ? ` · ${data.pkg.candidate.phone}` : ''}
-                  {data.pkg.candidate.location ? ` · ${data.pkg.candidate.location}` : ''}
+                  {known.fullName || '—'} · {known.email || '—'}
+                  {known.phone ? ` · ${known.phone}` : ''}
+                  {known.location ? ` · ${known.location}` : ''}
                   {data.pkg.cv ? ' · tailored CV attached' : ' · no CV attached'}
                   {data.pkg.coverLetter ? ' · cover letter attached' : ''}
                 </p>
@@ -565,7 +580,7 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
                 <p className="font-semibold text-ink-soft">What Robin could not determine</p>
                 {(() => {
                   const undetermined = [
-                    ...(data.pkg.human ?? []),
+                    ...(data.pkg.humanRequired ?? []),
                     ...(data.pkg.unsupported ?? []),
                     ...(data.pkg.fields ?? [])
                       .filter((field) => field.classification === 'REQUIRES_HUMAN' || field.classification === 'UNSUPPORTED')
@@ -593,9 +608,9 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
               </div>
               <div>
                 <p className="font-semibold text-ink-soft">What Robin needs from you</p>
-                {(data.pkg.requiredGaps ?? []).length > 0 ? (
+                {requiredGaps.length > 0 ? (
                   <ul className="mt-1 space-y-0.5 text-amber-300">
-                    {data.pkg.requiredGaps.map((gap) => (
+                    {requiredGaps.map((gap) => (
                       <li key={`${gap.key}-${gap.reason}`}>
                         {gap.label || gap.key}: {gap.reason}
                       </li>
@@ -634,6 +649,44 @@ const RobinDecisionPanel: React.FC<{ planId: string; applicationId: string }> = 
  * response without TRACK data (an older server) shows the recorded status,
  * labelled as such.
  */
+function SubmittedPlanNotice({ track }: { track?: ApplicationSummary['track'] }) {
+  if (track?.availability === 'AVAILABLE') {
+    if (track.submission === 'CONFLICTING') {
+      return (
+        <span className="text-red-400 text-xs font-medium">
+          Submission evidence contested — review details below
+        </span>
+      );
+    }
+    if (track.submission === 'CONFIRMED' && track.sandbox) {
+      return (
+        <span className="text-sky-400 text-xs font-medium">
+          Sandbox receipt verified (synthetic test — not a live employer)
+        </span>
+      );
+    }
+    if (track.submission === 'CONFIRMED') {
+      return (
+        <span className="text-green-400 text-xs font-medium">
+          Confirmed submitted — employer acknowledgement verified
+        </span>
+      );
+    }
+    if (track.submissionLevel === 'BROWSER_OBSERVED') {
+      return (
+        <span className="text-amber-400 text-xs font-medium">
+          Submitted in browser — awaiting employer verification
+        </span>
+      );
+    }
+  }
+  return (
+    <span className="text-amber-400 text-xs font-medium">
+      Submit attempt recorded — awaiting employer verification
+    </span>
+  );
+}
+
 function TrackStatusPill({ application }: { application: ApplicationSummary }) {
   const track = application.track;
   if (track === undefined || track === null) {
@@ -642,7 +695,16 @@ function TrackStatusPill({ application }: { application: ApplicationSummary }) {
   if (track.availability !== 'AVAILABLE') {
     return <StatusPill tone="slate">Status unavailable</StatusPill>;
   }
-  return <StatusPill tone={stageTone(track.status, track.basis)}>{track.label ?? 'Status unknown'}</StatusPill>;
+  return (
+    <StatusPill
+      tone={stageTone(track.status, track.basis, {
+        conflicting: track.submission === 'CONFLICTING',
+        sandbox: Boolean(track.sandbox),
+      })}
+    >
+      {track.label ?? 'Status unknown'}
+    </StatusPill>
+  );
 }
 
 function PlanStatusBadge({ status }: { status?: string | null }) {  if (!status) return null;

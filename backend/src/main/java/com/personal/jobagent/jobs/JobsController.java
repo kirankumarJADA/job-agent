@@ -337,12 +337,24 @@ public class JobsController {
                 String.valueOf(org.slf4j.MDC.get("correlation_id"))));
     }
 
+    /**
+     * Local-profile only: inserts real-employer UK postings. Two independent gates:
+     * {@code SecurityConfig} restricts the path to OPERATOR/ADMIN (a candidate gets 403
+     * before reaching this method), and {@link JobSeedService#seedRealUkJobs()} refuses
+     * when {@code app.seed.uk-jobs.enabled} is false, which this maps to 409.
+     */
     @PostMapping("/seed-uk")
     public ResponseEntity<?> seedUkJobs() {
-        if (jobSeedService != null) {
+        if (jobSeedService == null) {
+            return ResponseEntity.ok(Map.of("status", "SEEDER_NOT_AVAILABLE"));
+        }
+        try {
             int count = jobSeedService.seedRealUkJobs();
             return ResponseEntity.ok(Map.of("status", "SEEDED", "count", count));
+        } catch (JobSeedService.SeedingDisabledException disabled) {
+            return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                    "error", disabled.getMessage(),
+                    "code", "SEED_UK_JOBS_DISABLED"));
         }
-        return ResponseEntity.ok(Map.of("status", "SEEDER_NOT_AVAILABLE"));
     }
 }

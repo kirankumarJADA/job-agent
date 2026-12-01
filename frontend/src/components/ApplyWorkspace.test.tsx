@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { apiFetch, ApiError } from '../api/client';
 import type { ApplyReadiness } from '../types';
 import { ApplyWorkspace } from './ApplyWorkspace';
@@ -330,5 +330,109 @@ describe('ApplyWorkspace', () => {
     // The state was re-derived from the server after the confirmation.
     const readinessCalls = mocked.mock.calls.filter(([url]) => String(url).includes('/readiness'));
     expect(readinessCalls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('edits a NEEDS_USER_INPUT discovered question inline, submits edited text, and surfaces DocumentFactValidator 400 errors cleanly', async () => {
+    mocked
+      .mockResolvedValueOnce(
+        readiness({
+          packageReady: false,
+          questions: {
+            formCaptured: true,
+            formUrl: 'https://careers.acme.com/apply',
+            items: [
+              {
+                questionKey: 'notice_period',
+                questionText: 'What is your notice period?',
+                requiredState: 'REQUIRED',
+                answerType: 'text',
+                options: [],
+                answerState: 'NEEDS_USER_INPUT',
+                answerOrigin: null,
+                answerId: 'ans-u-1',
+                answerText: '',
+                formUrl: 'https://careers.acme.com/apply',
+              },
+            ],
+            storedAnswerCount: 1,
+            confirmedCount: 0,
+          },
+        }),
+      )
+      .mockRejectedValueOnce(new ApiError(400, 'Answer contains unverified factual claims: unknown credential'))
+      .mockResolvedValueOnce({ id: 'ans-u-1', status: 'ANSWERED', humanConfirmed: true })
+      .mockResolvedValueOnce(
+        readiness({
+          packageReady: true,
+          questions: {
+            formCaptured: true,
+            formUrl: 'https://careers.acme.com/apply',
+            items: [
+              {
+                questionKey: 'notice_period',
+                questionText: 'What is your notice period?',
+                requiredState: 'REQUIRED',
+                answerType: 'text',
+                options: [],
+                answerState: 'CONFIRMED',
+                answerOrigin: 'CANDIDATE_CONFIRMED',
+                answerId: 'ans-u-1',
+                answerText: '4 weeks',
+                formUrl: 'https://careers.acme.com/apply',
+              },
+            ],
+            storedAnswerCount: 1,
+            confirmedCount: 1,
+          },
+        }),
+      );
+
+    renderWorkspace();
+    const input = (await screen.findByLabelText('Answer for What is your notice period?')) as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'I hold an unverified PhD' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save & confirm answer/ }));
+
+    expect(await screen.findByText(/Answer contains unverified factual claims: unknown credential/)).toBeTruthy();
+
+    fireEvent.change(input, { target: { value: '4 weeks' } });
+    fireEvent.click(screen.getByRole('button', { name: /Save & confirm answer/ }));
+
+    expect(mocked).toHaveBeenCalledWith('/application-answers/ans-u-1', {
+      method: 'PUT',
+      body: JSON.stringify({ status: 'ANSWERED', answerText: '4 weeks', confirmForAutofill: true }),
+    });
+    expect(await screen.findByText(/Answer: 4 weeks/)).toBeTruthy();
+  });
+
+  it('sends reuseAcrossJobs only when the candidate ticks the opt-in', async () => {
+    const question = {
+      questionKey: 'work_auth_select',
+      questionText: 'Are you legally authorized to work in the United Kingdom?',
+      requiredState: 'REQUIRED' as const,
+      answerType: 'select',
+      options: ['Yes', 'No'],
+      answerState: 'NEEDS_USER_INPUT' as const,
+      answerOrigin: null,
+      answerId: 'ans-wa-1',
+      answerText: '',
+      formUrl: 'https://careers.acme.com/apply',
+    };
+    const questions = { formCaptured: true, formUrl: 'https://careers.acme.com/apply', items: [question],
+      storedAnswerCount: 1, confirmedCount: 0 };
+    mocked
+      .mockResolvedValueOnce(readiness({ packageReady: false, questions }))
+      .mockResolvedValueOnce({ id: 'ans-wa-1', status: 'ANSWERED', humanConfirmed: true })
+      .mockResolvedValueOnce(readiness({ packageReady: false, questions }));
+
+    renderWorkspace();
+    const select = await screen.findByLabelText('Answer for Are you legally authorized to work in the United Kingdom?');
+    fireEvent.change(select, { target: { value: 'Yes' } });
+    fireEvent.click(screen.getByRole('checkbox', { name: /same question on other jobs/ }));
+    fireEvent.click(screen.getByRole('button', { name: /Save & confirm answer/ }));
+
+    await waitFor(() => expect(mocked).toHaveBeenCalledWith('/application-answers/ans-wa-1', {
+      method: 'PUT',
+      body: JSON.stringify({ status: 'ANSWERED', answerText: 'Yes', confirmForAutofill: true, reuseAcrossJobs: true }),
+    }));
   });
 });

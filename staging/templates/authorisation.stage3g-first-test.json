@@ -1,0 +1,41 @@
+{
+  "_comment": "Stage 3G first controlled test: authorisation record DRAFT in the staging/harness/authorisation.js schema (version 1). It deliberately FAILS validation until every REPLACE value is filled and the four declarations are set to their signed values by the environment owner. Copy it OUTSIDE the repository before filling it in. Never put a password, token or database URL in it.",
+  "_howToCheck": "node staging/harness/run.mjs --authorisation <filled copy> --commit <exact sha>   (must not report any authorisation reason)",
+  "version": 1,
+  "hostname": "REPLACE: exact lower-case FQDN on a zone you own that serves no production users (not workers.dev/pages.dev/example.*)",
+  "pathPrefix": "/robin-fixture/",
+  "nonProduction": false,
+  "_nonProduction": "Set to true only if the hostname, staging backend, worker and database serve no production users.",
+  "syntheticDataOnly": false,
+  "_syntheticDataOnly": "Set to true only if staging holds no real person's data and no real-employer postings (APP_SEED_UK_JOBS_ENABLED=false before first start; the seed SQL ran without refusal).",
+  "window": {
+    "start": "REPLACE: ISO-8601 instant with offset, e.g. 2026-12-07T09:00:00Z",
+    "end": "REPLACE: ISO-8601 instant, at most 14 days after start"
+  },
+  "operator": {
+    "name": "REPLACE: named test operator",
+    "contact": "REPLACE: operator contact"
+  },
+  "approval": {
+    "approvedBy": "REPLACE: environment owner who authorises this test (signs the decision sheet too)",
+    "approvedAt": "REPLACE: ISO-8601 instant, before window.start"
+  },
+  "syntheticCandidate": {
+    "label": "stage3g-candidate-01",
+    "realPersonalData": true,
+    "_realPersonalData": "Set to false only when the persona is entirely fictional (execution package section 5.1)."
+  },
+  "syntheticDocuments": {
+    "cv": "CV tailored by Robin PREP (POST /api/v1/resume-intelligence/tailor) from the stage3g-candidate-01 profile, reviewed before use",
+    "coverLetter": "none unless decision P1 says otherwise; if used, written by the operator as the candidate via /corrections and passing the fact validator",
+    "generatedFromSyntheticProfile": false,
+    "_generatedFromSyntheticProfile": "Set to true only if every document comes from the stage3g-candidate-01 profile through Robin's own PREP flow."
+  },
+  "teardown": {
+    "mechanism": "docs/STAGE_3G_EXECUTION_PACKAGE.md section 7 (fixture teardown and wrangler delete, purge-my-data, staging database destroyed, staging secrets and both accounts revoked)",
+    "retentionDeadline": "REPLACE: ISO-8601 instant, no later than window.end + 7 days"
+  },
+  "stagingDatabaseFingerprint": "REPLACE: secretFingerprint(SPRING_DATASOURCE_URL) of the staging database, 16 hex characters",
+  "scenariosAuthorised": [8, 9, 13, 15],
+  "_scenarios": "8 = MFA pause, 9 = unknown-question pause, 13 = approval-gated submit (s13-confirmation), 15 = standing auto-apply submit with evidence and Track (s15-evidence). At most two submissions, both to the synthetic fixture. testAccount and mailbox are omitted on purpose: checklist items 7 and 8 are not required for this test."
+}

@@ -297,6 +297,7 @@ public class AshbyExecutionPlanService {
             workerPlan.put("version", 1);
             workerPlan.put("correlation", Map.of("jobId", jobId.toString(), "applicationId", applicationId.toString()));
             workerPlan.put("targetUrl", targetUrl);
+            workerPlan.put("authorizedUploadOrigins", List.of("https://api.ashbyhq.com"));
             workerPlan.put("steps", steps.stream().map(step -> Map.of(
                     "id", step.id(), "type", step.type(), "policy", step.policy(), "params", step.params())).toList());
             workerPlan.put("safetyContract", AutomationPlan.SAFETY_CONTRACT);

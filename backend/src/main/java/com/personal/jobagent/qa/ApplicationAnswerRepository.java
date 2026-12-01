@@ -8,7 +8,10 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -81,6 +84,116 @@ public class ApplicationAnswerRepository {
                 rowMapper(), jobId, profileId);
     }
 
+    /**
+     * Scoped answers visible for one application: application-specific rows come first,
+     * followed by job-level answers ({@code application_id is null}).
+     */
+    public List<ApplicationAnswerRecord> findByJobAndProfileScoped(UUID profileId, UUID jobId, UUID applicationId) {
+        return jdbcTemplate.query("""
+                select * from application_answers
+                where profile_id = ? and job_id = ? and (application_id = ? or application_id is null)
+                order by case when application_id = ? then 0 else 1 end, created_at desc, id
+                """, rowMapper(), profileId, jobId, applicationId, applicationId);
+    }
+
+    /**
+     * Previously confirmed, candidate-validated answers across jobs that were marked reusable
+     * in {@code validation_notes->>'reusable' = 'true'}. Excludes essay/company-specific types.
+     */
+    public List<ApplicationAnswerRecord> findReusableConfirmedAnswers(UUID profileId) {
+        return jdbcTemplate.query("""
+                select * from application_answers
+                where profile_id = ?
+                  and status = 'ANSWERED'
+                  and human_confirmed = true
+                  and answer_origin in ('CANDIDATE_CONFIRMED', 'CANDIDATE_EDITED')
+                  and coalesce(validation_notes->>'reusable', 'false') = 'true'
+                  and question_type not in ('WHY_COMPANY', 'WHY_ROLE')
+                order by updated_at desc, id
+                """, rowMapper(), profileId);
+    }
+
+    /**
+     * Idempotently persists a discovered mandatory form question into {@code application_answers}
+     * with {@code NEEDS_USER_INPUT} unless a candidate-confirmed answer already exists for that
+     * question on this application/job. Preserves V036's {@code answer_origin} check constraint.
+     */
+    public UUID upsertUniversalDiscoveredQuestion(UUID profileId,
+                                                  UUID jobId,
+                                                  UUID applicationId,
+                                                  String questionKey,
+                                                  String questionText,
+                                                  String htmlType,
+                                                  Map<String, Object> validationNotes) {
+        String normalizedText = normalizeQuestion(questionText);
+        List<ApplicationAnswerRecord> existing = findByJobAndProfileScoped(profileId, jobId, applicationId);
+        for (ApplicationAnswerRecord row : existing) {
+            String rowNormalized = normalizeQuestion(row.questionText());
+            Object existingKey = row.validationNotes() == null ? null : row.validationNotes().get("questionKey");
+            boolean sameQuestion = (!normalizedText.isEmpty() && normalizedText.equals(rowNormalized))
+                    || (questionKey != null && !questionKey.isBlank() && questionKey.equals(String.valueOf(existingKey)));
+            if (sameQuestion) {
+                reopenIfNotAnOfferedOption(row, htmlType, validationNotes);
+                return row.id();
+            }
+        }
+        String questionType = "select".equalsIgnoreCase(htmlType) || "radio".equalsIgnoreCase(htmlType)
+                || "checkbox".equalsIgnoreCase(htmlType) ? "STRUCTURED_FIELD" : "UNIVERSAL_DISCOVERED";
+        return insert(profileId, jobId, applicationId, questionText, questionType, "",
+                new BigDecimal("0.00"), "NEEDS_USER_INPUT", validationNotes);
+    }
+
+    /**
+     * The question identity the answer mapper uses ({@code UniversalFieldMapper.normalize}): a trailing required
+     * marker ("*" or "(required)") is page decoration, not part of the question. Before this, the live label
+     * "…Kingdom?*" created a second row beside the candidate's confirmed "…Kingdom?" answer, and the stale one kept
+     * being filled.
+     */
+    static String normalizeQuestion(String raw) {
+        if (raw == null) return "";
+        return raw.replaceAll("\\p{Cntrl}", " ")
+                .replaceAll("\\s+", " ")
+                .trim()
+                .replaceAll("\\s*\\*\\s*$", "")
+                .replaceAll("(?i)\\s*\\(required\\)\\s*$", "")
+                .toLowerCase(Locale.ROOT)
+                .replaceAll("\\s+", " ")
+                .trim();
+    }
+
+    private static String normalizeOption(String raw) {
+        return raw == null ? "" : raw.replaceAll("\\s+", " ").trim().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * A confirmed answer the employer's form does not offer ("Yes" against "Yes, I am authorised to work in the UK")
+     * is never mapped onto one of the employer's sentences: that would be choosing for the candidate. The worker
+     * reports it as a required gap with the real options, and this turns the candidate's answer back into an open
+     * question carrying those options, so they pick one once. Without it the row stayed ANSWERED, no question was
+     * shown, and every resume refilled the same unmatched answer.
+     */
+    private void reopenIfNotAnOfferedOption(ApplicationAnswerRecord row, String htmlType, Map<String, Object> notes) {
+        if (!"ANSWERED".equals(row.status()) || !row.humanConfirmed()) return;
+        if (!("select".equalsIgnoreCase(htmlType) || "radio".equalsIgnoreCase(htmlType)
+                || "combobox".equalsIgnoreCase(htmlType))) return;
+        Object reported = notes == null ? null : notes.get("options");
+        if (!(reported instanceof List<?> options) || options.isEmpty()) return;
+        String answer = normalizeOption(row.answerText());
+        if (answer.isEmpty()) return;
+        for (Object option : options) {
+            if (answer.equals(normalizeOption(String.valueOf(option)))) return;
+        }
+        Map<String, Object> merged = new LinkedHashMap<>(row.validationNotes() == null ? Map.of() : row.validationNotes());
+        merged.putAll(notes);
+        merged.put("reopenedReason", "CONFIRMED_ANSWER_NOT_AN_EMPLOYER_OPTION");
+        merged.put("previousAnswer", row.answerText());
+        jdbcTemplate.update("""
+                update application_answers set status = 'NEEDS_USER_INPUT', human_confirmed = false,
+                    validation_notes = ?::jsonb, updated_at = now()
+                where id = ? and status = 'ANSWERED'
+                """, JdbcConversions.toJson(merged, objectMapper), row.id());
+    }
+
     public UUID insert(UUID profileId, UUID jobId, UUID applicationId,
                        String questionText, String questionType, String answerText,
                        BigDecimal confidence, String status, Map<String, Object> validationNotes) {
@@ -111,21 +224,39 @@ public class ApplicationAnswerRepository {
      */
     public boolean updateStatusForProfile(UUID id, String status, String updatedAnswer,
                                            boolean humanConfirmed, UUID profileId) {
+        return updateStatusForProfile(id, status, updatedAnswer, humanConfirmed, null, profileId);
+    }
+
+    /**
+     * As {@link #updateStatusForProfile(UUID, String, String, boolean, UUID)}, and in the same single statement
+     * records the candidate's reuse choice in {@code validation_notes.reusable} (the flag
+     * {@link #findReusableConfirmedAnswers} reads), so the answer and its reusability can never disagree.
+     * {@code reusable == null} leaves the stored choice as it is. Other validation notes are kept.
+     */
+    public boolean updateStatusForProfile(UUID id, String status, String updatedAnswer,
+                                           boolean humanConfirmed, Boolean reusable, UUID profileId) {
         // Provenance (Phase 8.2): an explicit candidate confirmation is never
         // recorded as a model draft, and a candidate-edited answer says so.
         String origin = updatedAnswer != null ? "CANDIDATE_EDITED" : "CANDIDATE_CONFIRMED";
+        List<Object> args = new ArrayList<>();
+        StringBuilder sql = new StringBuilder("update application_answers set status = ?");
+        args.add(status);
         if (updatedAnswer != null) {
-            return jdbcTemplate.update(
-                    "update application_answers set status = ?, answer_text = ?, human_confirmed = ?, "
-                            + "answer_origin = case when ? then ? else answer_origin end, updated_at = now() "
-                            + "where id = ? and profile_id = ?",
-                    status, updatedAnswer, humanConfirmed, humanConfirmed, origin, id, profileId) > 0;
+            sql.append(", answer_text = ?");
+            args.add(updatedAnswer);
         }
-        return jdbcTemplate.update(
-                "update application_answers set status = ?, human_confirmed = ?, "
-                        + "answer_origin = case when ? then ? else answer_origin end, updated_at = now() "
-                        + "where id = ? and profile_id = ?",
-                status, humanConfirmed, humanConfirmed, origin, id, profileId) > 0;
+        sql.append(", human_confirmed = ?, answer_origin = case when ? then ? else answer_origin end");
+        args.add(humanConfirmed);
+        args.add(humanConfirmed);
+        args.add(origin);
+        if (reusable != null) {
+            sql.append(", validation_notes = jsonb_set(coalesce(validation_notes, '{}'::jsonb), '{reusable}', to_jsonb(?::boolean))");
+            args.add(reusable);
+        }
+        sql.append(", updated_at = now() where id = ? and profile_id = ?");
+        args.add(id);
+        args.add(profileId);
+        return jdbcTemplate.update(sql.toString(), args.toArray()) > 0;
     }
 
 }
