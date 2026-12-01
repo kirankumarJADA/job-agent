@@ -150,7 +150,7 @@ class UserDataIsolationTest {
                 new ApplicationAnswerController.UpdateAnswerRequest("ANSWERED", "changed"), request());
 
         assertThat(response.getStatusCode().value()).isEqualTo(404);
-        verify(repository, never()).updateStatusForProfile(any(), anyString(), any(), anyBoolean(), any());
+        verify(repository, never()).updateStatusForProfile(any(), anyString(), any(), anyBoolean(), any(), any());
         verify(repository, never()).updateStatus(any(), anyString(), any());
     }
 
@@ -167,7 +167,7 @@ class UserDataIsolationTest {
                 draft.confidence(), draft.status(), draft.validationNotes(), true,
                 draft.createdAt(), java.time.Instant.now());
         when(repository.findByIdForProfile(answerId, profileId)).thenReturn(Optional.of(draft), Optional.of(confirmed));
-        when(repository.updateStatusForProfile(answerId, "ANSWERED", null, true, profileId)).thenReturn(true);
+        when(repository.updateStatusForProfile(answerId, "ANSWERED", null, true, null, profileId)).thenReturn(true);
 
         ApplicationAnswerController controller = answerController(repository);
         authenticate();
@@ -176,7 +176,7 @@ class UserDataIsolationTest {
                 new ApplicationAnswerController.UpdateAnswerRequest(null, null, true), request());
 
         assertThat(response.getStatusCode().value()).isEqualTo(200);
-        verify(repository).updateStatusForProfile(answerId, "ANSWERED", null, true, profileId);
+        verify(repository).updateStatusForProfile(answerId, "ANSWERED", null, true, null, profileId);
         assertThat(response.getBody()).isEqualTo(confirmed);
     }
 
@@ -197,7 +197,7 @@ class UserDataIsolationTest {
                 new ApplicationAnswerController.UpdateAnswerRequest(null, null, true), request());
 
         assertThat(response.getStatusCode().value()).isEqualTo(400);
-        verify(repository, never()).updateStatusForProfile(any(), anyString(), any(), anyBoolean(), any());
+        verify(repository, never()).updateStatusForProfile(any(), anyString(), any(), anyBoolean(), any(), any());
     }
 
     @Test

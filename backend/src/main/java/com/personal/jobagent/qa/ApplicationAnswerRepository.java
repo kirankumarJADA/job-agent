@@ -8,6 +8,7 @@ import org.springframework.jdbc.core.RowMapper;
 import org.springframework.stereotype.Repository;
 
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -221,36 +222,41 @@ public class ApplicationAnswerRepository {
      *
      * @return true when a row the caller owns was updated
      */
-    /**
-     * Ownership-scoped: records the candidate's choice in {@code validation_notes.reusable}, the flag
-     * {@link #findReusableConfirmedAnswers} reads. Other validation notes are kept.
-     */
-    public boolean setReusableForProfile(UUID id, boolean reusable, UUID profileId) {
-        return jdbcTemplate.update("""
-                update application_answers
-                set validation_notes = jsonb_set(coalesce(validation_notes, '{}'::jsonb), '{reusable}', to_jsonb(?::boolean)),
-                    updated_at = now()
-                where id = ? and profile_id = ?
-                """, reusable, id, profileId) > 0;
-    }
-
     public boolean updateStatusForProfile(UUID id, String status, String updatedAnswer,
                                            boolean humanConfirmed, UUID profileId) {
+        return updateStatusForProfile(id, status, updatedAnswer, humanConfirmed, null, profileId);
+    }
+
+    /**
+     * As {@link #updateStatusForProfile(UUID, String, String, boolean, UUID)}, and in the same single statement
+     * records the candidate's reuse choice in {@code validation_notes.reusable} (the flag
+     * {@link #findReusableConfirmedAnswers} reads), so the answer and its reusability can never disagree.
+     * {@code reusable == null} leaves the stored choice as it is. Other validation notes are kept.
+     */
+    public boolean updateStatusForProfile(UUID id, String status, String updatedAnswer,
+                                           boolean humanConfirmed, Boolean reusable, UUID profileId) {
         // Provenance (Phase 8.2): an explicit candidate confirmation is never
         // recorded as a model draft, and a candidate-edited answer says so.
         String origin = updatedAnswer != null ? "CANDIDATE_EDITED" : "CANDIDATE_CONFIRMED";
+        List<Object> args = new ArrayList<>();
+        StringBuilder sql = new StringBuilder("update application_answers set status = ?");
+        args.add(status);
         if (updatedAnswer != null) {
-            return jdbcTemplate.update(
-                    "update application_answers set status = ?, answer_text = ?, human_confirmed = ?, "
-                            + "answer_origin = case when ? then ? else answer_origin end, updated_at = now() "
-                            + "where id = ? and profile_id = ?",
-                    status, updatedAnswer, humanConfirmed, humanConfirmed, origin, id, profileId) > 0;
+            sql.append(", answer_text = ?");
+            args.add(updatedAnswer);
         }
-        return jdbcTemplate.update(
-                "update application_answers set status = ?, human_confirmed = ?, "
-                        + "answer_origin = case when ? then ? else answer_origin end, updated_at = now() "
-                        + "where id = ? and profile_id = ?",
-                status, humanConfirmed, humanConfirmed, origin, id, profileId) > 0;
+        sql.append(", human_confirmed = ?, answer_origin = case when ? then ? else answer_origin end");
+        args.add(humanConfirmed);
+        args.add(humanConfirmed);
+        args.add(origin);
+        if (reusable != null) {
+            sql.append(", validation_notes = jsonb_set(coalesce(validation_notes, '{}'::jsonb), '{reusable}', to_jsonb(?::boolean))");
+            args.add(reusable);
+        }
+        sql.append(", updated_at = now() where id = ? and profile_id = ?");
+        args.add(id);
+        args.add(profileId);
+        return jdbcTemplate.update(sql.toString(), args.toArray()) > 0;
     }
 
 }
