@@ -80,7 +80,8 @@ class PlatformLiveIT {
             NormalizedJob parsed = entry.needsDetail() ? adapter.detail(ref, entry, context) : entry.job();
             assertThat(parsed.externalId()).isNotBlank();
             assertThat(parsed.title()).as(kind + " title").isNotBlank();
-            if (platform == PlatformKind.TSENTA) {
+            if (platform.isAggregator()) {
+                assertThat(parsed.sourceUrl()).as("original source referral").startsWith("https://");
                 // The employer URL may legitimately be absent; it must never be a Tsenta URL.
                 assertThat(parsed.applicationUrl() == null || !JobIdentity.isAggregatorUrl(parsed.applicationUrl())).isTrue();
             } else {

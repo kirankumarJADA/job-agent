@@ -288,8 +288,8 @@ class SearchPlanExecutionCoordinatorTest {
                 List.of()
         );
 
-        // When source 1 runs, remainingBudget is 5
-        when(boardDiscoveryService.run(eq(sourceId1), any(), anyMap(), any(), any(), eq(5), anyLong())).thenReturn(report1);
+        // Two equally weighted sources share the initial five slots.
+        when(boardDiscoveryService.run(eq(sourceId1), any(), anyMap(), any(), any(), eq(3), anyLong())).thenReturn(report1);
         // Source 1 produced 2 new results (10 TOUCHED did not count); remaining budget passed to source 2 is 3
         when(boardDiscoveryService.run(eq(sourceId2), any(), anyMap(), any(), any(), eq(3), anyLong())).thenReturn(report2);
 

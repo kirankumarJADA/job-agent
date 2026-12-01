@@ -219,15 +219,16 @@ public class FreeHireAdapter implements BoardAdapter {
     static NormalizedJob parseJob(JsonNode record, Instant now) {
         String slug = Parsing.text(record, "public_slug");
         String title = Parsing.text(record, "title");
-        String url = Parsing.text(record, "url");
-        if (slug == null || title == null || url == null) return null;
+        String url = Normalize.httpUrlOrNull(Parsing.text(record, "url"));
+        String referral = Normalize.httpUrlOrNull(Parsing.text(record, "apply_url"));
+        if (slug == null || title == null || (url == null && referral == null)) return null;
 
         NormalizedJob.Builder b = NormalizedJob.builder(slug, title)
                 .employer(Parsing.text(record, "company"))
                 .location(Parsing.text(record, "location"))
                 .description(Parsing.text(record, "description"))
                 .applicationUrl(url)
-                .sourceUrl(url)
+                .sourceUrl(Normalize.first(referral, url))
                 .postedAt(Normalize.postedAt(Parsing.text(record, "posted_at"), now))
                 .skills(Parsing.textList(record.get("skills")));
 

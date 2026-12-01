@@ -316,9 +316,11 @@ public final class MarkupAdapters {
 
         /** Adds this page's jobs; returns the platform's reported page count. */
         static int parsePage(String html, BoardRef board, Crawl crawl, CrawlContext context) {
-            Element script = Parsing.html(html, "https://join.com/").selectFirst("script#__NEXT_DATA__");
-            if (script == null) throw new Parsing.MalformedException("__NEXT_DATA__ missing");
-            JsonNode state = Parsing.json(script.data()).at("/props/pageProps/initialState");
+            Document doc = Parsing.html(html, "https://join.com/");
+            Element script = doc.selectFirst("script#island-page-data, script#__NEXT_DATA__");
+            if (script == null) throw new Parsing.MalformedException("JOIN listing data missing");
+            JsonNode state = Parsing.json(script.data()).at(script.id().equals("island-page-data")
+                    ? "/pageData" : "/props/pageProps/initialState");
             JsonNode jobs = state.at("/jobs/items");
             if (!jobs.isArray()) throw new Parsing.MalformedException("jobs.items missing");
             crawl.employerFromBoard(Parsing.textAt(state, "/company/name"));

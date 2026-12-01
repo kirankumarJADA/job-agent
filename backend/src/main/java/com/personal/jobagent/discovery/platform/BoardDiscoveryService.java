@@ -433,7 +433,7 @@ public class BoardDiscoveryService {
             entriesProcessed++;
 
             try {
-                if (!entry.needsDetail()) {
+                if (!entry.needsDetail() && authoritative) {
                     if (System.nanoTime() >= deadlineNanos) {
                         truncatedByTimeout = true;
                         break;
@@ -442,7 +442,7 @@ public class BoardDiscoveryService {
                     if (res != null && ("INSERTED".equals(res.action()) || "UPDATED".equals(res.action()))) {
                         resultCount++;
                     }
-                } else if (known.contains(entry.externalId())) {
+                } else if (authoritative && known.contains(entry.externalId())) {
                     if (System.nanoTime() >= deadlineNanos) {
                         truncatedByTimeout = true;
                         break;
@@ -468,7 +468,11 @@ public class BoardDiscoveryService {
                         }
                         throw e;
                     }
-                    NormalizedJob job = adapter.detail(board, entry, context);
+                    NormalizedJob job = entry.needsDetail() ? adapter.detail(board, entry, context) : entry.job();
+                    if (!authoritative && job != null && !Boolean.FALSE.equals(job.active())) {
+                        job = EmployerDestination.resolve(kind, job, context);
+                        if (job.applicationUrl() != null) bump(counts, "resolved_employer_url");
+                    }
                     rateLimiter.onSuccess(domain);
                     if (System.nanoTime() >= deadlineNanos) {
                         truncatedByTimeout = true;
@@ -479,6 +483,12 @@ public class BoardDiscoveryService {
                         resultCount++;
                     }
                 } else {
+                    if (!authoritative) {
+                        counts.put("deferred", totalEntries - i);
+                        entriesProcessed--; // resume at the first unverified listing on the next run
+                        truncatedByBudget = true;
+                        break;
+                    }
                     bump(counts, "deferred");
                 }
             } catch (ExecutionFencedException e) {
@@ -561,14 +571,14 @@ public class BoardDiscoveryService {
             bump(counts, "closed");
             return null;
         }
-        if (kind.isAggregator() && job.applicationUrl() == null) {
+        if (kind.isAggregator() && (job.applicationUrl() == null || JobIdentity.isJobBoardUrl(job.applicationUrl()))) {
             // Without the employer's own application URL the posting cannot be
             // applied to honestly; it is not stored with an aggregator URL instead.
             bump(counts, "skipped_no_employer_url");
             return null;
         }
         JobDiscoveryService.IngestJobCommand cmd = new JobDiscoveryService.IngestJobCommand(
-                sourceId, job.externalId(), null, Normalize.first(employer, job.employerName()), job.title(),
+                sourceId, job.externalId(), null, Normalize.first(job.employerName(), employer), job.title(),
                 job.locationRaw(), job.city(), job.country(), job.remoteType(), job.employmentType(), null,
                 job.salaryMin(), job.salaryMax(), job.salaryCurrency(),
                 job.descriptionText() == null ? "" : job.descriptionText(), job.skills(),
@@ -867,7 +877,7 @@ public class BoardDiscoveryService {
     private static Map<String, Object> newCounts() {
         Map<String, Object> counts = new LinkedHashMap<>();
         for (String key : List.of("listed", "created", "updated", "unchanged", "duplicates", "deferred", "closed",
-                "removed", "skipped_no_employer_url", "skipped_invalid", "detail_failures", "pages", "requests")) {
+                "removed", "resolved_employer_url", "skipped_no_employer_url", "skipped_invalid", "detail_failures", "pages", "requests")) {
             counts.put(key, 0);
         }
         return counts;

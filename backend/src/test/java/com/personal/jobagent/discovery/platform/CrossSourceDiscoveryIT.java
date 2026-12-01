@@ -62,6 +62,7 @@ class CrossSourceDiscoveryIT {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JobDiscoveryService ingestion;
     @Autowired private BoardDiscoveryService boards;
+    @Autowired private com.personal.jobagent.jobs.JobRepository handoff;
     @Autowired private MockMvc mockMvc;
 
     private UUID ats;
@@ -98,6 +99,52 @@ class CrossSourceDiscoveryIT {
         return ingestion.ingestJob(new JobDiscoveryService.IngestJobCommand(source, externalId, null, "Acme Ltd", title,
                 "London", null, null, null, null, null, null, null, null, description, List.of(),
                 applicationUrl, canonicalUrl, null, null, null));
+    }
+
+    @Test
+    void discoveryQualityReplayMeasuresDestinationsDuplicatesCoverageAndFreshness() {
+        // Fixed fixture outcomes: one open vacancy, one expired redirect, one generic landing page.
+        // Unique source ids isolate this dataset from other integration tests sharing the database.
+        UUID adzuna = source("ADZUNA", "gb-" + unique());
+        String role = "https://boards.greenhouse.io/acme/jobs/" + unique();
+        String referral = "https://www.adzuna.co.uk/land/ad/" + unique() + "/";
+        var replay = new FixtureHttp()
+                .on("GET", "/search/1?", FixtureHttp.json("""
+                    {"results":[
+                      {"id":"open","title":"Data Engineer","company":{"display_name":"Acme"},"redirect_url":"%1$sopen"},
+                      {"id":"expired","title":"Developer","company":{"display_name":"Acme"},"redirect_url":"%1$sexpired"},
+                      {"id":"generic","title":"QA","company":{"display_name":"Acme"},"redirect_url":"%1$sgeneric"}]}
+                    """.formatted(referral)))
+                .on("GET", "/search/2?", FixtureHttp.json("{\"results\":[]}"))
+                .on("GET", referral + "open", FixtureHttp.redirect(role))
+                .on("GET", role, FixtureHttp.html("<title>Acme Careers</title><h1>Data Engineer</h1>"))
+                .on("GET", referral + "expired", FixtureHttp.status(410))
+                .on("GET", referral + "generic", FixtureHttp.redirect("https://careers.acme.example/"))
+                .on("GET", "https://careers.acme.example/", FixtureHttp.html("<h1>Open positions</h1>"));
+        var registry = new PlatformRegistry(new com.personal.jobagent.discovery.GreenhouseProvider(),
+                new com.personal.jobagent.discovery.AshbyProvider(), 3, "fixture-id", "fixture-key");
+        var runner = new BoardDiscoveryService(jdbc, ingestion, registry, kind -> replay.client(), 2, 3, 1, 10);
+        var adapter = registry.adapter(PlatformKind.ADZUNA).orElseThrow();
+        var first = runner.run(adzuna, adapter, "gb", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(first.counts()).containsEntry("listed", 3).containsEntry("resolved_employer_url", 1)
+                .containsEntry("closed", 1).containsEntry("skipped_no_employer_url", 1).containsEntry("created", 1);
+        UUID job = first.ingested().get(0).jobId();
+        var repeat = runner.run(adzuna, adapter, "gb", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(repeat.counts()).containsEntry("created", 0).containsEntry("unchanged", 1);
+        var employer = ingest(ats, "native-" + unique(), "Data Platform Engineer", "Authoritative description", role, role);
+        assertThat(employer.jobId()).isEqualTo(job);
+        assertThat(employer.crossSource()).isTrue();
+        assertThat(jdbc.queryForObject("select count(distinct source_id) from job_source_observations where job_id = ?",
+                Integer.class, job)).isEqualTo(2);
+        assertThat(jdbc.queryForMap("select source_url, application_url from job_source_observations where job_id = ? and source_id = ?",
+                job, adzuna)).containsEntry("source_url", referral + "open").containsEntry("application_url", role);
+        assertThat(handoff.findForDiscoveryMatch(job)).get().extracting(com.personal.jobagent.jobs.JobRecord::title)
+                .isEqualTo("Data Platform Engineer");
+        jdbc.update("update jobs set last_seen_at = now() - interval '31 days' where id = ?", job);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
+        System.out.printf("FIND replay: referrals=%s resolved=%s expired=%s unresolved=%s repeatCreates=%s crossSourceDuplicate=%s canonicalJobs=1 observedSources=2 staleExcluded=true%n",
+                first.counts().get("listed"), first.counts().get("resolved_employer_url"), first.counts().get("closed"),
+                first.counts().get("skipped_no_employer_url"), repeat.counts().get("created"), employer.crossSource());
     }
 
     @Test

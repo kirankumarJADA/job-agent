@@ -188,7 +188,7 @@ public class JobMatchService {
             criteria = EffectiveMatchingCriteria.fromPreferences(profileId, null);
         }
 
-        JobRecord job = jobRepository.findById(jobId)
+        JobRecord job = (searchPlanId == null ? jobRepository.findById(jobId) : jobRepository.findForDiscoveryMatch(jobId))
                 .orElseThrow(() -> new IllegalArgumentException("Job not found: " + jobId));
 
         List<String> allowedRemoteTypes = criteria.remoteTypes();

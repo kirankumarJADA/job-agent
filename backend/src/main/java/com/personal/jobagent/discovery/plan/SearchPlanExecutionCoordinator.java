@@ -367,7 +367,13 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
         List<String> notes = new ArrayList<>();
         Set<UUID> ingestedJobIds = new LinkedHashSet<>();
 
+        Map<String, Integer> weights = plan.sourceWeights();
+        java.util.function.ToIntFunction<SourceCandidate> weightOf = source -> weights.getOrDefault(
+                source.displayName().toUpperCase(Locale.ROOT), weights.getOrDefault(source.kind().toUpperCase(Locale.ROOT), 1));
+        matchingSources.sort(Comparator.comparingInt(weightOf).reversed());
+        long remainingWeight = matchingSources.stream().mapToLong(weightOf::applyAsInt).sum();
         for (SourceCandidate source : matchingSources) {
+            int weight = weightOf.applyAsInt(source);
             if (ownershipLost.get()) {
                 notes.add("Aborted provider queries: lease ownership lost or expired");
                 break;
@@ -379,6 +385,8 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
                 break;
             }
 
+            int sourceBudget = (int) Math.ceilDiv((long) remainingBudget * weight, remainingWeight);
+            remainingWeight -= weight;
             sourcesQueried++;
 
             // Provider Query Routing: Build query params for query-capable providers (Adzuna)
@@ -397,7 +405,7 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
             try {
                 BoardDiscoveryService.SourceRunReport report = boardDiscoveryService.run(
                         source.id(), BoardDiscoveryService.Mode.SCHEDULED, queryParams, plan.id(), ownerToken,
-                        remainingBudget, perSourceTimeoutMs);
+                        sourceBudget, perSourceTimeoutMs);
 
                 if (ownershipLost.get()) {
                     notes.add("Discarded provider results for source " + source.displayName() + ": lease lost in-flight");
@@ -540,7 +548,7 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
                 SELECT id, kind, display_name, org_identifier
                 FROM job_sources
                 WHERE enabled = true AND policy <> 'DISABLED'
-                ORDER BY display_name ASC
+                ORDER BY display_name ASC, id ASC
                 """);
 
         List<SourceCandidate> result = new ArrayList<>();
@@ -574,6 +582,7 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
         support.put("targetSources", "Adzuna: targeted query sent natively. ATS (Greenhouse, Lever, Ashby, Workday, Rippling): company board harvest with candidate query filtering applied downstream during matching.");
         support.put("keywords", "Adzuna: sent natively via 'what' search parameter. ATS: evaluated downstream during skills overlap & title matching.");
         support.put("locations", "Adzuna: sent natively via 'where' search parameter. ATS: enforced downstream via Stage 1 Hard Eligibility Gate.");
+        support.put("sourceWeights", "Positive relative weights per configured board; a display name overrides its platform. Unused budget passes to remaining boards.");
         support.put("maxResults", "Natively bounded by execution coordinator ingestion ceiling.");
         support.put("titles", "Expanded to synonyms; filtered downstream via MultiStageReranker Stage 1 & Stage 4.");
         support.put("skills", "Canonicalised; scored via SemanticSkillMatcher in MultiStageReranker Stage 2.");

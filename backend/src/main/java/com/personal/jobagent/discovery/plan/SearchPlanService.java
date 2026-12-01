@@ -134,6 +134,7 @@ public class SearchPlanService {
         if (plan.maxResultsPerRun() < 1 || plan.maxResultsPerRun() > 500) {
             throw new IllegalArgumentException("maxResultsPerRun must be between 1 and 500");
         }
+        plan.sourceWeights(); // validate before persisting the facet
         String freq = plan.searchFrequency();
         if (freq != null && !List.of("HOURLY", "DAILY", "WEEKLY", "MANUAL").contains(freq.toUpperCase())) {
             throw new IllegalArgumentException("Invalid search frequency: " + freq);

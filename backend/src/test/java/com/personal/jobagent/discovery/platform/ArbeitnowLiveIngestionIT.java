@@ -80,12 +80,7 @@ class ArbeitnowLiveIngestionIT {
         assertThat(listed).as("one real page returned no records").isPositive();
         assertThat(created).as("no new rows were persisted from a real page").isPositive();
         assertThat((Integer) first.counts().get("pages")).isEqualTo(1);
-        // The live regression guard: every genuine Arbeitnow record has its
-        // own application URL (see ArbeitnowAdapter's javadoc), so none
-        // should ever be skipped for lacking one.
-        assertThat(first.counts().getOrDefault("skipped_no_employer_url", 0))
-                .as("Arbeitnow records always carry a job-specific application URL").isEqualTo(0);
-        assertThat(created).as("every listed record should actually persist").isEqualTo(listed);
+        assertThat(created).isLessThanOrEqualTo((Integer) first.counts().get("resolved_employer_url"));
 
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 select external_id, title, company_name_raw, application_url, canonical_url, description_text, source_id
@@ -95,16 +90,9 @@ class ArbeitnowLiveIngestionIT {
         for (Map<String, Object> row : rows) {
             assertThat(row.get("title")).as("title must be real, never fabricated").isNotNull();
             assertThat(String.valueOf(row.get("title"))).isNotBlank();
-            assertThat(row.get("application_url")).as("Arbeitnow's own job-specific apply URL must be preserved, not dropped").isNotNull();
-            // Arbeitnow's own regional domain family (confirmed live: the
-            // .com endpoint's own response carried records whose url was
-            // .co.uk, then .fr on a second observation) — more country
-            // domains than just the two the blog names may exist. The
-            // adapter correctly never guesses a single domain; this check
-            // only confirms the URL is genuinely part of the arbeitnow.*
-            // family, not an unrelated host.
-            assertThat(String.valueOf(row.get("application_url")))
-                    .matches("https://www\\.arbeitnow\\.[a-z.]+/.*");
+            assertThat(row.get("application_url")).isNotNull();
+            assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("application_url")))).isFalse();
+            assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("canonical_url")))).isTrue();
             assertThat(String.valueOf(row.get("description_text"))).isNotBlank();
         }
 

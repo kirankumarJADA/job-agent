@@ -6,6 +6,8 @@ import com.personal.jobagent.common.UuidV7;
 import com.personal.jobagent.discovery.plan.ExecutionFencedException;
 import com.personal.jobagent.discovery.plan.SearchPlanRepository;
 import com.personal.jobagent.discovery.platform.JobIdentity;
+import com.personal.jobagent.discovery.platform.Normalize;
+import com.personal.jobagent.discovery.platform.PlatformKind;
 import com.personal.jobagent.events.OutboxWriter;
 import com.personal.jobagent.notifications.NotificationEvents;
 import org.slf4j.Logger;
@@ -184,7 +186,7 @@ public class JobDiscoveryService {
         java.sql.Timestamp postedAtTs = cmd.postedAt() == null ? null : java.sql.Timestamp.from(cmd.postedAt());
         String contentHash = sha256(cmd.title() + "\n" + cmd.descriptionText());
         // Aggregator pages are provenance, never the employer's application page.
-        String applicationUrl = JobIdentity.isAggregatorUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        String applicationUrl = JobIdentity.isJobBoardUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
 
         List<JobIdentity.Key> keys = JobIdentity.keys(cmd.sourceId(), cmd.externalId(), cmd.canonicalUrl(),
                 applicationUrl, cmd.companyNameRaw(), cmd.requisitionId());
@@ -204,12 +206,11 @@ public class JobDiscoveryService {
             improveUrls(existingId, (String) row.get("application_url"), (String) row.get("canonical_url"),
                     applicationUrl, cmd.canonicalUrl());
 
-            String incomingKind = sourceKind(cmd.sourceId());
-            boolean authoritative = incomingKind != null && !"TSENTA".equals(incomingKind)
-                    && !"FREEHIRE".equals(incomingKind) && !"ARBEITNOW".equals(incomingKind) && !"ADZUNA".equals(incomingKind);
+            boolean authoritative = provider != null && !isAggregator(provider);
 
             String action;
-            if (crossSource && promoteFromAggregator(existingId, primarySource, cmd, contentHash)) {
+            if (crossSource && authoritative && isAggregator(sourceKind(primarySource))
+                    && promoteFromAggregator(existingId, cmd, contentHash)) {
                 action = "UPDATED";
             } else if (crossSource || contentHash.equals(prevHash)) {
                 // Seen again (or seen through another source): freshness only.
@@ -370,8 +371,8 @@ public class JobDiscoveryService {
                 && JobIdentity.applicationUrlRank(incomingApplication) > JobIdentity.applicationUrlRank(currentApplication)) {
             jdbcTemplate.update("update jobs set application_url = ? where id = ?", incomingApplication, jobId);
         }
-        if (currentCanonical != null && JobIdentity.isAggregatorUrl(currentCanonical)
-                && incomingCanonical != null && !JobIdentity.isAggregatorUrl(incomingCanonical)) {
+        if (currentCanonical != null && JobIdentity.isJobBoardUrl(currentCanonical)
+                && incomingCanonical != null && !JobIdentity.isJobBoardUrl(incomingCanonical)) {
             jdbcTemplate.update("update jobs set canonical_url = ? where id = ?", incomingCanonical, jobId);
         }
     }
@@ -380,10 +381,12 @@ public class JobDiscoveryService {
      * A job first found through an aggregator becomes owned by the employer's
      * own ATS source once that source lists it: the ATS text is authoritative.
      */
-    private boolean promoteFromAggregator(UUID jobId, UUID primarySource, IngestJobCommand cmd, String contentHash) {
-        String primaryKind = sourceKind(primarySource);
-        String incomingKind = sourceKind(cmd.sourceId());
-        if (!"TSENTA".equals(primaryKind) || incomingKind == null || "TSENTA".equals(incomingKind)) return false;
+    private static boolean isAggregator(String kind) {
+        return PlatformKind.lookup(kind)
+                .map(PlatformKind::isAggregator).orElse(false);
+    }
+
+    private boolean promoteFromAggregator(UUID jobId, IngestJobCommand cmd, String contentHash) {
         int updated = jdbcTemplate.update("""
                 update jobs set source_id = ?, external_id = ?, content_hash = ?, title = ?, description_text = ?,
                     last_seen_at = now(), deleted_at = null
@@ -425,11 +428,19 @@ public class JobDiscoveryService {
     }
 
     private void recordObservation(UUID jobId, IngestJobCommand cmd, String contentHash) {
-        try {
-            jdbcTemplate.update("insert into job_source_observations(id,job_id,source_type,provider,source_url,external_job_id,content_hash,extraction_hash,extraction_confidence,last_seen_at,source_id,source_status,removed_at) values(?,?,?,?,?,?,?,?,?,now(),?,'SEEN',null) on conflict(provider,source_url,external_job_id) do update set job_id=excluded.job_id,last_seen_at=now(),content_hash=excluded.content_hash,source_id=excluded.source_id,source_status='SEEN',removed_at=null", UuidV7.generate(), jobId, "JOB_SOURCE", "job-source:" + cmd.sourceId(), cmd.canonicalUrl(), cmd.externalId() == null ? "" : cmd.externalId(), contentHash, contentHash, 1.0, cmd.sourceId());
-        } catch (RuntimeException ignored) {
-            log.debug("Source observation persistence unavailable during discovery ingest");
-        }
+        String destination = JobIdentity.isJobBoardUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        jdbcTemplate.update("""
+                insert into job_source_observations
+                    (id,job_id,source_type,provider,source_url,external_job_id,content_hash,extraction_hash,
+                     extraction_confidence,last_seen_at,source_id,source_status,removed_at,application_url)
+                values (?,?,'JOB_SOURCE',?,?,?,?,?,1.0,now(),?,'SEEN',null,?)
+                on conflict(provider,source_url,external_job_id) do update
+                    set job_id=excluded.job_id, last_seen_at=now(), content_hash=excluded.content_hash,
+                        extraction_hash=excluded.extraction_hash, source_id=excluded.source_id,
+                        source_status='SEEN', removed_at=null, application_url=excluded.application_url
+                """, UuidV7.generate(), jobId, "job-source:" + cmd.sourceId(),
+                Normalize.first(cmd.canonicalUrl(), destination), cmd.externalId() == null ? "" : cmd.externalId(),
+                contentHash, contentHash, cmd.sourceId(), destination);
     }
 
     /**

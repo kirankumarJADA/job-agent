@@ -49,6 +49,7 @@ class DiscoverySchedulerTest {
     @BeforeEach
     void setUp() {
         reset(db, boards);
+        when(db.update(contains("set scheduled_owner = ?"), any(Object[].class))).thenReturn(1);
         scheduler = new DiscoveryScheduler(db, boards, registry, 10, true,
                 new AutomationMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()));
     }
@@ -72,17 +73,17 @@ class DiscoverySchedulerTest {
     @Test
     void aDueSourceIsHandedToTheSingleRunPath() {
         dueSource("GREENHOUSE", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED)).thenReturn(report(null));
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenReturn(report(null));
 
         scheduler.runDueSources();
 
-        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED);
+        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L);
     }
 
     @Test
     void theSweepSelectsEverySupportedPlatformKindIncludingTsenta() {
         dueSource("WORKDAY", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED)).thenReturn(report(null));
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenReturn(report(null));
 
         scheduler.runDueSources();
 
@@ -90,17 +91,17 @@ class DiscoverySchedulerTest {
         verify(db).queryForList(contains("kind in ("), kinds.capture());
         assertThat(kinds.getValue()).contains("GREENHOUSE", "ASHBY", "WORKDAY", "LEVER", "TSENTA")
                 .doesNotContain("BRASSRING", "DOVER", "SEARCH_API");
-        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED);
+        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L);
     }
 
     @Test
     void aFailedRunIsNotSwallowedOrRewrittenByTheScheduler() {
         dueSource("GREENHOUSE", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED)).thenReturn(report("UPSTREAM_ERROR"));
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenReturn(report("UPSTREAM_ERROR"));
 
         scheduler.runDueSources();
 
-        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED);
+        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L);
         // The run service already recorded the failure; the scheduler must not reset it.
         verify(db, never()).update(contains("failure_streak = 0"), any(Object[].class));
     }
@@ -108,11 +109,11 @@ class DiscoverySchedulerTest {
     @Test
     void anExceptionFromARunIsRecordedAsAFailureAndDoesNotStopTheSweep() {
         dueSource("GREENHOUSE", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED)).thenThrow(new IllegalStateException("boom"));
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenThrow(new IllegalStateException("boom"));
 
         scheduler.runDueSources();
 
-        verify(db).update(contains("failure_streak = failure_streak + 1"), eq("IllegalStateException"), eq(10), eq(SOURCE));
+        verify(db).update(contains("failure_streak = failure_streak + 1"), eq("IllegalStateException"), eq(10), eq(SOURCE), any(UUID.class));
     }
 
     @Test
@@ -121,7 +122,7 @@ class DiscoverySchedulerTest {
 
         scheduler.runDueSources();
 
-        verify(boards, never()).run(any(), any());
+        verify(boards, never()).run(any(), any(), any(), any(), any(), any(), any());
         ArgumentCaptor<String> health = ArgumentCaptor.forClass(String.class);
         verify(db).update(contains("set health"), health.capture(), eq(SOURCE));
         assertThat(health.getValue()).contains("MALFORMED_SCHEDULE_CRON");
@@ -135,28 +136,35 @@ class DiscoverySchedulerTest {
 
         scheduler.runDueSources();
 
-        verify(boards, never()).run(any(), any());
+        verify(boards, never()).run(any(), any(), any(), any(), any(), any(), any());
         verify(db, never()).update(contains("job_sources"), any(Object[].class));
     }
 
     @Test
     void anAshbySourceIsDispatchedThroughTheSamePath() {
         dueSource("ASHBY", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED)).thenReturn(report(null));
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenReturn(report(null));
 
         scheduler.runDueSources();
 
-        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED);
+        verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L);
     }
 
     @Test
     void aSourceDisabledMidSweepIsSkippedQuietly() {
         dueSource("GREENHOUSE", "0 * * * * *", null, Instant.now().minusSeconds(7200));
-        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED))
+        when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L))
                 .thenThrow(new BoardDiscoveryService.RunRefused("Discovery source is disabled", false));
 
         scheduler.runDueSources();
 
         verify(db, never()).update(contains("failure_streak"), any(Object[].class));
+    }
+    @Test
+    void anotherSchedulerOwnsThisOccurrence() {
+        dueSource("GREENHOUSE", "0 * * * * *", null, Instant.EPOCH);
+        when(db.update(contains("set scheduled_owner = ?"), any(Object[].class))).thenReturn(0);
+        scheduler.runDueSources();
+        org.mockito.Mockito.verifyNoInteractions(boards);
     }
 }

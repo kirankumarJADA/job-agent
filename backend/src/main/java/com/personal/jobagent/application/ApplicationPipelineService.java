@@ -111,9 +111,9 @@ public class ApplicationPipelineService {
      * ingestion re-triggers matching, and matching is idempotent).
      */
     public void onJobIngested(UUID jobId, String action) {
-        JobRecord job = jobRepository.findById(jobId).orElse(null);
+        JobRecord job = jobRepository.findForDiscoveryMatch(jobId).orElse(null);
         if (job == null) {
-            log.warn("Pipeline skip: job {} not found", jobId);
+            log.warn("Pipeline skip: job {} is unavailable for matching", jobId);
             return;
         }
 

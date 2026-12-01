@@ -85,8 +85,8 @@ class AdzunaAdapterTest {
         assertThat(first.employerName()).isEqualTo("Acme Technology Ltd");
         assertThat(first.locationRaw()).isEqualTo("London, London");
         assertThat(first.country()).isEqualTo("GB");
-        assertThat(first.applicationUrl()).isEqualTo("https://www.adzuna.co.uk/land/ad/4123456789?se=abc123&utm_medium=api");
-        assertThat(first.sourceUrl()).isEqualTo(first.applicationUrl());
+        assertThat(first.sourceUrl()).isEqualTo("https://www.adzuna.co.uk/land/ad/4123456789?se=abc123&utm_medium=api");
+        assertThat(first.applicationUrl()).isNull();
         assertThat(first.postedAt()).isEqualTo(Instant.parse("2026-10-18T09:12:00Z"));
         assertThat(first.employmentType()).isEqualTo("full_time, permanent");
         assertThat(first.salaryMin()).isEqualByComparingTo(BigDecimal.valueOf(65000.0));

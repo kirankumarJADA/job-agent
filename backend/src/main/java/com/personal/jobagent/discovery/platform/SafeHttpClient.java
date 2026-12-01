@@ -179,11 +179,17 @@ public class SafeHttpClient {
     }
 
     public String get(URI uri, Accept accept) {
+        return getPage(uri, accept).body();
+    }
+
+    public record Page(URI uri, String body) {}
+
+    public Page getPage(URI uri, Accept accept) {
         return exchange("GET", uri, null, accept);
     }
 
     public String postJson(URI uri, String jsonBody, Accept accept) {
-        return exchange("POST", uri, jsonBody, accept);
+        return exchange("POST", uri, jsonBody, accept).body();
     }
 
     private void checkDeadline(String phase) {
@@ -192,7 +198,7 @@ public class SafeHttpClient {
         }
     }
 
-    private String exchange(String method, URI uri, String body, Accept accept) {
+    private Page exchange(String method, URI uri, String body, Accept accept) {
         URI current = uri;
         for (int hop = 0; hop <= 3; hop++) {
             checkDeadline("before redirect hop " + hop);
@@ -208,7 +214,7 @@ public class SafeHttpClient {
                 throw new FetchException(FailureCategory.UNSAFE_ADDRESS, e.getMessage(), 0);
             }
             RawResponse response = withRetries(method, current, pinned, body, accept);
-            checkDeadline("after request attempt for " + current);
+            checkDeadline("after request to " + current.getHost());
             int status = response.status();
             if (status >= 300 && status < 400 && response.header("Location").isPresent()) {
                 checkDeadline("before redirect resolution");
@@ -226,7 +232,7 @@ public class SafeHttpClient {
                 }
                 continue;
             }
-            return decode(response, accept, status);
+            return new Page(current, decode(response, accept, status));
         }
         throw new FetchException(FailureCategory.RESPONSE_REJECTED, "too many redirects", 0);
     }

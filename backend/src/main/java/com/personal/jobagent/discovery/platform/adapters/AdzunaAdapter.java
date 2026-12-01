@@ -66,15 +66,8 @@ import java.util.Set;
  * accepts, so a currency is only ever stated for a country this adapter
  * genuinely queries.
  *
- * <p><b>Application URL.</b> Adzuna's {@code redirect_url} is a job-specific
- * tracking redirect that forwards to the original posting (confirmed by
- * Adzuna's own documentation) — the same "genuine, job-specific, one-hop
- * application destination" reasoning {@code ArbeitnowAdapter}'s javadoc gives
- * for its own hosted apply page. It is used for both {@code applicationUrl}
- * and {@code sourceUrl}. This is a redirect, not a direct employer domain, so
- * (like Arbeitnow) the seed migration marks {@code "automation": false}:
- * Robin's browser-automation pipeline never attempts to drive a submission
- * through it.
+ * <p>The source URL is retained as provenance. Board discovery follows the referral
+ * and validates the employer vacancy during its bounded detail pass.
  */
 public class AdzunaAdapter implements BoardAdapter {
 
@@ -211,10 +204,6 @@ public class AdzunaAdapter implements BoardAdapter {
                 .employer(company == null ? null : Parsing.text(company, "display_name"))
                 .location(location == null ? null : Parsing.text(location, "display_name"))
                 .description(Parsing.text(record, "description"))
-                // Both set to the same job-specific redirect — see this
-                // class's own module javadoc for why that is a genuine
-                // application destination here, not a generic search page.
-                .applicationUrl(redirectUrl)
                 .sourceUrl(redirectUrl)
                 .postedAt(Normalize.postedAt(Parsing.text(record, "created"), now))
                 .employmentType(Normalize.join(Parsing.text(record, "contract_time"), Parsing.text(record, "contract_type")))

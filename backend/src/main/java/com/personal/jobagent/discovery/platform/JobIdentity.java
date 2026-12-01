@@ -66,7 +66,8 @@ public final class JobIdentity {
             String h = host.toLowerCase(Locale.ROOT);
             if (h.startsWith("www.")) h = h.substring(4);
             return isAggregatorUrl(url)
-                    || h.equals("arbeitnow.com") || h.endsWith(".arbeitnow.com")
+                    || h.startsWith("arbeitnow.") || h.contains(".arbeitnow.")
+                    || h.equals("freehire.me") || h.endsWith(".freehire.me")
                     || h.equals("freehire.co.uk") || h.endsWith(".freehire.co.uk")
                     || h.equals("freehire.org") || h.endsWith(".freehire.org")
                     || h.equals("adzuna.com") || h.startsWith("adzuna.") || h.contains(".adzuna.")
