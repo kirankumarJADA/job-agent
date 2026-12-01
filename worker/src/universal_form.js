@@ -1252,18 +1252,19 @@ export async function hydrateDynamicComboboxOptions(page, inspected) {
     if (await loc.count() === 0) continue;
     try {
       await loc.click({ timeout: 2000 });
-      await page.locator('[role="option"]').first().waitFor({ state: 'visible', timeout: 800 }).catch(() => {});
-      const discovered = await page.evaluate(({ ariaControls, controlId }) => {
+      await page.waitForTimeout(80);
+      const discovered = await loc.evaluate((trigger, ariaControls) => {
+        const doc = trigger.ownerDocument || document;
+        const win = doc.defaultView || window;
         const clean = (s) => String(s ?? '').replace(/[\u0000-\u001F\u007F]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
-        let scope = ariaControls ? document.getElementById(ariaControls) : null;
+        let scope = ariaControls ? doc.getElementById(ariaControls) : null;
         if (!scope) {
-          const trigger = document.querySelector(`[data-robin-control-id="${Number(controlId)}"]`);
-          scope = trigger?.parentElement?.querySelector('[role="listbox"]') || null;
+          scope = trigger.parentElement?.querySelector('[role="listbox"]') || null;
         }
         const roots = scope
           ? [scope]
-          : Array.from(document.querySelectorAll('[role="listbox"]')).filter((el) => {
-              const st = window.getComputedStyle(el);
+          : Array.from(doc.querySelectorAll('[role="listbox"]')).filter((el) => {
+              const st = win.getComputedStyle(el);
               return st.display !== 'none' && st.visibility !== 'hidden';
             });
         const items = [];
@@ -1275,7 +1276,7 @@ export async function hydrateDynamicComboboxOptions(page, inspected) {
           }
         }
         return items;
-      }, { ariaControls: control.ariaControls || '', controlId: control.controlId });
+      }, control.ariaControls || '');
       if (Array.isArray(discovered) && discovered.length > 0) {
         control.rawOptions = discovered;
         control.options = discovered.map((o) => o.label);
