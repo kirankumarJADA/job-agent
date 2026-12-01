@@ -268,6 +268,7 @@ export class BrowserWorker {
       });
     }
     plan.planFingerprint = planFingerprint(plan);
+    this.universalRestartFromEntry = false;
     const state = this.store.begin(plan);
     if (state.status === 'COMPLETED') return { status: 'COMPLETED', recovered: true, state };
     // Container-safe Chromium flags: Render/OCI instances expose a tiny
@@ -356,7 +357,29 @@ export class BrowserWorker {
     const backendPausedUrl = Array.isArray(plan.completedSteps)
       ? plan.completedSteps.slice().reverse().find((s) => s?.result?.currentUrl)?.result?.currentUrl
       : null;
-    const resumeUrl = state.lastUrl || (plan.planType === 'UNIVERSAL' ? backendPausedUrl : null);
+    let resumeUrl = state.lastUrl || (plan.planType === 'UNIVERSAL' ? backendPausedUrl : null);
+    // Stage 7: pages a previous run completed exist only in the employer session they were saved in. When that
+    // session was not restored (the vault entry expired, or this is another worker), the employer holds none of
+    // them, so the run starts again at the application entry and fills every step from the verified package,
+    // instead of continuing on step N and submitting an application without the earlier steps.
+    this.universalRestartFromEntry = plan.planType === 'UNIVERSAL'
+      && this.#universalProgressNeedsEmployerSession(plan, state, resumeUrl, Boolean(savedSession));
+    if (this.universalRestartFromEntry) {
+      const entryUrl = this.#universalEntryUrl(plan);
+      const previousUrl = resumeUrl ? sanitizeUrl(resumeUrl) : null;
+      resumeUrl = entryUrl;
+      this.#emit(plan, {
+        type: 'UNIVERSAL_RESUME_RESTARTED_FROM_ENTRY',
+        reason: 'EMPLOYER_SESSION_NOT_RESTORED',
+        previousUrl,
+        entryUrl: sanitizeUrl(entryUrl),
+      });
+      await this.#reportUniversalPhase(plan, 1, 'resume-restarted-from-entry', 'RESUME_RESTARTED_FROM_ENTRY', {
+        reason: 'EMPLOYER_SESSION_NOT_RESTORED',
+        previousUrl,
+        currentUrl: sanitizeUrl(entryUrl),
+      });
+    }
     if (state.status !== 'COMPLETED' && resumeUrl) {
       await page.goto(resumeUrl, { waitUntil: 'domcontentloaded' });
       if (plan.planType === 'GREENHOUSE') {
@@ -386,7 +409,10 @@ export class BrowserWorker {
         const replayOtpFill = step.id === 'account-verify-otp-fill'
           && !otpSubmitCompleted && Boolean(values.verification?.otp);
         const replayUniversalPause = step.type === StepType.UNIVERSAL_APPLY && Boolean(prior?.universalPaused);
-        if (prior?.status === 'COMPLETED' && !replayOtpResolve && !replayOtpFill && !replayUniversalPause) {
+        // Stage 7: a restart from the entry fills the form again even when a previous run completed it.
+        const replayUniversalFromEntry = step.type === StepType.UNIVERSAL_APPLY && this.universalRestartFromEntry;
+        if (prior?.status === 'COMPLETED' && !replayOtpResolve && !replayOtpFill && !replayUniversalPause
+            && !replayUniversalFromEntry) {
           if (step.type === StepType.REAL_SUBMIT_CLICK && prior.submitResult) {
             this.lastSubmitResult = prior.submitResult;
           }
@@ -2730,6 +2756,42 @@ export class BrowserWorker {
     }
   }
 
+  /** The application entry the plan starts from: its NAVIGATE target, else the package's expected URL. */
+  #universalEntryUrl(plan) {
+    return plan.steps.find((s) => s.type === StepType.NAVIGATE)?.params?.url
+      ?? plan.package?.expectedUrl ?? plan.targetUrl ?? null;
+  }
+
+  /**
+   * Stage 7: true when this UNIVERSAL run would continue from progress recorded in an employer session that was
+   * not restored. Never once a submit attempt exists: an attempt that may have reached the employer belongs to
+   * reconciliation (PRIOR_ATTEMPT_UNVERIFIED), and its form is never filled or clicked again.
+   */
+  #universalProgressNeedsEmployerSession(plan, state, resumeUrl, sessionRestored) {
+    if (sessionRestored) return false;
+    if (this.#hasBackendPreSubmitAttempt(plan)) return false;
+    const submitStarted = plan.steps.some((s) => s.type === StepType.UNIVERSAL_SUBMIT_CLICK && state.steps?.[s.id]?.status);
+    if (submitStarted) return false;
+    const entryUrl = this.#universalEntryUrl(plan);
+    if (!entryUrl) return false;
+    const applyStep = plan.steps.find((s) => s.type === StepType.UNIVERSAL_APPLY);
+    const local = applyStep ? state.steps?.[applyStep.id] : null;
+    const localProgress = local?.status === 'COMPLETED' || Boolean(local?.universalPaused)
+      || (local?.completedPages ?? []).length > 0;
+    const backendProgress = (plan.completedSteps ?? []).some((s) => Number(s?.result?.completedPage) > 0);
+    let midForm = false;
+    if (resumeUrl) {
+      try {
+        const at = new URL(resumeUrl);
+        const entry = new URL(entryUrl);
+        midForm = at.origin !== entry.origin || at.pathname !== entry.pathname;
+      } catch {
+        midForm = true;
+      }
+    }
+    return localProgress || backendProgress || midForm;
+  }
+
   #hasBackendPreSubmitAttempt(plan) {
     return Array.isArray(plan.completedSteps) && plan.completedSteps.some((s) =>
       s?.stepKey === 'pre-submit-attempting' || s?.result?.phase === 'PRE_SUBMIT_ATTEMPTING');
@@ -2870,13 +2932,15 @@ export class BrowserWorker {
     const pkg = plan.package ?? {};
     const prior = this.store.step(plan.planId, step.id);
     const planState = this.store.get(plan.planId);
-    const completedPages = new Set(prior?.completedPages ?? []);
-    if (Array.isArray(plan.completedSteps)) {
+    // Stage 7: after a restart from the entry no page is done at the employer, whatever earlier runs recorded.
+    const restartFromEntry = this.universalRestartFromEntry === true;
+    const completedPages = new Set(restartFromEntry ? [] : (prior?.completedPages ?? []));
+    if (!restartFromEntry && Array.isArray(plan.completedSteps)) {
       for (const s of plan.completedSteps) {
         if (s?.result?.completedPage) completedPages.add(Number(s.result.completedPage));
       }
     }
-    const allFilled = new Set(prior?.filled ?? []);
+    const allFilled = new Set(restartFromEntry ? [] : (prior?.filled ?? []));
     const allUnsupported = new Map();
     const allClosedShadowHosts = new Set();
     let resumeUploadState = 'NO_FIELD';

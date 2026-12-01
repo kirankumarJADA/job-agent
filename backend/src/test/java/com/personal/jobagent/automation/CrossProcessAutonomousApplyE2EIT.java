@@ -1352,6 +1352,147 @@ class CrossProcessAutonomousApplyE2EIT {
                 Integer.class, app.appId())).isEqualTo(1);
     }
 
+    // ── Stage 7: resuming an application whose employer session was not restored ──────────────────────────
+
+    /**
+     * The worker's encrypted session vault keeps the employer's cookies for 2 hours. A candidate who answers the
+     * step-2 question after that resumes in a new employer session that holds none of step 1. The real worker
+     * starts again at the application entry, and the one submission carries step 1 as well as the answer. Before
+     * the fix the run continued on step 2 and the employer received an application without step 1.
+     */
+    @Test
+    void stage7_anExpiredEmployerSessionDuringAStepTwoPauseRestartsFromTheEntryAndSubmitsEveryStepOnce() throws Exception {
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", true));
+        String applyUrl = fixtureA.origin + "/careers/apply?role=xproc-expired-session";
+        SeededApp app = seedEligibleApplication("xproc-expired-session", applyUrl, false);
+        UUID planId = createPackage(app.appId());
+        Path statePath = Files.createTempDirectory("xproc-expired-session-").resolve("worker-state.json");
+        tempDirs.add(statePath.getParent());
+        Process worker = startWorkerProcessWithState(backendBaseUrl() + "/api/v1/automation/plans/claim-next", statePath);
+
+        // 1. Pass 1 fills step 1 and pauses on step 2's unanswered notice period.
+        awaitPlanStatus(planId, "AWAITING_APPROVAL", Duration.ofSeconds(25));
+        awaitCondition(() -> {
+            Integer n = jdbc.queryForObject(
+                    "select count(*) from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT'",
+                    Integer.class, app.appId());
+            return n != null && n >= 1;
+        }, Duration.ofSeconds(5), "NEEDS_USER_INPUT answer recorded");
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+
+        // 2. Time passes: the vault entry is past its TTL, which the vault treats exactly like a missing entry.
+        Path vaultEntry = statePath.getParent().resolve("artifacts").resolve("sessions").resolve(app.appId().toString());
+        assertThat(vaultEntry).as("the pause kept the employer session").isDirectory();
+        deleteRecursively(vaultEntry);
+
+        // 3. The candidate answers and resumes the same plan.
+        UUID answerId = jdbc.queryForObject(
+                "select id from application_answers where application_id = ? and status = 'NEEDS_USER_INPUT' order by created_at limit 1",
+                UUID.class, app.appId());
+        HttpResponse<String> answered = candidatePut("/api/v1/application-answers/" + answerId, Map.of(
+                "status", "ANSWERED", "answerText", "6 weeks", "confirmForAutofill", true));
+        assertThat(answered.statusCode()).as("answer body=%s", answered.body()).isEqualTo(200);
+        HttpResponse<String> resumed = candidatePost("/api/v1/automation/plans/" + planId + "/resume", Map.of());
+        assertThat(resumed.statusCode()).as("resume body=%s", resumed.body()).isEqualTo(200);
+
+        // 4. Standing permission (setUp) authorises the single submit once preparation is complete again.
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(60));
+        worker.destroyForcibly();
+
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        assertThat(submissions).hasSize(1);
+        assertThat(submissions.get(0).get("workAuth")).as("step 1 reached the employer").isEqualTo("Yes");
+        assertThat(submissions.get(0).get("noticePeriod")).isEqualTo("6 weeks");
+        assertResumeRestartRecorded(planId);
+    }
+
+    /**
+     * A worker killed between form steps (step 1 saved at the employer, step 2 on screen) is reclaimed by the stale
+     * sweeper. The replacement worker has an empty local store and no employer session, so the progress the
+     * backend recorded (page 1 completed) is not true in its session: it starts again at the entry and submits once.
+     */
+    @Test
+    void stage7_aWorkerKilledMidFormIsReclaimedAndAFreshWorkerRestartsFromTheEntryAndSubmitsOnce() throws Exception {
+        fixtureA.reset();
+        fixtureA.configure(Map.of("includeProhibitedDeclaration", false, "includeUnknownQuestion", false));
+        String applyUrl = fixtureA.origin + "/careers/apply?role=xproc-killed-midform";
+        SeededApp app = seedEligibleApplication("xproc-killed-midform", applyUrl, true);
+        UUID planId = createPackage(app.appId());
+
+        AtomicReference<Process> first = new AtomicReference<>();
+        AtomicBoolean killed = new AtomicBoolean(false);
+        try (ProxyServer proxy = ProxyServer.start(serverPort, req -> {
+            // Step 1 is saved at the employer and step 2 is being inspected: the worker dies here.
+            if (req.method().equals("POST") && req.path().endsWith("/steps")
+                    && req.body().contains("phase-inspecting-p2") && killed.compareAndSet(false, true)) {
+                Process p = first.get();
+                if (p != null) p.destroyForcibly();
+                return ProxyServer.Action.dropConnection();
+            }
+            return ProxyServer.Action.forward();
+        })) {
+            first.set(startWorkerProcess("http://127.0.0.1:" + proxy.port() + "/api/v1/automation/plans/claim-next"));
+            awaitCondition(killed::get, Duration.ofSeconds(30), "worker killed on step 2");
+            first.get().waitFor(10, TimeUnit.SECONDS);
+        }
+        assertThat(jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId))
+                .isEqualTo("RUNNING");
+        assertThat(jdbc.queryForObject("""
+                select count(*) from automation_steps where plan_id = ? and (result->>'completedPage')::int = 1
+                """, Integer.class, planId)).as("the backend recorded step 1 as completed").isEqualTo(1);
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(0);
+        assertThat(fenceCount(planId)).isZero();
+
+        // The stale sweeper reclaims the pre-fence plan (no submit step, not approved) back to PREPARED.
+        jdbc.update("update automation_plans set heartbeat_at = now() - interval '30 minutes' where id = ?", planId);
+        var recovery = planRepository.recoverStaleDetailed(Instant.now().minusSeconds(60));
+        assertThat(recovery.recovered()).isGreaterThanOrEqualTo(1);
+        assertThat(recovery.quarantined()).isZero();
+        assertThat(jdbc.queryForObject("select status from automation_plans where id = ?", String.class, planId))
+                .isEqualTo("PREPARED");
+
+        // A replacement worker (another host: empty local store, no employer session) finishes the application.
+        Process second = startWorkerProcess(backendBaseUrl() + "/api/v1/automation/plans/claim-next");
+        awaitPlanStatus(planId, "SUBMITTED", Duration.ofSeconds(60));
+        second.destroyForcibly();
+
+        assertThat(fixtureA.diagnostics().get("acceptedSubmissions")).isEqualTo(1);
+        assertThat(fenceCount(planId)).isEqualTo(1);
+        @SuppressWarnings("unchecked")
+        List<Map<String, Object>> submissions = (List<Map<String, Object>>) fixtureA.uploads().get("submissions");
+        assertThat(submissions).hasSize(1);
+        assertThat(submissions.get(0).get("workAuth")).as("step 1 reached the employer").isEqualTo("Yes");
+        assertThat(submissions.get(0).get("noticePeriod")).isEqualTo("4 weeks");
+        assertResumeRestartRecorded(planId);
+    }
+
+    /** The restart is on the plan's step timeline and in the candidate-attributed worker event log. */
+    private void assertResumeRestartRecorded(UUID planId) {
+        Map<String, Object> checkpoint = jdbc.queryForMap("""
+                select result->>'phase' as phase, result->>'reason' as reason from automation_steps
+                where plan_id = ? and step_key = 'resume-restarted-from-entry'
+                """, planId);
+        assertThat(checkpoint.get("phase")).isEqualTo("RESUME_RESTARTED_FROM_ENTRY");
+        assertThat(checkpoint.get("reason")).isEqualTo("EMPLOYER_SESSION_NOT_RESTORED");
+        assertThat(jdbc.queryForObject("""
+                select count(*) from worker_events
+                where plan_id = ? and event_type = 'UNIVERSAL_RESUME_RESTARTED_FROM_ENTRY' and profile_id = ?
+                """, Integer.class, planId, devProfileId)).isGreaterThanOrEqualTo(1);
+    }
+
+    private static void deleteRecursively(Path root) throws IOException {
+        if (!Files.exists(root)) return;
+        try (var paths = Files.walk(root)) {
+            for (Path p : paths.sorted(java.util.Comparator.reverseOrder()).toList()) {
+                Files.deleteIfExists(p);
+            }
+        }
+    }
+
     /**
      * The pipeline defers an application's execution package while its tailored CV is unreviewed and tells the
      * candidate "Package deferred until your documents are reviewed". Approving the CV must be enough: Robin then

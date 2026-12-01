@@ -18,6 +18,9 @@ process.env.WORKER_ARTIFACT_DIR = univPollArtifactRoot;
 const { executePollCycle, reportOutcome, apiCall, sendHeartbeat } = await import('../src/worker.js');
 test.after(() => fs.rmSync(univPollArtifactRoot, { recursive: true, force: true }));
 
+// Production refuses to start without ROBIN_WORKER_SESSION_KEY, so the employer session vault is always on.
+const VAULT_KEY = crypto.randomBytes(32).toString('base64');
+
 function createUniversalPlan(root, targetUrl, {
   planId = 'plan-univ-1',
   applicationId = 'app-univ-1',
@@ -108,6 +111,7 @@ test('full multi-step Chromium slice: fill Page 1 -> pause on Page 2 mandatory g
     const worker1 = new BrowserWorker({
       statePath: path.join(root, 'state.json'),
       artifactDir: root,
+      sessionKey: VAULT_KEY,
       stepsReporter: async (planId, body) => { reportedSteps.push({ planId, ...body }); return { ok: true }; },
       discoveredQuestionsReporter: async (planId, body) => { reportedQuestions.push({ planId, ...body }); return { ok: true }; },
     });
@@ -157,6 +161,7 @@ test('full multi-step Chromium slice: fill Page 1 -> pause on Page 2 mandatory g
     const worker2 = new BrowserWorker({
       statePath: path.join(root, 'state.json'),
       artifactDir: root,
+      sessionKey: VAULT_KEY,
       stepsReporter: async (planId, body) => { reportedSteps.push({ planId, ...body }); return { ok: true }; },
       discoveredQuestionsReporter: async (planId, body) => { reportedQuestions.push({ planId, ...body }); return { ok: true }; },
     });
@@ -177,12 +182,16 @@ test('full multi-step Chromium slice: fill Page 1 -> pause on Page 2 mandatory g
     const worker3 = new BrowserWorker({
       statePath: path.join(root, 'state.json'),
       artifactDir: root,
+      sessionKey: VAULT_KEY,
       stepsReporter: async (planId, body) => { reportedSteps.push({ planId, ...body }); return { ok: true }; },
     });
     const run3 = await worker3.execute(submitPlan, { approve: true, headless: true });
     const out3 = computePlanOutcome(submitPlan, run3);
 
     assert.equal(fixture.submissions.length, 1);
+    // The resumed session still held step 1 at the employer, so the one submission carries it.
+    assert.equal(fixture.submissions[0].step1.firstName, 'Ada');
+    assert.equal(fixture.submissions[0].step1.auth, 'Yes');
     assert.equal(fixture.submissions[0].step2.noticePeriod, '4 weeks');
     assert.equal(out3.outcome, 'SUBMITTED');
     assert.equal(out3.result[0].type, 'SUBMISSION_EVIDENCE');
@@ -689,4 +698,150 @@ test('universal confirmation parity: drops data.id, disqualifies internal/mock I
   assert.ok(!rawParsed.confirmationPageUrl.includes('topsecret'));
   // Canonical sorted keys check: top-level keys appear in sorted order
   assert.deepEqual(Object.keys(rawParsed), [...Object.keys(rawParsed)].sort());
+});
+
+// ── Stage 7: resuming an application whose employer session was not restored ────────────────────────────
+// The encrypted session vault keeps the employer's cookies for 2 hours. A candidate who answers a step-2
+// question, or approves the submission, after that gets a new browser with a new, empty employer session.
+// Progress recorded against the old session (completed pages, the step-2 URL) no longer exists at the
+// employer, so the run must start again at the application entry and fill every step from the verified
+// package, instead of jumping to step 2 and submitting an application without step 1.
+
+const NOTICE_ANSWER = {
+  answerId: 'ans-notice-resume',
+  questionText: 'What is your current notice period?',
+  questionType: 'UNIVERSAL_DISCOVERED',
+  answerText: '4 weeks',
+  source: 'application_answers (human-confirmed)',
+};
+
+function vaultWorker(root, reportedSteps, reportedQuestions = []) {
+  return new BrowserWorker({
+    statePath: path.join(root, 'state.json'),
+    artifactDir: root,
+    sessionKey: VAULT_KEY,
+    stepsReporter: async (planId, body) => { reportedSteps.push({ planId, ...body }); return { ok: true }; },
+    discoveredQuestionsReporter: async (planId, body) => { reportedQuestions.push({ planId, ...body }); return { ok: true }; },
+  });
+}
+
+/** What the vault does to a session older than its TTL: it is gone on the next load. */
+function expireEmployerSession(root, applicationId) {
+  fs.rmSync(path.join(root, 'sessions', applicationId), { recursive: true, force: true });
+}
+
+function restartCheckpoints(reportedSteps) {
+  return reportedSteps.filter((s) => s.result?.phase === 'RESUME_RESTARTED_FROM_ENTRY');
+}
+
+test('an expired employer session during a step-2 pause: the resume starts again at the entry and the one submission carries every step', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'univ-resume-expired-'));
+  const fixture = await startUniversalEmployerFixture({ confirmationId: 'EMP-2026-RESUME' });
+  const ids = { planId: 'plan-resume-expired', applicationId: 'app-resume-expired' };
+  const reportedSteps = [];
+  try {
+    const pass1 = createUniversalPlan(root, fixture.targetUrl, ids);
+    const out1 = computePlanOutcome(pass1, await vaultWorker(root, reportedSteps).execute(pass1, { approve: false, headless: true }));
+    assert.equal(out1.result[0].requiredGaps.length, 1, 'Pass 1 pauses on the step-2 notice period');
+    assert.equal(fixture.step1Posts.length, 1);
+
+    expireEmployerSession(root, ids.applicationId);
+
+    const resumed = createUniversalPlan(root, fixture.targetUrl, {
+      ...ids, completedSteps: [...reportedSteps], confirmedAnswers: [...pass1.package.confirmedAnswers, NOTICE_ANSWER],
+    });
+    const out2 = computePlanOutcome(resumed, await vaultWorker(root, reportedSteps).execute(resumed, { approve: false, headless: true }));
+    assert.equal(out2.result[0].requiredGaps.length, 0);
+    assert.equal(fixture.step1Posts.length, 2, 'Step 1 is filled again into the new employer session');
+    assert.equal(fixture.step1Posts[1].firstName, 'Ada');
+    assert.equal(fixture.step1Posts[1].auth, 'Yes');
+    assert.equal(fixture.step1Posts[1].cvName, 'cv-ver-1.pdf');
+    const checkpoints = restartCheckpoints(reportedSteps);
+    assert.equal(checkpoints.length, 1, 'The restart is recorded once on the plan timeline');
+    assert.equal(checkpoints[0].result.reason, 'EMPLOYER_SESSION_NOT_RESTORED');
+    assert.equal(new URL(checkpoints[0].result.currentUrl).pathname, new URL(fixture.targetUrl).pathname);
+    assert.equal(fixture.submissions.length, 0, 'Preparation never submits');
+
+    const submitPlan = createUniversalPlan(root, fixture.targetUrl, {
+      ...ids, withSubmit: true, completedSteps: [...reportedSteps], confirmedAnswers: resumed.package.confirmedAnswers,
+    });
+    const out3 = computePlanOutcome(submitPlan, await vaultWorker(root, reportedSteps).execute(submitPlan, { approve: true, headless: true }));
+    assert.equal(out3.outcome, 'SUBMITTED');
+    assert.equal(fixture.submissions.length, 1, 'Exactly one submission');
+    assert.ok(fixture.submissions[0].step1, 'The employer received step 1 with the submission');
+    assert.equal(fixture.submissions[0].step1.firstName, 'Ada');
+    assert.equal(fixture.submissions[0].step1.auth, 'Yes');
+    assert.equal(fixture.submissions[0].step1.cvName, 'cv-ver-1.pdf');
+    assert.equal(fixture.submissions[0].step2.noticePeriod, '4 weeks');
+  } finally {
+    await fixture.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('an employer session that expired before approval: the submit pass fills every step again before its one click', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'univ-resume-approval-'));
+  const fixture = await startUniversalEmployerFixture({ confirmationId: 'EMP-2026-APPROVE' });
+  const ids = { planId: 'plan-resume-approval', applicationId: 'app-resume-approval' };
+  const answers = [
+    { answerId: 'ans-auth-a', questionText: 'Are you legally authorized to work in the United Kingdom?', answerText: 'Yes' },
+    NOTICE_ANSWER,
+  ];
+  const reportedSteps = [];
+  try {
+    const pass1 = createUniversalPlan(root, fixture.targetUrl, { ...ids, confirmedAnswers: answers });
+    const out1 = computePlanOutcome(pass1, await vaultWorker(root, reportedSteps).execute(pass1, { approve: false, headless: true }));
+    assert.equal(out1.result[0].requiredGaps.length, 0, 'Preparation reaches the final step');
+    assert.equal(fixture.step1Posts.length, 1);
+
+    expireEmployerSession(root, ids.applicationId);
+
+    const submitPlan = createUniversalPlan(root, fixture.targetUrl, {
+      ...ids, withSubmit: true, completedSteps: [...reportedSteps], confirmedAnswers: answers,
+    });
+    const out2 = computePlanOutcome(submitPlan, await vaultWorker(root, reportedSteps).execute(submitPlan, { approve: true, headless: true }));
+    assert.equal(out2.outcome, 'SUBMITTED');
+    assert.equal(restartCheckpoints(reportedSteps).length, 1);
+    assert.equal(fixture.step1Posts.length, 2, 'Step 1 is filled again before the submission');
+    assert.equal(fixture.submissions.length, 1, 'Exactly one submission');
+    assert.ok(fixture.submissions[0].step1, 'The employer received step 1 with the submission');
+    assert.equal(fixture.submissions[0].step1.auth, 'Yes');
+    assert.equal(fixture.submissions[0].step2.noticePeriod, '4 weeks');
+  } finally {
+    await fixture.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a restored employer session resumes on the paused step and never fills step 1 again', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'univ-resume-restored-'));
+  const fixture = await startUniversalEmployerFixture({ confirmationId: 'EMP-2026-RESTORED' });
+  const ids = { planId: 'plan-resume-restored', applicationId: 'app-resume-restored' };
+  const reportedSteps = [];
+  try {
+    const pass1 = createUniversalPlan(root, fixture.targetUrl, ids);
+    await vaultWorker(root, reportedSteps).execute(pass1, { approve: false, headless: true });
+    assert.equal(fixture.step1Posts.length, 1);
+
+    const resumed = createUniversalPlan(root, fixture.targetUrl, {
+      ...ids, completedSteps: [...reportedSteps], confirmedAnswers: [...pass1.package.confirmedAnswers, NOTICE_ANSWER],
+    });
+    const out2 = computePlanOutcome(resumed, await vaultWorker(root, reportedSteps).execute(resumed, { approve: false, headless: true }));
+    assert.equal(out2.result[0].requiredGaps.length, 0);
+    assert.equal(fixture.step1Posts.length, 1, 'The restored session still holds step 1 at the employer');
+    assert.equal(restartCheckpoints(reportedSteps).length, 0);
+
+    const submitPlan = createUniversalPlan(root, fixture.targetUrl, {
+      ...ids, withSubmit: true, completedSteps: [...reportedSteps], confirmedAnswers: resumed.package.confirmedAnswers,
+    });
+    const out3 = computePlanOutcome(submitPlan, await vaultWorker(root, reportedSteps).execute(submitPlan, { approve: true, headless: true }));
+    assert.equal(out3.outcome, 'SUBMITTED');
+    assert.equal(fixture.step1Posts.length, 1);
+    assert.equal(fixture.submissions.length, 1);
+    assert.equal(fixture.submissions[0].step1.firstName, 'Ada');
+    assert.equal(fixture.submissions[0].step2.noticePeriod, '4 weeks');
+  } finally {
+    await fixture.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
