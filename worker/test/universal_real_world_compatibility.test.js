@@ -355,3 +355,51 @@ test('Pattern 5 (session-stateful-workflow): session expiry mid-pause restarts f
     fs.rmSync(artifacts.dir, { recursive: true, force: true });
   }
 });
+
+test('Pattern 6 (rich-text-contenteditable): role="textbox" contenteditable="true" pauses when unanswered and submits confirmed text', async () => {
+  const artifacts = tempArtifactDir();
+  const fixture = await startDistinctEmployerPattern('rich-text-contenteditable');
+  const fenceCalls = [];
+  const worker = makeWorker(artifacts, fenceCalls);
+
+  try {
+    // Pass 1 without answer -> contenteditable required field pauses cleanly at HUMAN_REQUIRED
+    const p1 = makePlan({
+      planId: 'pat6-rich',
+      targetUrl: fixture.targetUrl,
+      artifacts,
+      confirmedAnswers: [],
+    });
+    const r1 = await worker.execute(p1);
+    const o1 = computePlanOutcome(p1, r1);
+    assert.equal(o1.outcome, 'HUMAN_REQUIRED');
+    assert.equal(fixture.diagnostics().acceptedSubmissions, 0);
+    assert.ok(r1.universalResult.requiredGaps.some((g) => /why do you want to work at acme/i.test(g.questionText)));
+
+    // Pass 2 with confirmed answer -> fills contenteditable div -> SUBMITTED + employer verified
+    const motivation = 'I want to build reliable distributed systems with Acme.';
+    const p2 = makePlan({
+      planId: 'pat6-rich',
+      targetUrl: fixture.targetUrl,
+      artifacts,
+      pass: 2,
+      confirmedAnswers: [
+        { questionText: 'Why do you want to work at Acme?*', answerText: motivation, humanConfirmed: true },
+      ],
+    });
+    const r2 = await worker.execute(p2, { approve: true });
+    const o2 = computePlanOutcome(p2, r2);
+    assert.equal(o2.outcome, 'SUBMITTED', `Unexpected outcome: ${JSON.stringify(o2)}`);
+    assert.equal(fenceCalls.length, 1);
+
+    const diag = fixture.diagnostics();
+    assert.equal(diag.acceptedSubmissions, 1);
+    const sub = diag.submissions[0];
+    assert.equal(sub.fields.firstName, 'Ada');
+    assert.equal(sub.fields.whyAcme, motivation);
+    assert.equal(sub.files[0]?.sha256, artifacts.cvSha);
+  } finally {
+    await fixture.close();
+    fs.rmSync(artifacts.dir, { recursive: true, force: true });
+  }
+});

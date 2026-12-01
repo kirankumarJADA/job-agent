@@ -706,6 +706,56 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
         }
       }
 
+      if (pattern === 'rich-text-contenteditable') {
+        if (req.method === 'GET' && url.pathname === '/rich/apply') {
+          return sendHtml(200, `<!doctype html><html><body>
+            <form id="rich-form">
+              <div><label for="rt_fn">First Name*</label><input id="rt_fn" name="firstName" type="text" required /></div>
+              <div><label for="rt_ln">Last Name*</label><input id="rt_ln" name="lastName" type="text" required /></div>
+              <div><label for="rt_em">Email*</label><input id="rt_em" name="email" type="email" required /></div>
+              <div>
+                <span id="rt-why-label">Why do you want to work at Acme?*</span>
+                <div id="rt_why" role="textbox" contenteditable="true" aria-labelledby="rt-why-label" aria-required="true" style="min-height:48px;border:1px solid #999;"></div>
+              </div>
+              <div><label for="rt_cv">Resume / CV (PDF)*</label><input id="rt_cv" name="cv" type="file" accept=".pdf" required /></div>
+              <button type="submit" id="rich-submit">Submit Application</button>
+            </form>
+            <script>
+              document.getElementById('rich-form').addEventListener('submit', async (e) => {
+                e.preventDefault();
+                const fd = new FormData();
+                fd.append('firstName', document.getElementById('rt_fn').value);
+                fd.append('lastName', document.getElementById('rt_ln').value);
+                fd.append('email', document.getElementById('rt_em').value);
+                fd.append('whyAcme', document.getElementById('rt_why').innerText.trim());
+                const cv = document.getElementById('rt_cv').files[0];
+                if (cv) fd.append('cv', cv);
+                const res = await fetch('/rich/api/submit', { method: 'POST', body: fd });
+                const data = await res.json();
+                if (!res.ok) return;
+                document.body.innerHTML = \`<main id="confirmation" class="confirmation" data-confirmation="true" data-confirmation-id="\${data.reference}">
+                  <h1>Application Submitted</h1>
+                  <p>Confirmation: <strong>\${data.reference}</strong></p>
+                </main>\`;
+              });
+            </script>
+          </body></html>`);
+        }
+
+        if (req.method === 'POST' && url.pathname === '/rich/api/submit') {
+          const body = await readBody(req);
+          const { fields, files } = parseMultipart(req.headers['content-type'], body);
+          if (!fields.whyAcme || !files.some((f) => f.field === 'cv')) {
+            state.rejectedValidationCount += 1;
+            return sendJson(422, { ok: false, error: 'Motivation and CV are required' });
+          }
+          const ref = `RCH-2026-${state.submissions.length + 1}`;
+          state.uploads.push(...files);
+          state.submissions.push({ pattern, reference: ref, fields, files });
+          return sendJson(200, { ok: true, reference: ref });
+        }
+      }
+
       if (req.method === 'GET' && url.pathname === '/__test/diagnostics') {
         return sendJson(200, {
           pattern,
@@ -745,6 +795,7 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
     'react-custom-controls': '/react/apply',
     'upload-validation-portal': '/portal/apply',
     'session-stateful-workflow': '/wf/start',
+    'rich-text-contenteditable': '/rich/apply',
   };
 
   return {

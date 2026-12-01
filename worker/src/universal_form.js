@@ -778,13 +778,21 @@ async function inspectLiveFormDomOnce(page) {
         const tag = el.tagName.toUpperCase();
         const roleAttr = (el.getAttribute('role') || '').toLowerCase();
 
-        const isControl = CONTROL_TAGS.has(tag) || roleAttr === 'combobox' || roleAttr === 'radiogroup' || roleAttr === 'checkbox';
+        const isContentEditableRoot = Boolean(el.isContentEditable || el.getAttribute('contenteditable') === 'true')
+          && !el.parentElement?.isContentEditable
+          && !CONTROL_TAGS.has(tag);
+        const isControl = CONTROL_TAGS.has(tag)
+          || roleAttr === 'combobox'
+          || roleAttr === 'radiogroup'
+          || roleAttr === 'checkbox'
+          || roleAttr === 'textbox'
+          || isContentEditableRoot;
         if (isControl) {
           if (isHiddenHoneypot(el, rootNode)) continue;
           const lowerTag = tag.toLowerCase();
           const type = lowerTag === 'input' ? (el.type || 'text').toLowerCase()
             : lowerTag === 'select' ? 'select'
-            : lowerTag === 'textarea' ? 'textarea'
+            : (lowerTag === 'textarea' || roleAttr === 'textbox' || isContentEditableRoot) ? 'textarea'
             : (roleAttr || 'custom');
           if (['submit', 'button', 'reset', 'image'].includes(type)) continue;
 
@@ -935,7 +943,9 @@ async function inspectLiveFormDomOnce(page) {
                 ? ((el.selectedOptions?.[0]?.disabled || el.value === '') ? '' : clean(el.value))
                 : (roleAttr === 'combobox' && lowerTag !== 'input'
                   ? clean(el.getAttribute('data-value') || el.textContent)
-                  : clean(el.value !== undefined ? el.value : '')),
+                  : ((isContentEditableRoot || roleAttr === 'textbox') && !CONTROL_TAGS.has(tag)
+                    ? clean(el.innerText || el.textContent)
+                    : clean(el.value !== undefined ? el.value : ''))),
             filesAttached: type === 'file' ? (el.files ? el.files.length : 0) : 0,
           });
           continue;
