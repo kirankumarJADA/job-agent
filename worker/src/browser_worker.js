@@ -16,6 +16,7 @@ import {
   hydrateDynamicComboboxOptions,
   planUniversalControls,
   applyUniversalControlActions,
+  resolveControlLocator,
 } from './universal_form.js';
 import { executeAndVerifyUniversalSubmit, identityValuesOf, UniversalSubmitCategory } from './universal_confirmation.js';
 import { startEgressProxy } from './egress_proxy.js';
@@ -3076,7 +3077,8 @@ export class BrowserWorker {
       if (inspected.controls.length === 0 && inspected.applyRevealButton?.selector
           && !inspected.securitySignals?.loginWallPresent && !inspected.securitySignals?.signupWallPresent
           && !inspected.securitySignals?.emailVerificationPresent) {
-        await this.#retry(() => page.locator(inspected.applyRevealButton.selector).click());
+        const revealLoc = await resolveControlLocator(page, inspected.applyRevealButton.selector, inspected.applyRevealButton.frameIndex);
+        await this.#retry(() => revealLoc.click());
         await page.waitForLoadState('domcontentloaded').catch(() => {});
         await page.waitForTimeout(150);
         this.#assertUniversalIdentity(page, plan);
@@ -3540,7 +3542,8 @@ export class BrowserWorker {
       if (inspected.nextButton?.selector) {
         const leavingUrl = sanitizeUrl(page.url());
         const beforeFingerprint = stepFingerprint(inspected);
-        await this.#retry(() => page.locator(inspected.nextButton.selector).click());
+        const nextLoc = await resolveControlLocator(page, inspected.nextButton.selector, inspected.nextButton.frameIndex);
+        await this.#retry(() => nextLoc.click());
         const advance = await awaitStepAdvance(beforeFingerprint);
         if (advance.outcome === 'ADVANCED') {
           completedPages.add(pageLoop);
@@ -3749,6 +3752,7 @@ export class BrowserWorker {
     return executeAndVerifyUniversalSubmit({
       page,
       submitSelector: refreshed.submitButton.selector,
+      submitFrameIndex: refreshed.submitButton.frameIndex ?? 0,
       expectedUrl: plan.targetUrl,
       allowLocalTestHosts,
       jobId: plan?.correlation?.jobId ?? null,
