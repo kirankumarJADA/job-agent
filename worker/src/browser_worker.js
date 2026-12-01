@@ -2981,6 +2981,13 @@ export class BrowserWorker {
     };
 
     const recordUnsupported = (inspected, planned) => {
+      if ((inspected.crossOriginFrames ?? 0) > 0) {
+        allUnsupported.set('cross-origin-iframe', {
+          key: 'cross-origin-iframe',
+          label: `<iframe> (${inspected.crossOriginFrames})`,
+          reason: 'Cross-origin iframe cannot be inspected or automated safely',
+        });
+      }
       for (const hostTag of inspected.closedShadowHosts ?? []) {
         allClosedShadowHosts.add(hostTag);
         allUnsupported.set(`closed-shadow:${hostTag}`, {

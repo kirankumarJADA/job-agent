@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -400,6 +401,68 @@ test('Pattern 6 (rich-text-contenteditable): role="textbox" contenteditable="tru
     assert.equal(sub.files[0]?.sha256, artifacts.cvSha);
   } finally {
     await fixture.close();
+    fs.rmSync(artifacts.dir, { recursive: true, force: true });
+  }
+});
+
+test('Pattern 7 (iframe-combobox-and-cross-origin): same-origin iframe lazy combobox hydrates and mixed cross-origin iframe is reported honestly', async () => {
+  const artifacts = tempArtifactDir();
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, `http://${req.headers.host}`);
+    if (url.pathname === '/apply') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>
+        <iframe src="/embed" width="600" height="400"></iframe>
+        <iframe src="https://third-party.example.com/embed" width="100" height="50"></iframe>
+      </body></html>`);
+      return;
+    }
+    if (url.pathname === '/embed') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`<!doctype html><html><body>
+        <form id="f">
+          <label for="fn">First Name*</label><input id="fn" name="firstName" type="text" required />
+          <label id="cb-l" for="cb">Work Arrangement*</label>
+          <button id="cb" type="button" role="combobox" aria-labelledby="cb-l" aria-expanded="false" aria-required="true">Choose...</button>
+          <button type="submit">Continue</button>
+        </form>
+        <script>
+          const cb = document.getElementById('cb');
+          cb.addEventListener('click', () => {
+            if (document.getElementById('lb')) { document.getElementById('lb').remove(); cb.setAttribute('aria-expanded','false'); return; }
+            const lb = document.createElement('ul'); lb.id = 'lb'; lb.setAttribute('role','listbox');
+            ['Remote','Hybrid'].forEach(o => {
+              const li = document.createElement('li'); li.setAttribute('role','option'); li.textContent = o;
+              li.addEventListener('click', () => { cb.setAttribute('data-value', o); cb.textContent = o; cb.setAttribute('aria-expanded','false'); lb.remove(); });
+              lb.appendChild(li);
+            });
+            document.body.appendChild(lb);
+            cb.setAttribute('aria-expanded','true');
+          });
+        </script>
+      </body></html>`);
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const targetUrl = `http://127.0.0.1:${server.address().port}/apply`;
+  const worker = makeWorker(artifacts);
+
+  try {
+    const p1 = makePlan({ planId: 'pat7-iframe', targetUrl, artifacts, confirmedAnswers: [] });
+    const r1 = await worker.execute(p1);
+    const o1 = computePlanOutcome(p1, r1);
+    assert.equal(o1.outcome, 'HUMAN_REQUIRED');
+    const gap = r1.universalResult.requiredGaps.find((g) => /work arrangement/i.test(g.questionText));
+    assert.ok(gap, 'Expected lazy combobox inside same-origin iframe to be discovered');
+    assert.deepEqual(gap.options, ['Remote', 'Hybrid'], 'Expected lazy combobox options hydrated inside iframe');
+    assert.ok(
+      r1.universalResult.unsupported.some((u) => u.key === 'cross-origin-iframe'),
+      'Expected cross-origin iframe to be reported honestly in unsupported'
+    );
+  } finally {
+    await new Promise((r) => server.close(r));
     fs.rmSync(artifacts.dir, { recursive: true, force: true });
   }
 });
