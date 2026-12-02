@@ -114,8 +114,12 @@ public enum PlatformKind {
     TEAMTAILOR("Teamtailor", Group.C, Readiness.LIVE_VALIDATED,
             "career-site host, e.g. career.teamtailor.com", List.of("team tailor")),
     // ---- Aggregator ------------------------------------------------------------------------
-    TSENTA("Tsenta", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
-            "listing scope: jobs, jobs/remote, jobs/internships or jobs/entry-level", List.of("tsenta.com")),
+    // Tsenta removed its public job listing: https://tsenta.com/jobs answers "410 Gone" ("This page has been
+    // removed", noindex) since 2026-12-01, and the site documents no replacement listing. The adapter
+    // (TsentaJobSource) is kept but not registered; re-validate it live before marking this LIVE_VALIDATED again.
+    TSENTA("Tsenta", Group.AGGREGATOR, Readiness.BLOCKED,
+            "Tsenta removed its public job listing (https://tsenta.com/jobs answers HTTP 410 Gone since 2026-12-01; "
+                    + "no documented replacement)", List.of("tsenta.com")),
     FREEHIRE("FreeHire", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
             "category facet value, e.g. software_engineering, backend, frontend, fullstack or devops",
             List.of("freehire.me")),

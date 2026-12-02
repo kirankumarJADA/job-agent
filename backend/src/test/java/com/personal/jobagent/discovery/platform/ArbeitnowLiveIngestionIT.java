@@ -32,13 +32,14 @@ import static org.assertj.core.api.Assertions.assertThat;
  * {@code V045__arbeitnow_discovery_source.sql} seed, not a duplicate
  * test-only source.
  *
- * <p>Unlike {@link FreeHireLiveIngestionIT} (where some records are expected
- * to lack a resolvable employer URL and are correctly skipped), every
- * genuine Arbeitnow record carries its own job-specific application URL —
- * see {@code ArbeitnowAdapter}'s own javadoc — so this test additionally
- * asserts that NONE of this run's listed records are skipped for that
- * reason, which is the live regression guard for the exact bug this
- * integration found and fixed in {@code BoardDiscoveryService#ingest}.
+ * <p>Arbeitnow's own job page is provenance only: a record is stored with an
+ * application URL only after its employer vacancy is verified, so every
+ * created row must be one the run counted as resolved. Arbeitnow refuses
+ * clients that go too fast (HTTP 429 for the whole site, seen live
+ * 2026-12-01), so checks are paced and capped per run, and the second run
+ * starting straight after the first is the regression guard for that
+ * refusal. Each run's counts are printed as soon as it ends, so a failure
+ * carries its evidence.
  */
 @Tag("live")
 @EnabledIfSystemProperty(named = "live.discovery", matches = "true",
@@ -72,6 +73,7 @@ class ArbeitnowLiveIngestionIT {
         assertThat(sourceId).as("V045 seed row for ARBEITNOW/jobs must exist").isNotNull();
 
         BoardDiscoveryService.SourceRunReport first = boards.run(sourceId, BoardDiscoveryService.Mode.MANUAL);
+        System.out.println("LIVE Arbeitnow first run " + first.counts());
 
         assertThat(first.ok()).as("first live run failed: " + first.failureCategory() + " " + first.failureDetail()).isTrue();
         assertThat(first.complete()).as("Arbeitnow listings must never be reported complete").isFalse();
@@ -91,7 +93,8 @@ class ArbeitnowLiveIngestionIT {
             assertThat(row.get("title")).as("title must be real, never fabricated").isNotNull();
             assertThat(String.valueOf(row.get("title"))).isNotBlank();
             assertThat(row.get("application_url")).isNotNull();
-            assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("application_url")))).isFalse();
+            assertThat(JobIdentity.isThirdPartyJobSite(String.valueOf(row.get("application_url"))))
+                    .as("stored destination %s is another job board", row.get("application_url")).isFalse();
             assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("canonical_url")))).isTrue();
             assertThat(String.valueOf(row.get("description_text"))).isNotBlank();
         }
@@ -111,7 +114,9 @@ class ArbeitnowLiveIngestionIT {
         // generically for every adapter kind by
         // CrossSourceDiscoveryIT#onlyACompleteListingRemovesAndOnlyWhenNoSourceStillListsTheJob.
         BoardDiscoveryService.SourceRunReport second = boards.run(sourceId, BoardDiscoveryService.Mode.MANUAL);
-        assertThat(second.ok()).as("second live run failed: " + second.failureCategory()).isTrue();
+        System.out.println("LIVE Arbeitnow second run " + second.counts());
+        assertThat(second.ok()).as("second live run failed: " + second.failureCategory() + " " + second.failureDetail())
+                .isTrue();
 
         int countAfterSecond = jdbc.queryForObject(
                 "select count(*) from jobs where source_id = ? and deleted_at is null", Integer.class, sourceId);

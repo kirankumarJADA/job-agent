@@ -69,25 +69,19 @@ import java.util.Set;
  * exhaustive" convention exactly) — absence from one run's slice is never
  * treated as evidence a posting disappeared.
  *
- * <p><b>Application URL.</b> FreeHire's own {@code url} field is used
- * directly as both {@link NormalizedJob#applicationUrl()} and
- * {@link NormalizedJob#sourceUrl()} — FreeHire's own documentation states
- * every listing "links straight to the company's own careers page," and (for
- * the large majority of records, confirmed live: {@code source=workday} and
- * similar ATS-tagged records) that URL genuinely is the employer's own ATS
- * posting, just carrying a {@code utm_source=freehire.me} tracking parameter.
- * FreeHire's own {@code source} vocabulary is 225 values wide (confirmed
- * live via {@code /jobs/facets}) and includes, alongside direct ATS
- * platforms, secondary job-board aggregators (e.g. {@code whatjobs-ca},
- * {@code adzuna}) whose own {@code url} is one hop short of the employer's
- * own page. Classifying which of those 225 values are "direct" versus
- * "secondary" with any confidence was judged out of scope for this
- * integration — inventing that classification would itself be exactly the
- * kind of unverified guess the task warns against — so this adapter passes
- * FreeHire's own stated URL through unchanged for every record, the same way
- * every other adapter trusts its own source's stated URL. Tracking-parameter
- * stripping for identity purposes already happens centrally in
- * {@code JobIdentity}'s own URL normalization, unchanged by this adapter.
+ * <p><b>Application URL.</b> A record carries up to two URLs. {@code url} is,
+ * for ATS-tagged records, the employer's own ATS posting (with a
+ * {@code utm_source=freehire.me} parameter); it is the candidate
+ * {@link NormalizedJob#applicationUrl()}. {@code apply_url} is FreeHire's own
+ * tracking referral ({@code /api/v1/go/<slug>}); it is provenance
+ * ({@link NormalizedJob#sourceUrl()}) and never an application destination.
+ * Since 2026-12-01 many live records arrive with {@code "url": ""} and only the
+ * referral (confirmed live; often re-listings from secondary aggregators such
+ * as {@code whatjobs-uk}); they are kept with no application URL. FreeHire is
+ * an aggregator, so neither URL is trusted as stated: board discovery follows
+ * it and stores a destination only after {@code EmployerDestination} has
+ * verified the employer's vacancy page. Tracking-parameter stripping for
+ * identity purposes happens centrally in {@code JobIdentity}.
  */
 public class FreeHireAdapter implements BoardAdapter {
 

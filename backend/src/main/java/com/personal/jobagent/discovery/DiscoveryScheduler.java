@@ -152,8 +152,8 @@ public class DiscoveryScheduler {
                 }
                 // One broken source must never starve the others in the sweep.
                 metrics.scheduledDiscoveryRun("failed");
+                // The failure was already recorded under this run's claim token before it was rethrown.
                 log.warn("Scheduled discovery for source {} failed: {}", source.id(), e.getMessage());
-
             }
         }
     }

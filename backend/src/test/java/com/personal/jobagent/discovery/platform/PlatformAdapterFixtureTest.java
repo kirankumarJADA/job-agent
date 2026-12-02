@@ -523,6 +523,35 @@ class PlatformAdapterFixtureTest {
             assertThat(j.remoteType()).isEqualTo("HYBRID");
         }
 
+        /** JOIN's current markup (live since 2026-12-01): island-page-data instead of __NEXT_DATA__. */
+        @Test
+        void joinReadsTheCurrentIslandPageDataMarkupAcrossPages() {
+            var a = new MarkupAdapters.Join();
+            BoardRef b = a.parseIdentifier("join");
+            FixtureHttp f = new FixtureHttp().on("GET", "join.com/companies/join/", html(fixture("join-detail.html")))
+                    .on("GET", "join.com/companies/join?page=2", html(fixture("join-list-island-page2.html")))
+                    .on("GET", "join.com/companies/join", html(fixture("join-list-island.html")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.failure()).isNull();
+            assertThat(r.complete()).isTrue();
+            assertThat(r.employerName()).isEqualTo("JOIN");
+            assertThat(r.entries()).extracting(ListingEntry::externalId).containsExactly("16805344", "16780626");
+            assertThat(f.requests).extracting(req -> req.uri().toString())
+                    .contains("https://join.com/companies/join?page=2");
+            NormalizedJob j = detail(a, b, first(r), f);
+            assertThat(j.externalId()).isEqualTo("16805344");
+            assertThat(j.salaryCurrency()).isEqualTo("EUR");
+        }
+
+        @Test
+        void joinPageWithoutEitherDataScriptIsReportedMalformedNotEmpty() {
+            var a = new MarkupAdapters.Join();
+            FixtureHttp f = new FixtureHttp().on("GET", "join.com/companies/join", html("<html><body>Maintenance</body></html>"));
+            ListingResult r = a.list(a.parseIdentifier("join"), f.context());
+            assertThat(r.failure()).isEqualTo(FailureCategory.MALFORMED_RESPONSE);
+            assertThat(r.entries()).isEmpty();
+        }
+
         @Test
         void teamtailorRssIsNeverTreatedAsACompleteListing() {
             var a = new MarkupAdapters.Teamtailor();

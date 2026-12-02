@@ -81,7 +81,7 @@ class DiscoverySchedulerTest {
     }
 
     @Test
-    void theSweepSelectsEverySupportedPlatformKindIncludingTsenta() {
+    void theSweepSelectsEverySupportedPlatformKindAndNoBlockedOne() {
         dueSource("WORKDAY", "0 * * * * *", null, Instant.now().minusSeconds(7200));
         when(boards.run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L)).thenReturn(report(null));
 
@@ -89,8 +89,9 @@ class DiscoverySchedulerTest {
 
         ArgumentCaptor<Object[]> kinds = ArgumentCaptor.forClass(Object[].class);
         verify(db).queryForList(contains("kind in ("), kinds.capture());
-        assertThat(kinds.getValue()).contains("GREENHOUSE", "ASHBY", "WORKDAY", "LEVER", "TSENTA")
-                .doesNotContain("BRASSRING", "DOVER", "SEARCH_API");
+        // Tsenta's listing answers 410 Gone, so its sources are no longer polled at all.
+        assertThat(kinds.getValue()).contains("GREENHOUSE", "ASHBY", "WORKDAY", "LEVER", "FREEHIRE", "ARBEITNOW", "ADZUNA")
+                .doesNotContain("TSENTA", "BRASSRING", "DOVER", "SEARCH_API");
         verify(boards).run(SOURCE, BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, 300000L);
     }
 

@@ -51,6 +51,10 @@ public class BoardDiscoveryService {
 
     private static final Logger log = LoggerFactory.getLogger(BoardDiscoveryService.class);
     private static final ObjectMapper JSON = new ObjectMapper();
+    /** Requests one aggregator check can send to the aggregator's own site: its listing page and its apply redirect. */
+    static final int AGGREGATOR_REQUESTS_PER_CHECK = 2;
+    /** Time kept back before a run's deadline (at most a quarter of the run) so a paced aggregator check can finish. */
+    static final long AGGREGATOR_CHECK_MARGIN_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
 
     public enum Mode { SCHEDULED, MANUAL, HEALTH_CHECK, IMPORT }
 
@@ -83,6 +87,8 @@ public class BoardDiscoveryService {
     private final int maxPages;
     private final int maxDetails;
     private final int tsentaMaxPages;
+    /** Arbeitnow checks are paced (see DomainRateLimiter), so a manual run, which a request waits on, stays short. */
+    private int arbeitnowMaxDetails = 30;
     private final int circuitOpenAfter;
     private final DomainRateLimiter rateLimiter;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -174,6 +180,13 @@ public class BoardDiscoveryService {
         this.transactionTemplate = transactionManager != null ? new org.springframework.transaction.support.TransactionTemplate(transactionManager) : null;
     }
 
+    public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
+                                 int maxPages, int maxDetails, int maxRequests, int tsentaMaxPages,
+                                 long tsentaIntervalMs, int circuitOpenAfter) {
+        this(db, ingestion, registry, maxPages, maxDetails, maxRequests, tsentaMaxPages, tsentaIntervalMs,
+                circuitOpenAfter, 30);
+    }
+
     @org.springframework.beans.factory.annotation.Autowired
     public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
                                  @Value("${app.discovery.max-pages:50}") int maxPages,
@@ -181,13 +194,15 @@ public class BoardDiscoveryService {
                                  @Value("${app.discovery.max-requests-per-run:400}") int maxRequests,
                                  @Value("${app.discovery.tsenta.max-pages:3}") int tsentaMaxPages,
                                  @Value("${app.discovery.tsenta.min-interval-ms:1500}") long tsentaIntervalMs,
-                                 @Value("${app.discovery.circuit-open-after-failures:10}") int circuitOpenAfter) {
+                                 @Value("${app.discovery.circuit-open-after-failures:10}") int circuitOpenAfter,
+                                 @Value("${app.discovery.arbeitnow.max-details-per-run:30}") int arbeitnowMaxDetails) {
         this(db, ingestion, registry, kind -> SafeHttpClient.live(kind == PlatformKind.TSENTA
                         ? SafeHttpClient.Settings.defaults().withMinInterval(tsentaIntervalMs)
                             .withMaxRequests(2 + tsentaMaxPages + Math.max(1, registry.adapter(PlatformKind.TSENTA)
                                     .map(a -> ((TsentaJobSource) a).maxDetailsPerRun()).orElse(40)))
                         : SafeHttpClient.Settings.defaults().withMaxRequests(maxRequests)),
                 maxPages, maxDetails, tsentaMaxPages, circuitOpenAfter);
+        this.arbeitnowMaxDetails = Math.max(1, arbeitnowMaxDetails);
     }
 
     public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
@@ -324,10 +339,17 @@ public class BoardDiscoveryService {
         int detailBudget = kind == PlatformKind.TSENTA
                 ? Math.min(healthCheck ? 3 : maxDetails, ((TsentaJobSource) adapter).maxDetailsPerRun())
                 : (healthCheck ? Math.min(5, maxDetails) : maxDetails);
+        if (kind == PlatformKind.ARBEITNOW) detailBudget = Math.min(detailBudget, arbeitnowMaxDetails);
+        // A paced aggregator check starts only if it can finish before the deadline; the rest wait for the next run.
+        // The margin is 10 s (a quarter of a shorter run), so even a short run still checks something.
+        long checkLatestNanos = deadlineNanos == Long.MAX_VALUE ? Long.MAX_VALUE : deadlineNanos - Math.min(
+                AGGREGATOR_CHECK_MARGIN_NANOS, (deadlineNanos - started) / 4);
         SafeHttpClient http = httpFactory.apply(kind);
         if (timeoutMs != null && timeoutMs > 0) {
             http = http.withDeadline(deadlineNanos);
         }
+        DomainRateLimiter.SiteAllowanceGate siteAllowance = rateLimiter.siteAllowanceGate();
+        http = http.withGate(siteAllowance);
         BoardAdapter.CrawlContext context = new BoardAdapter.CrawlContext(http, pageCap, Instant.now(), employer, deadlineNanos);
 
         // Pre-request deadline check
@@ -367,6 +389,8 @@ public class BoardDiscoveryService {
             log.warn("Adapter {} failed for source {}: {}", kind, sourceId, e.getClass().getSimpleName());
             listing = BoardAdapter.ListingResult.failed(FailureCategory.MALFORMED_RESPONSE, e.getClass().getSimpleName());
         }
+        // From here a site's allowance is waited for only while a check can still finish before the deadline.
+        siteAllowance.checkingUntil(checkLatestNanos);
         counts.put("listed", listing.entries().size());
         counts.put("pages", listing.pagesFetched());
         String employerName = Normalize.first(employer, listing.employerName());
@@ -454,14 +478,29 @@ public class BoardDiscoveryService {
                         truncatedByTimeout = true;
                         break;
                     }
+                    if (!authoritative && !rateLimiter.siteCanTake(domain, AGGREGATOR_REQUESTS_PER_CHECK, checkLatestNanos)) {
+                        // The aggregator's own allowance has no room before the deadline. Asking anyway is answered
+                        // with HTTP 429 and gets the next run's listing refused, so the rest wait for the next run.
+                        deferForSiteLimit(counts, totalEntries - i, sourceId, kind, domain);
+                        entriesProcessed--; // resume at the first unverified listing on the next run
+                        truncatedByBudget = true;
+                        break;
+                    }
                     detailsUsed++;
                     try {
-                        rateLimiter.acquire(domain, deadlineNanos);
+                        rateLimiter.acquire(domain, authoritative ? deadlineNanos : checkLatestNanos);
                     } catch (InterruptedException e) {
                         Thread.currentThread().interrupt();
                         truncatedByTimeout = true;
                         break;
                     } catch (SafeHttpClient.FetchException e) {
+                        if (e.category() == FailureCategory.TIMEOUT && !authoritative) {
+                            // The aggregator's pace leaves no time for this check: the run has not timed out.
+                            deferForSiteLimit(counts, totalEntries - i, sourceId, kind, domain);
+                            entriesProcessed--;
+                            truncatedByBudget = true;
+                            break;
+                        }
                         if (e.category() == FailureCategory.TIMEOUT) {
                             truncatedByTimeout = true;
                             break;
@@ -470,8 +509,14 @@ public class BoardDiscoveryService {
                     }
                     NormalizedJob job = entry.needsDetail() ? adapter.detail(board, entry, context) : entry.job();
                     if (!authoritative && job != null && !Boolean.FALSE.equals(job.active())) {
-                        job = EmployerDestination.resolve(kind, job, context);
-                        if (job.applicationUrl() != null) bump(counts, "resolved_employer_url");
+                        EmployerDestination.Result checked = EmployerDestination.check(kind, job, context);
+                        job = checked.job();
+                        switch (checked.outcome()) {
+                            case RESOLVED -> bump(counts, "resolved_employer_url");
+                            case THIRD_PARTY_JOB_SITE -> bump(counts, "destination_job_board");
+                            case DESTINATION_UNREACHABLE -> bump(counts, "destination_unreachable");
+                            default -> { }
+                        }
                     }
                     rateLimiter.onSuccess(domain);
                     if (System.nanoTime() >= deadlineNanos) {
@@ -496,6 +541,9 @@ public class BoardDiscoveryService {
                 throw e;
             } catch (SafeHttpClient.FetchException e) {
                 bump(counts, "detail_failures");
+                // FetchException#uri() carries scheme, host and path only, never a query string or credentials.
+                log.warn("Source {} ({}): detail check of listing {} failed: {} {} at {}", sourceId, kind,
+                        entry.externalId(), e.category(), e.getMessage(), e.uri());
                 if (e.category() == FailureCategory.TIMEOUT) {
                     truncatedByTimeout = true;
                     break;
@@ -578,7 +626,7 @@ public class BoardDiscoveryService {
             return null;
         }
         JobDiscoveryService.IngestJobCommand cmd = new JobDiscoveryService.IngestJobCommand(
-                sourceId, job.externalId(), null, Normalize.first(job.employerName(), employer), job.title(),
+                sourceId, job.externalId(), null, Normalize.first(employer, job.employerName()), job.title(),
                 job.locationRaw(), job.city(), job.country(), job.remoteType(), job.employmentType(), null,
                 job.salaryMin(), job.salaryMax(), job.salaryCurrency(),
                 job.descriptionText() == null ? "" : job.descriptionText(), job.skills(),
@@ -876,11 +924,22 @@ public class BoardDiscoveryService {
 
     private static Map<String, Object> newCounts() {
         Map<String, Object> counts = new LinkedHashMap<>();
-        for (String key : List.of("listed", "created", "updated", "unchanged", "duplicates", "deferred", "closed",
-                "removed", "resolved_employer_url", "skipped_no_employer_url", "skipped_invalid", "detail_failures", "pages", "requests")) {
+        for (String key : List.of("listed", "created", "updated", "unchanged", "duplicates", "deferred",
+                "deferred_site_limit", "closed",
+                "removed", "resolved_employer_url", "destination_job_board", "destination_unreachable",
+                "skipped_no_employer_url", "skipped_invalid",
+                "detail_failures", "pages", "requests")) {
             counts.put(key, 0);
         }
         return counts;
+    }
+
+    private static void deferForSiteLimit(Map<String, Object> counts, int remaining, UUID sourceId, PlatformKind kind,
+                                          String domain) {
+        counts.put("deferred", remaining);
+        counts.put("deferred_site_limit", remaining);
+        log.info("Source {} ({}): {} cannot take another check before this run ends; {} listing(s) wait for the next run",
+                sourceId, kind, domain, remaining);
     }
 
     private static void bump(Map<String, Object> counts, String key) {

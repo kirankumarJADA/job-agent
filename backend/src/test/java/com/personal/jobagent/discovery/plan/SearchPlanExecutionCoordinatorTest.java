@@ -300,6 +300,125 @@ class SearchPlanExecutionCoordinatorTest {
         assertThat(summary.jobsIngested()).isEqualTo(5); // exactly 2 from s1 + 3 from s2
     }
 
+    // ── result-budget allocation across sources ─────────────────────────────
+
+    private record BoardRow(UUID id, String kind, String displayName) {}
+
+    private SearchPlanRecord planWith(int budget, Map<String, Object> facets, String... targets) {
+        return new SearchPlanRecord(planId, profileId, "Allocation Plan", List.of("Engineer"), facets,
+                List.of(targets), "DAILY", budget, true, null, Instant.now(), Instant.now());
+    }
+
+    private void sources(BoardRow... rows) {
+        List<Map<String, Object>> result = new ArrayList<>();
+        for (BoardRow row : rows) {
+            result.add(Map.of("id", row.id(), "kind", row.kind(), "display_name", row.displayName(), "org_identifier", "x"));
+        }
+        when(jdbcTemplate.queryForList(contains("FROM job_sources"))).thenReturn(result);
+    }
+
+    /** A board that fills whatever share it is given (up to {@code yield}), recording the share it was offered. */
+    private void boardFillingItsShare(BoardRow row, int yield, Map<String, Integer> offered) {
+        when(boardDiscoveryService.run(eq(row.id()), any(), anyMap(), any(), any(), anyInt(), anyLong())).thenAnswer(inv -> {
+            int share = inv.getArgument(5);
+            offered.put(row.displayName(), share);
+            List<JobDiscoveryService.IngestResult> ingested = new ArrayList<>();
+            for (int i = 0; i < Math.min(share, yield); i++) {
+                ingested.add(new JobDiscoveryService.IngestResult(UUID.randomUUID(), "INSERTED", row.displayName() + i, "h" + i));
+            }
+            return new BoardDiscoveryService.SourceRunReport("c", row.id(), row.kind(), "OK", true, Map.of(), null, null,
+                    ingested, List.of());
+        });
+    }
+
+    @Test
+    @DisplayName("Equally weighted sources share the budget; the alphabetically first source no longer takes it all")
+    void equallyWeightedSourcesShareTheBudgetDeterministically() {
+        BoardRow arbeitnow = new BoardRow(UUID.randomUUID(), "ARBEITNOW", "Arbeitnow");
+        BoardRow freehire = new BoardRow(UUID.randomUUID(), "FREEHIRE", "FreeHire Backend");
+        BoardRow greenhouse = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "Greenhouse Stripe");
+        when(repository.findByIdAndProfileId(planId, profileId))
+                .thenReturn(Optional.of(planWith(10, Map.of(), "ARBEITNOW", "FREEHIRE", "GREENHOUSE")));
+        sources(arbeitnow, freehire, greenhouse); // the production query orders by display name
+        Map<String, Integer> offered = new LinkedHashMap<>();
+        for (BoardRow row : List.of(arbeitnow, freehire, greenhouse)) boardFillingItsShare(row, 100, offered);
+
+        var summary = coordinator.executePlan(planId, profileId, true);
+
+        // Before the fix the first board alphabetically was offered all 10 and the others nothing.
+        assertThat(offered).containsExactly(Map.entry("Arbeitnow", 4), Map.entry("FreeHire Backend", 3),
+                Map.entry("Greenhouse Stripe", 3));
+        assertThat(summary.jobsIngested()).isEqualTo(10);
+        assertThat(summary.status()).isEqualTo("SUCCESS");
+    }
+
+    @Test
+    @DisplayName("Configured weights set each source's share, ahead of alphabetical order; a display name overrides its platform")
+    void configuredWeightsSetEachSourcesShare() {
+        BoardRow alpha = new BoardRow(UUID.randomUUID(), "ADZUNA", "Alpha Adzuna");
+        BoardRow zeta = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "Zeta Greenhouse");
+        BoardRow omega = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "Omega Greenhouse");
+        when(repository.findByIdAndProfileId(planId, profileId)).thenReturn(Optional.of(planWith(12,
+                Map.of("sourceWeights", Map.of("GREENHOUSE", 3, "Omega Greenhouse", 2)), "ADZUNA", "GREENHOUSE")));
+        sources(alpha, omega, zeta);
+        Map<String, Integer> offered = new LinkedHashMap<>();
+        for (BoardRow row : List.of(alpha, zeta, omega)) boardFillingItsShare(row, 100, offered);
+
+        coordinator.executePlan(planId, profileId, true);
+
+        // Weights: Zeta 3 (platform), Omega 2 (its own name), Alpha 1 (default). 12 * 3/6 = 6, 6 * 2/3 = 4, then 2.
+        assertThat(offered).containsExactly(Map.entry("Zeta Greenhouse", 6), Map.entry("Omega Greenhouse", 4),
+                Map.entry("Alpha Adzuna", 2));
+    }
+
+    @Test
+    @DisplayName("A low-yield or failing source passes its unused share to the sources after it")
+    void unusedSharesPassToTheRemainingSources() {
+        BoardRow empty = new BoardRow(UUID.randomUUID(), "ARBEITNOW", "A Empty");
+        BoardRow broken = new BoardRow(UUID.randomUUID(), "FREEHIRE", "B Broken");
+        BoardRow full = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "C Full");
+        when(repository.findByIdAndProfileId(planId, profileId))
+                .thenReturn(Optional.of(planWith(9, Map.of(), "ARBEITNOW", "FREEHIRE", "GREENHOUSE")));
+        sources(empty, broken, full);
+        Map<String, Integer> offered = new LinkedHashMap<>();
+        boardFillingItsShare(empty, 0, offered);
+        when(boardDiscoveryService.run(eq(broken.id()), any(), anyMap(), any(), any(), anyInt(), anyLong()))
+                .thenAnswer(inv -> {
+                    offered.put("B Broken", inv.getArgument(5));
+                    throw new IllegalStateException("upstream outage");
+                });
+        boardFillingItsShare(full, 100, offered);
+
+        var summary = coordinator.executePlan(planId, profileId, true);
+
+        assertThat(offered).containsExactly(Map.entry("A Empty", 3), Map.entry("B Broken", 5), Map.entry("C Full", 9));
+        assertThat(summary.jobsIngested()).isEqualTo(9);
+        assertThat(summary.sourcesFailed()).isEqualTo(1);
+        assertThat(summary.errors()).anyMatch(e -> e.contains("B Broken") && e.contains("upstream outage"));
+    }
+
+    @Test
+    @DisplayName("A source refused before running (platform unavailable) is skipped with a note, not counted as a failure")
+    void aRefusedSourceIsSkippedNotFailed() {
+        BoardRow tsenta = new BoardRow(UUID.randomUUID(), "TSENTA", "A Tsenta");
+        BoardRow greenhouse = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "B Greenhouse");
+        when(repository.findByIdAndProfileId(planId, profileId))
+                .thenReturn(Optional.of(planWith(6, Map.of(), "TSENTA", "GREENHOUSE")));
+        sources(tsenta, greenhouse);
+        when(boardDiscoveryService.run(eq(tsenta.id()), any(), anyMap(), any(), any(), anyInt(), anyLong()))
+                .thenThrow(new BoardDiscoveryService.RunRefused("Tsenta discovery is blocked: listing pages removed", false));
+        Map<String, Integer> offered = new LinkedHashMap<>();
+        boardFillingItsShare(greenhouse, 100, offered);
+
+        var summary = coordinator.executePlan(planId, profileId, true);
+
+        assertThat(offered).containsExactly(Map.entry("B Greenhouse", 6));
+        assertThat(summary.status()).isEqualTo("SUCCESS");
+        assertThat(summary.sourcesFailed()).isZero();
+        assertThat(summary.sourcesQueried()).isEqualTo(1);
+        assertThat(summary.notes()).anyMatch(n -> n.contains("Skipped source A Tsenta") && n.contains("blocked"));
+    }
+
     @Test
     @DisplayName("executePlanWithReservedLease uses existing reserved owner token and skips claiming new lease")
     void executePlanWithReservedLease_usesReservedToken() {

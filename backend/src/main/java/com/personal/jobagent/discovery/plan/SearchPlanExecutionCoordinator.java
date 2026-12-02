@@ -447,6 +447,11 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
                 errors.add(err);
                 notes.add("Execution lease lost during provider ingestion for source " + source.displayName());
                 break;
+            } catch (BoardDiscoveryService.RunRefused refused) {
+                // Not run at all (its platform is unavailable or it was disabled meanwhile): not a provider failure.
+                // Its share of the budget stays in the pool for the sources after it.
+                sourcesQueried--;
+                notes.add("Skipped source " + source.displayName() + " (" + source.kind() + "): " + refused.getMessage());
             } catch (Exception e) {
                 sourcesFailed++;
                 String err = String.format("Source %s (%s) threw exception: %s",

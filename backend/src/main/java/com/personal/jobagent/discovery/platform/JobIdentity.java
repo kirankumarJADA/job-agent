@@ -78,6 +78,36 @@ public final class JobIdentity {
         }
     }
 
+    /**
+     * Brands of job boards, aggregators and professional networks whose pages are never an employer's own
+     * application destination, matched on any of their country domains and subdomains (e.g. {@code uk.whatjobs.com},
+     * {@code de.linkedin.com}). Used only to decide what an aggregator referral landed on; it does not change how
+     * stored URLs are ranked or how employer email domains are trusted.
+     */
+    private static final List<String> THIRD_PARTY_JOB_SITE_BRANDS = List.of(
+            "linkedin", "whatjobs", "glassdoor", "monster", "ziprecruiter", "simplyhired", "jooble", "careerjet",
+            "jobrapido", "stepstone", "totaljobs", "cv-library", "reed");
+    private static final Set<String> THIRD_PARTY_JOB_SITE_HOSTS = Set.of("lnkd.in", "talent.com", "ca.talent.com");
+
+    /** True for a URL on a job board, aggregator or professional network rather than an employer's own site. */
+    public static boolean isThirdPartyJobSite(String url) {
+        if (url == null) return false;
+        if (isJobBoardUrl(url)) return true;
+        try {
+            String host = URI.create(url.strip()).getHost();
+            if (host == null) return false;
+            String h = host.toLowerCase(Locale.ROOT);
+            if (h.startsWith("www.")) h = h.substring(4);
+            if (THIRD_PARTY_JOB_SITE_HOSTS.contains(h)) return true;
+            for (String brand : THIRD_PARTY_JOB_SITE_BRANDS) {
+                if (h.startsWith(brand + ".") || h.contains("." + brand + ".")) return true;
+            }
+            return false;
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     /** All identity keys for one ingested posting, strongest first, without duplicates. */
     public static List<Key> keys(UUID sourceId, String externalId, String sourceUrl, String applicationUrl,
                                  String employer, String requisitionId) {

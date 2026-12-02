@@ -1,6 +1,7 @@
 package com.personal.jobagent.discovery.platform;
 
 import org.junit.jupiter.api.Tag;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.condition.EnabledIfSystemProperty;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -53,7 +54,6 @@ class PlatformLiveIT {
             "PINPOINT, workwithus.pinpointhq.com",
             "RECRUITEE, vandebron",
             "TEAMTAILOR, career.teamtailor.com",
-            "TSENTA, jobs",
             "FREEHIRE, backend"
     })
     void liveBoardAnswersAndParses(String kind, String board) {
@@ -95,5 +95,27 @@ class PlatformLiveIT {
         }
         System.out.println("LIVE " + Map.of("kind", kind, "listed", listing.entries().size(), "complete", listing.complete(),
                 "requests", http.requestsMade(), "sampleTitle", job.title()));
+    }
+
+    /**
+     * Tsenta removed its public listing ({@code /jobs} answers 410 Gone since 2026-12-01), so it is not a registered
+     * adapter and is never counted as a passing board. This check proves the removal is still in place and that the
+     * adapter reports it as NOT_FOUND with no postings rather than inventing any. When it turns red, Tsenta has
+     * changed: re-validate {@code TsentaJobSource} and only then register it again.
+     */
+    @Test
+    void tsentaListingIsStillRemovedAndIsReportedAsUnavailable() {
+        var adapter = new com.personal.jobagent.discovery.platform.adapters.TsentaJobSource(3);
+        SafeHttpClient http = SafeHttpClient.live(SafeHttpClient.Settings.defaults()
+                .withMaxRequests(4).withMinInterval(1500).withTimeout(Duration.ofSeconds(25)));
+        BoardAdapter.ListingResult listing = adapter.list(adapter.parseIdentifier("jobs"),
+                new BoardAdapter.CrawlContext(http, 1, Instant.now(), null));
+
+        assertThat(listing.failure()).as("Tsenta listing outcome: " + listing.failureDetail()).isEqualTo(FailureCategory.NOT_FOUND);
+        assertThat(listing.failureDetail()).contains("410");
+        assertThat(listing.entries()).isEmpty();
+        assertThat(PlatformKind.TSENTA.readiness()).isEqualTo(PlatformKind.Readiness.BLOCKED);
+        System.out.println("LIVE UNAVAILABLE " + Map.of("kind", "TSENTA", "failure", listing.failure(),
+                "detail", listing.failureDetail()));
     }
 }

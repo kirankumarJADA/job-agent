@@ -93,7 +93,8 @@ class AdzunaLiveIngestionIT {
         for (Map<String, Object> row : rows) {
             assertThat(row.get("title")).as("title must be real, never fabricated").isNotNull();
             assertThat(row.get("application_url")).isNotNull();
-            assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("application_url")))).isFalse();
+            assertThat(JobIdentity.isThirdPartyJobSite(String.valueOf(row.get("application_url"))))
+                    .as("stored destination %s is another job board", row.get("application_url")).isFalse();
             assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("canonical_url")))).isTrue();
         }
 

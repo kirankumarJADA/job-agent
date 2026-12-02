@@ -147,6 +147,55 @@ class CrossSourceDiscoveryIT {
                 first.counts().get("skipped_no_employer_url"), repeat.counts().get("created"), employer.crossSource());
     }
 
+    /**
+     * V074 hides aggregator listings whose only URL was the aggregator's own page. Such a listing comes back, with its
+     * verified employer URL, only once a run proves the employer's vacancy; one that cannot be verified stays hidden
+     * and is never handed to MATCH.
+     */
+    @Test
+    void aListingHiddenByV074ReturnsOnlyOnceItsEmployerVacancyIsVerified() {
+        UUID adzuna = source("ADZUNA", "gb-" + unique());
+        String referral = "https://www.adzuna.co.uk/land/ad/" + unique() + "/";
+        String role = "https://boards.greenhouse.io/acme/jobs/" + unique();
+        // The state V074 leaves: ingested earlier, no application URL, hidden, aggregator URL kept as provenance.
+        UUID verifiable = ingest(adzuna, "verifiable", "Data Engineer", "Build pipelines.", null, referral + "verifiable").jobId();
+        UUID unverifiable = ingest(adzuna, "unverifiable", "QA Engineer", "Test things.", null, referral + "unverifiable").jobId();
+        jdbc.update("update jobs set application_url = null, deleted_at = now() - interval '1 day' where id in (?, ?)",
+                verifiable, unverifiable);
+        assertThat(handoff.findForDiscoveryMatch(verifiable)).isEmpty();
+
+        var replay = new FixtureHttp()
+                .on("GET", "/search/1?", FixtureHttp.json("""
+                    {"results":[
+                      {"id":"verifiable","title":"Data Engineer","company":{"display_name":"Acme Ltd"},"redirect_url":"%1$sverifiable"},
+                      {"id":"unverifiable","title":"QA Engineer","company":{"display_name":"Acme Ltd"},"redirect_url":"%1$sunverifiable"}]}
+                    """.formatted(referral)))
+                .on("GET", "/search/2?", FixtureHttp.json("{\"results\":[]}"))
+                .on("GET", referral + "verifiable", FixtureHttp.redirect(role))
+                .on("GET", role, FixtureHttp.html("<title>Acme Ltd careers</title><h1>Data Engineer</h1>"))
+                .on("GET", referral + "unverifiable", FixtureHttp.redirect("https://careers.acme.example/"))
+                .on("GET", "https://careers.acme.example/", FixtureHttp.html("<h1>Open positions</h1>"));
+        var registry = new PlatformRegistry(new com.personal.jobagent.discovery.GreenhouseProvider(),
+                new com.personal.jobagent.discovery.AshbyProvider(), 3, "fixture-id", "fixture-key");
+        var runner = new BoardDiscoveryService(jdbc, ingestion, registry, kind -> replay.client(), 2, 3, 1, 10);
+
+        var report = runner.run(adzuna, registry.adapter(PlatformKind.ADZUNA).orElseThrow(), "gb", null,
+                BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.counts()).containsEntry("resolved_employer_url", 1).containsEntry("skipped_no_employer_url", 1)
+                .containsEntry("created", 0);
+        assertThat(jdbc.queryForMap("select application_url, deleted_at from jobs where id = ?", verifiable))
+                .containsEntry("application_url", role).containsEntry("deleted_at", null);
+        assertThat(jdbc.queryForObject("select application_url from job_source_observations where job_id = ? and source_id = ?",
+                String.class, verifiable, adzuna)).isEqualTo(role);
+        assertThat(handoff.findForDiscoveryMatch(verifiable)).isPresent();
+        assertThat(jdbc.queryForMap("select application_url, deleted_at from jobs where id = ?", unverifiable))
+                .containsEntry("application_url", null).extractingByKey("deleted_at").isNotNull();
+        assertThat(handoff.findForDiscoveryMatch(unverifiable)).isEmpty();
+        assertThat(jdbc.queryForObject("select count(*) from jobs where source_id = ?", Integer.class, adzuna))
+                .as("re-ingestion revives the existing job, never a duplicate").isEqualTo(2);
+    }
+
     @Test
     void aggregatorExpiryOnlySoftDeletesJobsWhoseObservationsExpiredInThatSweep() {
         String n = unique();

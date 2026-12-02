@@ -11,7 +11,6 @@ import com.personal.jobagent.discovery.platform.adapters.MarkupAdapters;
 import com.personal.jobagent.discovery.platform.adapters.ProviderBackedAdapter;
 import com.personal.jobagent.discovery.platform.adapters.RipplingAdapter;
 import com.personal.jobagent.discovery.platform.adapters.SinglePayloadAdapters;
-import com.personal.jobagent.discovery.platform.adapters.TsentaJobSource;
 import com.personal.jobagent.discovery.platform.adapters.WorkdayAdapter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -78,7 +77,8 @@ public class PlatformRegistry {
         register(new SinglePayloadAdapters.Pinpoint());
         register(new SinglePayloadAdapters.Recruitee());
         register(new MarkupAdapters.Teamtailor());
-        register(new TsentaJobSource(tsentaMaxDetails));
+        // TsentaJobSource is not registered: Tsenta's listing answers 410 Gone (see PlatformKind.TSENTA).
+        // tsentaMaxDetails stays a constructor input so its configuration needs no change if it returns.
         register(new FreeHireAdapter());
         register(new ArbeitnowAdapter());
         register(new AdzunaAdapter(adzunaAppId, adzunaAppKey));
@@ -127,7 +127,8 @@ public class PlatformRegistry {
             PlatformKind.DAYFORCE, Pattern.compile("^jobs\\.dayforcehcm\\.com$"),
             PlatformKind.HIREOLOGY, Pattern.compile("^(careers\\.hireology\\.com|[a-z0-9-]+\\.hireology\\.careers)$"),
             PlatformKind.POLYMER, Pattern.compile("^jobs\\.polymer\\.co$"),
-            PlatformKind.SAP_SUCCESSFACTORS, Pattern.compile("^(career\\d*|[a-z0-9-]+)\\.(successfactors\\.(com|eu)|sapsf\\.(com|eu))$"));
+            PlatformKind.SAP_SUCCESSFACTORS, Pattern.compile("^(career\\d*|[a-z0-9-]+)\\.(successfactors\\.(com|eu)|sapsf\\.(com|eu))$"),
+            PlatformKind.TSENTA, Pattern.compile("^(www\\.)?tsenta\\.com$"));
 
     static Optional<PlatformKind> identifyUnsupported(URI url) {
         String host = url.getHost() == null ? "" : url.getHost().toLowerCase(Locale.ROOT);

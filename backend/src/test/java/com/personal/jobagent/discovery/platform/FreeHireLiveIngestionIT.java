@@ -85,6 +85,9 @@ class FreeHireLiveIngestionIT {
             assertThat(String.valueOf(row.get("title"))).isNotBlank();
             assertThat(row.get("application_url")).as("the employer's own URL must be preserved, not dropped").isNotNull();
             assertThat(String.valueOf(row.get("application_url"))).startsWith("https://");
+            // FreeHire referrals often land on LinkedIn or WhatJobs (seen live 2026-12-01): never stored as the destination.
+            assertThat(JobIdentity.isThirdPartyJobSite(String.valueOf(row.get("application_url"))))
+                    .as("stored destination %s is another job board", row.get("application_url")).isFalse();
             // description is never fabricated when absent, but /agent/jobs/search
             // always returns the full body, so real rows should carry real text.
             assertThat(String.valueOf(row.get("description_text"))).isNotBlank();

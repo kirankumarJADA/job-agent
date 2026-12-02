@@ -150,7 +150,8 @@ class PlatformCoverageAuditTest {
                 PlatformKind.DAYFORCE, "https://jobs.dayforcehcm.com/en-US/acme/CANDIDATEPORTAL",
                 PlatformKind.HIREOLOGY, "https://careers.hireology.com/acme",
                 PlatformKind.POLYMER, "https://jobs.polymer.co/outcome",
-                PlatformKind.SAP_SUCCESSFACTORS, "https://career4.successfactors.com/career?company=C0004326754P");
+                PlatformKind.SAP_SUCCESSFACTORS, "https://career4.successfactors.com/career?company=C0004326754P",
+                PlatformKind.TSENTA, "https://tsenta.com/jobs");
         for (PlatformKind kind : PlatformKind.values()) {
             if (kind.readiness() == PlatformKind.Readiness.LIVE_VALIDATED) continue;
             assertThat(samples).as(kind + " needs a recognition sample").containsKey(kind);
@@ -183,8 +184,9 @@ class PlatformCoverageAuditTest {
             "https://careers.phenom.com/us/en/search-results, PHENOM",
             "https://workwithus.pinpointhq.com/, PINPOINT",
             "https://vandebron.recruitee.com/, RECRUITEE",
-            "https://career.teamtailor.com/jobs, TEAMTAILOR",
-            "https://tsenta.com/jobs, TSENTA"
+            "https://career.teamtailor.com/jobs, TEAMTAILOR"
+            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable — covered by
+            // unverifiedAndBlockedPlatformsAreStillRecognisedSoImportsCanExplainWhy.
     })
     void everyLivePlatformIsRecognisedFromItsPublicUrl(String url, String kind) {
         var recognition = registry.recognize(URI.create(url));

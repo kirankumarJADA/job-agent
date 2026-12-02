@@ -161,4 +161,32 @@ class JobIdentityTest {
         assertThat(normA).contains("gh_jid=111");
         assertThat(normB).contains("gh_jid=222");
     }
+
+    @ParameterizedTest
+    @CsvSource({
+            "https://www.linkedin.com/jobs/view/4494893061/, true",
+            "https://de.linkedin.com/jobs/view/1, true",
+            "https://lnkd.in/abc, true",
+            "https://uk.whatjobs.com/pub_api__cpl__650685304__7082, true",
+            "https://www.glassdoor.co.uk/job-listing/x, true",
+            "https://www.reed.co.uk/jobs/x/1, true",
+            "https://www.arbeitnow.com/jobs/companies/acme/x, true",
+            "https://freehire.me/api/v1/go/x, true",
+            "https://boards.greenhouse.io/acme/jobs/1, false",
+            "https://careers.acme.example/openings/42, false",
+            "https://www.reedsmith.com/careers/1, false",
+            "https://www.monsterenergy.com/careers, false"
+    })
+    void recognisesThirdPartyJobSitesWithoutMistakingEmployersForThem(String url, boolean thirdParty) {
+        assertThat(JobIdentity.isThirdPartyJobSite(url)).as(url).isEqualTo(thirdParty);
+    }
+
+    @Test
+    void theNarrowerJobBoardRuleUsedForRankingAndTrackingIsUnchanged() {
+        // isThirdPartyJobSite is only for aggregator destination checks; ranking and employer-email trust keep using
+        // isJobBoardUrl, which still does not include LinkedIn or WhatJobs.
+        assertThat(JobIdentity.isJobBoardUrl("https://www.linkedin.com/jobs/view/1")).isFalse();
+        assertThat(JobIdentity.isJobBoardUrl("https://uk.whatjobs.com/x")).isFalse();
+        assertThat(JobIdentity.applicationUrlRank("https://www.linkedin.com/jobs/view/1")).isEqualTo(2);
+    }
 }

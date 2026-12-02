@@ -9,6 +9,9 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.net.URI;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -288,7 +291,8 @@ class BoardDiscoveryServiceTest {
 
     @Test
     void anAggregatorPostingWithoutAnEmployerUrlIsSkippedNotStoredWithAnAggregatorUrl() {
-        BoardAdapter tsenta = registry.adapter(PlatformKind.TSENTA).orElseThrow();
+        // Tsenta is no longer registered (its listing answers 410 Gone); the adapter's ingestion rules still hold.
+        BoardAdapter tsenta = new com.personal.jobagent.discovery.platform.adapters.TsentaJobSource(40);
         http.on("GET", "robots.txt", ok("text/plain", fixture("tsenta-robots.txt")))
                 .on("GET", "page=1", html(fixture("tsenta-list-page2.html")))
                 .on("GET", "page=2", html("<html><body><script>self.__next_f.push([1,\"x\"])</script></body></html>"))
@@ -338,6 +342,7 @@ class BoardDiscoveryServiceTest {
 
     @Test
     void arbeitnowOnlyHandsOffVerifiedEmployerDestinationsAndResumesAtTheDetailBudget() {
+        service.setRateLimiterSleeper(ms -> { }); // Arbeitnow checks are paced; this test need not wait for it
         BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
         http.sequence("GET", "api/job-board-api",
                 json(fixture("arbeitnow-page1.json")),
@@ -367,6 +372,129 @@ class BoardDiscoveryServiceTest {
         assertThat(report.counts()).containsEntry("closed", 1);
         verify(ingestion, never()).ingestJob(any());
         verify(db).update(contains("source_status = 'CLOSED'"), eq(SOURCE), eq("gone"));
+    }
+
+    /**
+     * One employer refusing Robin's request (HTTP 403 on its own careers site) must not stop the run from
+     * verifying the next aggregator listing. Before the fix the refusal ended every remaining detail check.
+     */
+    @Test
+    void oneEmployerSiteRefusingTheCheckDoesNotStopTheNextListingsVerification() {
+        service.setRateLimiterSleeper(ms -> { }); // Arbeitnow checks are paced; this test need not wait for it
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                        json(fixture("arbeitnow-page1.json")),
+                        json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding",
+                        html("<a data-apply-button href='https://careers.doctolib.example/jobs/1'>Apply</a>"))
+                .on("GET", "careers.doctolib.example/jobs/1", status(403))
+                .on("GET", "trusted-shops-se-de/remote-cloud-engineer",
+                        html("<a data-apply-button href='https://boards.greenhouse.io/trustedshops/jobs/9'>Apply</a>"))
+                .on("GET", "boards.greenhouse.io/trustedshops/jobs/9",
+                        html("<title>Trusted Shops SE (DE)</title><h1>Cloud Engineer (f/m/d)</h1>"));
+
+        var report = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.counts()).containsEntry("destination_unreachable", 1)
+                .containsEntry("resolved_employer_url", 1).containsEntry("detail_failures", 0);
+        var captor = ArgumentCaptor.forClass(JobDiscoveryService.IngestJobCommand.class);
+        verify(ingestion).ingestJob(captor.capture());
+        assertThat(captor.getValue().applicationUrl()).isEqualTo("https://boards.greenhouse.io/trustedshops/jobs/9");
+        assertThat(captor.getValue().canonicalUrl()).contains("arbeitnow.com/jobs/companies/trusted-shops-se-de/");
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("agency-morgentau"));
+    }
+
+    private long requestsTo(String host) {
+        return http.requests.stream().filter(r -> host.equals(r.uri().getHost())).count();
+    }
+
+    /**
+     * Arbeitnow refuses the whole site with HTTP 429 once a client goes too fast (live 2026-12-01). A check its
+     * allowance cannot take before the run's deadline is deferred to the next run, never sent and never a timeout.
+     */
+    @Test
+    void aCheckTheSitesAllowanceCannotTakeBeforeTheDeadlineIsDeferredNotSent() {
+        service.setRateLimiterSleeper(ms -> { });
+        service.getRateLimiter().configureWindow("arbeitnow.com", 4, Duration.ofMinutes(1));
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                        json(fixture("arbeitnow-page1.json")),
+                        json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding",
+                        html("<a data-apply-button href='https://careers.doctolib.example/jobs/1'>Apply</a>"))
+                .on("GET", "careers.doctolib.example/jobs/1", status(403));
+
+        var report = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 30_000L);
+
+        assertThat(report.ok()).as(report.failureCategory() + " " + report.failureDetail()).isTrue();
+        assertThat(report.counts()).containsEntry("listed", 3).containsEntry("destination_unreachable", 1)
+                .containsEntry("deferred", 2).containsEntry("deferred_site_limit", 2)
+                .containsEntry("detail_failures", 0)
+                .as("the next run starts at the first listing left unchecked").containsEntry("scan_offset", 1);
+        assertThat(requestsTo("www.arbeitnow.com")).as("two listing pages and one job page").isEqualTo(3);
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("trusted-shops"));
+        verify(ingestion, never()).ingestJob(any());
+    }
+
+    /** The live failure, replayed: the run right after one that used Arbeitnow's allowance waits instead of being refused. */
+    @Test
+    void theRunAfterOneThatUsedTheSitesAllowanceWaitsForItInsteadOfBeingRefused() {
+        AtomicLong clock = new AtomicLong();
+        List<Integer> requestsSentWhenWaiting = new ArrayList<>();
+        List<Long> waits = new ArrayList<>();
+        service.configureDomainRateLimit("arbeitnow.com", 100.0, 100); // isolate the allowance from the check pace
+        service.getRateLimiter().configureWindow("arbeitnow.com", 2, Duration.ofMinutes(1), clock::get);
+        service.setRateLimiterSleeper(ms -> {
+            waits.add(ms);
+            requestsSentWhenWaiting.add(http.requests.size());
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(ms));
+        });
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")),
+                json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")));
+
+        var first = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 65_000L);
+        var second = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 65_000L);
+
+        assertThat(first.ok()).isTrue();
+        assertThat(first.counts()).containsEntry("deferred_site_limit", 3);
+        assertThat(second.ok()).as(second.failureCategory() + " " + second.failureDetail()).isTrue();
+        assertThat(waits).singleElement().satisfies(ms -> assertThat(ms).isGreaterThanOrEqualTo(60_000L));
+        assertThat(requestsSentWhenWaiting).as("the second listing waited before its first request was sent")
+                .containsExactly(2);
+        assertThat(requestsTo("www.arbeitnow.com")).isEqualTo(4);
+    }
+
+    /**
+     * Each Arbeitnow check waits for its token (one every 2.5 s). When the next one could not finish before the
+     * run's deadline, the rest are deferred and the run still succeeds, so a search plan keeps what it found.
+     */
+    @Test
+    void arbeitnowChecksArePacedAndThoseThatCannotFinishInTimeAreDeferredNotTimedOut() {
+        List<Long> waits = new ArrayList<>();
+        BoardDiscoveryService paced = new BoardDiscoveryService(db, ingestion, registry, kind -> http.client(), 50, 5, 3, 10);
+        paced.setRateLimiterSleeper(waits::add);
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api", json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding", html("<p>Apply on our partner site</p>"))
+                .on("GET", "trusted-shops-se-de/remote-cloud-engineer", html("<p>Apply on our partner site</p>"));
+
+        // 8 s run: a check may start only while it can finish 2 s (a quarter of the run) before the deadline.
+        var report = paced.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 8_000L);
+
+        assertThat(report.ok()).as(report.failureCategory() + " " + report.failureDetail()).isTrue();
+        assertThat(waits).hasSize(2);
+        assertThat(waits.get(0)).as("first check waits for its token").isBetween(2_000L, 2_500L);
+        assertThat(waits.get(1)).as("second check waits one more interval").isBetween(4_500L, 5_000L);
+        assertThat(report.counts()).containsEntry("skipped_no_employer_url", 2).containsEntry("deferred", 1)
+                .containsEntry("deferred_site_limit", 1).containsEntry("detail_failures", 0)
+                .containsEntry("scan_offset", 2);
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("agency-morgentau"));
     }
 
     @Test

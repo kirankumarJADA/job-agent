@@ -1,9 +1,13 @@
 package com.personal.jobagent.discovery.platform;
 
+import java.net.URI;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.Locale;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 /**
  * Proactive, adaptive per-domain token bucket rate limiter for ATS domains.
@@ -227,8 +231,123 @@ public class DomainRateLimiter {
         }
     }
 
+    /**
+     * A site's own request allowance, shared by every run in this process: at most {@code maxRequests} requests in
+     * any {@code window}. The token buckets above take one token per listing or detail check; this counts every
+     * request actually sent to the site, including listing pages, redirect hops and retries.
+     */
+    public static final class RequestWindow {
+        private final String domain;
+        private final int maxRequests;
+        private final long windowNanos;
+        private final LongSupplier clock;
+        private final ArrayDeque<Long> sent = new ArrayDeque<>();
+
+        RequestWindow(String domain, int maxRequests, Duration window, LongSupplier clock) {
+            if (maxRequests <= 0 || window.isZero() || window.isNegative()) {
+                throw new IllegalArgumentException("a request window needs a positive allowance and duration");
+            }
+            this.domain = domain;
+            this.maxRequests = maxRequests;
+            this.windowNanos = window.toNanos();
+            this.clock = clock;
+        }
+
+        /** Takes a slot and returns 0; when every slot is taken, returns the nanoseconds until the oldest frees. */
+        synchronized long reserve() {
+            long now = clock.getAsLong();
+            expire(now);
+            if (sent.size() < maxRequests) {
+                sent.addLast(now);
+                return 0L;
+            }
+            return Math.max(1L, sent.peekFirst() + windowNanos - now);
+        }
+
+        /** Requests the site would still accept from this process right now. */
+        public synchronized int available() {
+            expire(clock.getAsLong());
+            return maxRequests - sent.size();
+        }
+
+        /** Nanoseconds until {@code requests} slots are free at once (0 if they are free now). */
+        synchronized long nanosUntil(int requests) {
+            long now = clock.getAsLong();
+            expire(now);
+            int free = maxRequests - sent.size();
+            if (free >= requests) return 0L;
+            if (requests > maxRequests) return Long.MAX_VALUE;
+            java.util.Iterator<Long> oldest = sent.iterator();
+            long freedAt = 0L;
+            for (int k = 0; k < requests - free; k++) freedAt = oldest.next();
+            return Math.max(1L, freedAt + windowNanos - now);
+        }
+
+        private void expire(long now) {
+            while (!sent.isEmpty() && now - sent.peekFirst() >= windowNanos) sent.pollFirst();
+        }
+
+        public String domain() {
+            return domain;
+        }
+
+        public int maxRequests() {
+            return maxRequests;
+        }
+
+        private String describe() {
+            return domain + " allows " + maxRequests + " requests per " + TimeUnit.NANOSECONDS.toSeconds(windowNanos) + "s";
+        }
+    }
+
+    /**
+     * Keeps one run's requests inside each site's allowance by waiting for a free slot. While the run lists, a wait
+     * may last until the run's deadline. After {@link #checkingUntil(long)}, a wait must end before the given time,
+     * which leaves room to finish the check; otherwise the request is refused and the listings still unchecked wait
+     * for the next run instead of turning this run into a timeout.
+     */
+    public final class SiteAllowanceGate implements SafeHttpClient.RequestGate {
+        private volatile boolean checking;
+        private volatile long checkLatestNanos = Long.MAX_VALUE;
+
+        public void checkingUntil(long latestNanos) {
+            checkLatestNanos = latestNanos;
+            checking = true;
+        }
+
+        @Override
+        public void admit(URI uri, Long deadlineNanos) {
+            RequestWindow window = windows.get(canonicalDomain(uri.getHost()));
+            if (window == null) return;
+            // Each wait ends when the oldest request leaves the window; only other runs taking slots can repeat it.
+            for (int attempt = 0; attempt <= window.maxRequests; attempt++) {
+                long waitNanos = window.reserve();
+                if (waitNanos == 0) return;
+                long waitMs = TimeUnit.NANOSECONDS.toMillis(waitNanos) + 1;
+                if (checking && !endsBefore(waitNanos, checkLatestNanos)) {
+                    throw new SafeHttpClient.FetchException(FailureCategory.BUDGET_EXHAUSTED,
+                            window.describe() + "; no slot frees in time for this run, the rest wait for the next run", 0);
+                }
+                if (!checking && deadlineNanos != null && !endsBefore(waitNanos, deadlineNanos)) {
+                    throw new SafeHttpClient.FetchException(FailureCategory.TIMEOUT,
+                            window.describe() + "; waiting " + waitMs + "ms for a free slot exceeds the deadline", 0);
+                }
+                try {
+                    sleeper.sleep(waitMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new SafeHttpClient.FetchException(FailureCategory.TIMEOUT,
+                            "Interrupted while waiting for " + window.domain + "'s request allowance", 0);
+                }
+            }
+            throw new SafeHttpClient.FetchException(FailureCategory.TIMEOUT,
+                    window.describe() + " and other runs kept every slot in use", 0);
+        }
+    }
+
     private final ConcurrentHashMap<String, RateLimitConfig> domainConfigs = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, TokenBucket> buckets = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, RequestWindow> windows = new ConcurrentHashMap<>();
     private volatile RateLimitConfig defaultConfig;
     private volatile SafeHttpClient.Sleeper sleeper;
 
@@ -251,8 +370,49 @@ public class DomainRateLimiter {
         configureDomain("gem.com", 5.0, 10);
         configureDomain("tsenta.com", 1.5, 3);
         configureDomain("adzuna.com", 10.0, 20);
-        configureDomain("arbeitnow.com", 5.0, 10);
         configureDomain("freehire.me", 5.0, 10);
+
+        // Arbeitnow sits behind Cloudflare, which refuses the whole site with HTTP 429 once a client goes too fast;
+        // its API advertises X-RateLimit-Limit: 50. On 2026-12-01, runs checking listings at about 3 requests a
+        // second were refused after 40 to 80 requests, and so was the next run's listing. Each check (the job page
+        // and its apply redirect) now waits for a token: one every 2.5 s, about 36 requests a minute. The window
+        // also counts listing pages and keeps every run in this process together under the advertised 50.
+        configureDomain("arbeitnow.com", 0.4, 1);
+        configureWindow("arbeitnow.com", 45, Duration.ofMinutes(1));
+    }
+
+    /** True when a wait of {@code waitNanos} starting now ends before {@code latestNanos} (Long.MAX_VALUE: no limit). */
+    private static boolean endsBefore(long waitNanos, long latestNanos) {
+        return latestNanos == Long.MAX_VALUE || latestNanos - System.nanoTime() > waitNanos;
+    }
+
+    /** Whether the site can take {@code requests} more before {@code latestNanos}; always for a site without one. */
+    public boolean siteCanTake(String domainOrHost, int requests, long latestNanos) {
+        RequestWindow window = windows.get(canonicalDomain(domainOrHost));
+        return window == null || endsBefore(window.nanosUntil(requests), latestNanos);
+    }
+
+    public void configureWindow(String domainOrHost, int maxRequests, Duration window) {
+        configureWindow(domainOrHost, maxRequests, window, System::nanoTime);
+    }
+
+    void configureWindow(String domainOrHost, int maxRequests, Duration window, LongSupplier clock) {
+        String canonical = canonicalDomain(domainOrHost);
+        windows.put(canonical, new RequestWindow(canonical, maxRequests, window, clock));
+    }
+
+    public Optional<RequestWindow> window(String domainOrHost) {
+        return Optional.ofNullable(windows.get(canonicalDomain(domainOrHost)));
+    }
+
+    /** Requests the site would still accept right now; unlimited for a site without a known allowance. */
+    public int spareRequests(String domainOrHost) {
+        return window(domainOrHost).map(RequestWindow::available).orElse(Integer.MAX_VALUE);
+    }
+
+    /** A fresh gate for one run; see {@link SiteAllowanceGate}. */
+    public SiteAllowanceGate siteAllowanceGate() {
+        return new SiteAllowanceGate();
     }
 
     public void configureDomain(String domainOrHost, double requestsPerSec, int burstCapacity) {
