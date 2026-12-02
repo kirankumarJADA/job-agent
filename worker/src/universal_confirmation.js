@@ -43,6 +43,9 @@ const GENUINE_CONFIRMATION_TEXT_RE =
 const NEGATIVE_OUTCOME_RE =
   /\b(?:not\s+(?:been\s+)?submitted|unable\s+to\s+submit|could\s+not\s+(?:be\s+)?submitted|failed\s+to\s+submit|submission\s+failed|error\s+submitting|validation\s+error|please\s+(?:fix|correct|complete|try\s+again)|something\s+went\s+wrong|unable\s+to\s+process|did\s+not\s+go\s+through)\b/i;
 const CONFIRMATION_PATH_RE = /\/(confirmation|submitted|thank-you|thanks|receipt)\b/i;
+// After Submit, how long to keep reading a page that has not shown its outcome yet, and how often.
+const SUBMIT_SETTLE_TIMEOUT_MS = 8000;
+const SUBMIT_SETTLE_POLL_MS = 150;
 const CONFIRMATION_ID_RE = /\b(?:EMP|APP|REF|CONF)-[A-Z0-9-]{4,32}\b/gi;
 
 function isAnalyticsUrl(rawUrl) {
@@ -473,6 +476,18 @@ export async function attachedArtifactsInForm(page, pkg) {
 }
 
 /**
+ * Whether the page has shown how the submission went: a confirmation, validation errors, a refused response,
+ * or no submit control any more (it moved on). A form still on screen with none of these has not answered yet.
+ */
+async function submissionOutcomeShown(page, capturedResponses) {
+  if ((await page.locator('[data-confirmation], .confirmation, #confirmation').count().catch(() => 0)) > 0) return true;
+  if (capturedResponses.some((r) => r.bodyRejected || r.status >= 400)) return true;
+  const state = await inspectLiveFormDom(page).catch(() => null);
+  if (!state) return false;
+  return !state.submitButton || (state.validationErrors ?? []).length > 0;
+}
+
+/**
  * Attaches network response listener before clicking the final Submit button
  * and inspects DOM + responses immediately afterwards.
  */
@@ -578,6 +593,13 @@ export async function executeAndVerifyUniversalSubmit({
     await retryFn(() => submitLoc.first().click());
     await page.waitForLoadState('domcontentloaded').catch(() => {});
     await page.waitForTimeout(400);
+    // A single-page form can show its outcome later than that (a slow response, a route rendered on a later
+    // task). Until the page shows one, keep reading it, within a bounded time, before classifying. Nothing is
+    // clicked again.
+    const settleDeadline = Date.now() + SUBMIT_SETTLE_TIMEOUT_MS;
+    while (Date.now() < settleDeadline && !(await submissionOutcomeShown(page, capturedResponses))) {
+      await page.waitForTimeout(SUBMIT_SETTLE_POLL_MS);
+    }
 
     const inspected = await inspectLiveFormDom(page);
     let bodyText = await page.locator('body').innerText().catch(() => '');
