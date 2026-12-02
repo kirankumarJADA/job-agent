@@ -38,6 +38,15 @@ class EmployerDestinationTest {
     }
 
     @Test
+    void aCustomDomainUsingAVendorPathStillNeedsEmployerDomainEvidence() {
+        String other = "https://listings.example/jobs/Careers/1234567890123";
+        var replay = new FixtureHttp().on("GET", REFERRAL, redirect(other))
+                .on("GET", other, html(page("Acme", "Engineer", "2027-01-01")));
+        assertThat(EmployerDestination.check(PlatformKind.ADZUNA, JOB, replay.context()).outcome())
+                .isEqualTo(EmployerDestination.Outcome.UNVERIFIED);
+    }
+
+    @Test
     void distinguishesExpiryRemovalAndTransientFailure() {
         for (var response : java.util.List.of(status(410), html(page("Acme", "Engineer", "2024-01-01")))) {
             FixtureHttp replay = new FixtureHttp().on("GET", REFERRAL, redirect(EMPLOYER)).on("GET", EMPLOYER, response);

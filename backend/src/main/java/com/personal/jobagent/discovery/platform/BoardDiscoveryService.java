@@ -580,6 +580,7 @@ public class BoardDiscoveryService {
         // Removal requires a complete, non-failed listing that was NOT truncated and actually returned entries.
         boolean isDeadlineExceeded = System.nanoTime() >= deadlineNanos;
         if (!truncatedByBudget && !truncatedByTimeout && !isDeadlineExceeded
+                && Integer.valueOf(0).equals(counts.get("deferred")) && Integer.valueOf(0).equals(counts.get("detail_failures"))
                 && listing.complete() && listing.failure() == null && !listing.entries().isEmpty()) {
             counts.put("removed", markUnlisted(sourceId, runStart, authoritative, searchPlanId, executionOwnerToken));
         } else if (truncatedByBudget || truncatedByTimeout || isDeadlineExceeded) {
@@ -655,6 +656,7 @@ public class BoardDiscoveryService {
         for (Map<String, Object> r : db.queryForList("""
                 select external_job_id from job_source_observations
                 where source_id = ? and source_status = 'SEEN'
+                  and last_detail_at > now() - interval '1 day'
                 """, sourceId)) {
             Object id = r.get("external_job_id");
             if (id != null) known.add(String.valueOf(id));
@@ -680,7 +682,7 @@ public class BoardDiscoveryService {
             db.update("update job_source_observations set last_seen_at = now() where source_id = ? and external_job_id = ?",
                     sourceId, externalId);
             db.update("""
-                    update jobs set last_seen_at = now(),
+                    update jobs set last_seen_at = now(), status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end,
                         deleted_at = case
                             when ? then null
                             when exists (

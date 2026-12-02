@@ -102,6 +102,38 @@ class CrossSourceDiscoveryIT {
     }
 
     @Test
+    void anAggregatorOutageCannotTurnOldEvidenceIntoRemoval() {
+        String id = unique();
+        UUID job = ingest(aggregator, id, "Engineer", "Description", null, "https://tsenta.com/jobs/" + id).jobId();
+        jdbc.update("update job_source_observations set last_seen_at=now()-interval '8 days' where job_id=?", job);
+        jdbc.update("update job_sources set failure_streak=1 where id=?", aggregator);
+        ingestion.scheduledDiscoveryMaintenance();
+        assertThat(jdbc.queryForObject("select source_status from job_source_observations where job_id=?", String.class, job))
+                .isEqualTo("SEEN");
+        assertThat(jdbc.queryForObject("select deleted_at is null from jobs where id=?", Boolean.class, job)).isTrue();
+    }
+
+    @Test
+    void rediscoveryRestoresArchivedVacanciesAndRefreshesEligibilityEvenWhenTextIsUnchanged() {
+        String id = unique();
+        String url = "https://boards.greenhouse.io/acme/jobs/" + id;
+        var first = ingest(ats, id, "Engineer", "Same description", url, url);
+        jdbc.update("update jobs set status='ARCHIVED',last_seen_at=now()-interval '31 days' where id=?", first.jobId());
+        String revisedUrl = url + "?locale=en";
+        var revised = ingestion.ingestJob(new JobDiscoveryService.IngestJobCommand(ats, id, null, "Acme Ltd",
+                "Engineer", "Paris", "Paris", "FR", "HYBRID", null, null, 62000, 69000, "EUR",
+                "Same description", List.of(), revisedUrl, url));
+        assertThat(revised.jobId()).isEqualTo(first.jobId());
+        assertThat(revised.action()).isEqualTo("UPDATED");
+        var job = handoff.findForDiscoveryMatch(first.jobId()).orElseThrow();
+        assertThat(job.status()).isEqualTo("DISCOVERED");
+        assertThat(job.salaryMax()).isEqualByComparingTo("69000");
+        assertThat(job.salaryCurrency()).isEqualTo("EUR");
+        assertThat(job.remoteType()).isEqualTo("HYBRID");
+        assertThat(job.applicationUrl()).isEqualTo(revisedUrl);
+    }
+
+    @Test
     void discoveryQualityReplayMeasuresDestinationsDuplicatesCoverageAndFreshness() {
         // Fixed fixture outcomes: one open vacancy, one expired redirect, one generic landing page.
         // Unique source ids isolate this dataset from other integration tests sharing the database.
@@ -381,6 +413,24 @@ class CrossSourceDiscoveryIT {
     private Object deletedAt(UUID gemSource, String externalId) {
         return jdbc.queryForObject("select deleted_at from jobs where source_id = ? and external_id = ?",
                 Object.class, gemSource, externalId);
+    }
+
+    @Test
+    void staleDetailsAreRetriedAndDetailFailureCannotRemoveTheListedVacancy() {
+        String board = "xs" + unique();
+        UUID source = source("GEM", board);
+        var adapter = new Scripted();
+        var full = posting(board, "1");
+        adapter.listing = BoardAdapter.ListingResult.complete(List.of(full), 1, null);
+        boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        adapter.listing = BoardAdapter.ListingResult.complete(List.of(BoardAdapter.ListingEntry.partial(
+                full.externalId(), full.jobUrl(), full.title(), Map.of())), 1, null);
+        var recent = boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        assertThat(recent.counts()).containsEntry("unchanged", 1);
+        jdbc.update("update job_source_observations set last_detail_at=now()-interval '2 days' where source_id=?", source);
+        var unavailable = boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        assertThat(unavailable.counts()).containsEntry("detail_failures", 1).containsEntry("removed", 0);
+        assertThat(deletedAt(source, "1")).isNull();
     }
 
     @Test

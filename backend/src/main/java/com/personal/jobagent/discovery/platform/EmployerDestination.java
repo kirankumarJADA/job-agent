@@ -1,6 +1,7 @@
 package com.personal.jobagent.discovery.platform;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.personal.jobagent.discovery.platform.adapters.SinglePayloadAdapters;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 
@@ -66,6 +67,10 @@ final class EmployerDestination {
             if (JobIdentity.isThirdPartyJobSite(destination)) return new Result(result.build(), Outcome.THIRD_PARTY_JOB_SITE);
             if (page.uri().getPath().matches("/?")) return new Result(result.build(), Outcome.UNVERIFIED);
 
+            String atsKey = JobIdentity.atsKey(destination);
+            // Zoho's identity also spans custom employer domains. Its path alone cannot establish who hosts a page.
+            boolean providerHosted = atsKey != null && (!atsKey.startsWith("zoho_recruit:")
+                    || SinglePayloadAdapters.ZohoRecruit.isProviderHost(page.uri()));
             List<JsonNode> postings = Parsing.jsonLdJobPostings(doc);
             String employer = JobIdentity.employerKey(listing.employerName());
             if (employer == null) return new Result(result.build(), Outcome.UNVERIFIED);
@@ -79,10 +84,10 @@ final class EmployerDestination {
                 if (posting.hasNonNull("validThrough") && Normalize.parseInstant(Parsing.text(posting, "validThrough")) == null) {
                     return new Result(result.build(), Outcome.UNVERIFIED);
                 }
-                if (JobIdentity.atsKey(destination) != null || isEmployerHost(page.uri(), posting)) {
+                if (providerHosted || isEmployerHost(page.uri(), posting)) {
                     return new Result(result.applicationUrl(destination).build(), Outcome.RESOLVED);
                 }
-            } else if (postings.isEmpty() && JobIdentity.atsKey(destination) != null) {
+            } else if (postings.isEmpty() && providerHosted) {
                 // Some ATS pages omit JSON-LD. Require both the vacancy heading and employer on that page.
                 boolean matchingHeading = doc.select("h1").stream().anyMatch(h -> sameTitle(listing.title(), h.text()));
                 String pageText = (doc.title() + " " + doc.text()).toLowerCase(Locale.ROOT);

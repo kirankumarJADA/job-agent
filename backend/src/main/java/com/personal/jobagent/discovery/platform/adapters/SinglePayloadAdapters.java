@@ -300,6 +300,10 @@ public final class SinglePayloadAdapters {
         private static final java.util.regex.Pattern HOST =
                 java.util.regex.Pattern.compile("^[a-z0-9-]{1,63}\\.zohorecruit\\.(com|in|eu|com\\.au|jp|com\\.cn|ca|sa|uk)$");
 
+        public static boolean isProviderHost(URI uri) {
+            return HOST.matcher(Parsing.host(uri)).matches();
+        }
+
         @Override public PlatformKind kind() { return PlatformKind.ZOHO_RECRUIT; }
 
         @Override

@@ -289,7 +289,7 @@ class SearchPlanExecutionCoordinatorTest {
         );
 
         // Two equally weighted sources share the initial five slots.
-        when(boardDiscoveryService.run(eq(sourceId1), any(), anyMap(), any(), any(), eq(3), anyLong())).thenReturn(report1);
+        when(boardDiscoveryService.run(eq(sourceId1), any(), anyMap(), any(), any(), anyInt(), anyLong())).thenReturn(report1);
         // Source 1 produced 2 new results (10 TOUCHED did not count); remaining budget passed to source 2 is 3
         when(boardDiscoveryService.run(eq(sourceId2), any(), anyMap(), any(), any(), eq(3), anyLong())).thenReturn(report2);
 
@@ -333,7 +333,7 @@ class SearchPlanExecutionCoordinatorTest {
 
     @Test
     @DisplayName("Equally weighted sources share the budget; the alphabetically first source no longer takes it all")
-    void equallyWeightedSourcesShareTheBudgetDeterministically() {
+    void equallyWeightedSourcesShareTheBudget() {
         BoardRow arbeitnow = new BoardRow(UUID.randomUUID(), "ARBEITNOW", "Arbeitnow");
         BoardRow freehire = new BoardRow(UUID.randomUUID(), "FREEHIRE", "FreeHire Backend");
         BoardRow greenhouse = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "Greenhouse Stripe");
@@ -346,10 +346,39 @@ class SearchPlanExecutionCoordinatorTest {
         var summary = coordinator.executePlan(planId, profileId, true);
 
         // Before the fix the first board alphabetically was offered all 10 and the others nothing.
-        assertThat(offered).containsExactly(Map.entry("Arbeitnow", 4), Map.entry("FreeHire Backend", 3),
-                Map.entry("Greenhouse Stripe", 3));
+        assertThat(offered).containsOnlyKeys("Arbeitnow", "FreeHire Backend", "Greenhouse Stripe");
+        assertThat(offered.values()).containsExactlyInAnyOrder(4, 3, 3);
         assertThat(summary.jobsIngested()).isEqualTo(10);
         assertThat(summary.status()).isEqualTo("SUCCESS");
+    }
+
+    @Test
+    void aSingleSlotHasTheExactWeightedProbabilityAcrossRoundingOffsets() {
+        // Enumerate every possible first draw for weights 1 and 3.
+        int selected = 0;
+        Set<Long> offsets = new HashSet<>();
+        for (long seed = 0; offsets.size() < 4; seed++) {
+            if (offsets.add(new SplittableRandom(seed).nextLong(4))) {
+                selected += SearchPlanExecutionCoordinator.weightedShare(1, 1, 4, new SplittableRandom(seed));
+            }
+        }
+        assertThat(selected).isOne();
+    }
+
+    @Test
+    void trailingEmptyBoardReturnsUnusedCapacityToEarlierProductiveBoard() {
+        BoardRow full = new BoardRow(UUID.randomUUID(), "GREENHOUSE", "A Full");
+        BoardRow empty = new BoardRow(UUID.randomUUID(), "ADZUNA", "Z Empty");
+        when(repository.findByIdAndProfileId(planId, profileId))
+                .thenReturn(Optional.of(planWith(6, Map.of(), "GREENHOUSE", "ADZUNA")));
+        sources(full, empty);
+        Map<String, Integer> offered = new LinkedHashMap<>();
+        boardFillingItsShare(full, 100, offered);
+        boardFillingItsShare(empty, 0, offered);
+        var result = coordinator.executePlan(planId, profileId, true);
+        assertThat(result.jobsIngested()).isEqualTo(6);
+        assertThat(result.sourcesQueried()).isEqualTo(2);
+        assertThat(result.sourcesSucceeded()).isEqualTo(2);
     }
 
     @Test
@@ -391,7 +420,8 @@ class SearchPlanExecutionCoordinatorTest {
 
         var summary = coordinator.executePlan(planId, profileId, true);
 
-        assertThat(offered).containsExactly(Map.entry("A Empty", 3), Map.entry("B Broken", 5), Map.entry("C Full", 9));
+        assertThat(offered).containsEntry("A Empty", 3).containsEntry("C Full", 9);
+        assertThat(offered.get("B Broken")).isBetween(4, 5);
         assertThat(summary.jobsIngested()).isEqualTo(9);
         assertThat(summary.sourcesFailed()).isEqualTo(1);
         assertThat(summary.errors()).anyMatch(e -> e.contains("B Broken") && e.contains("upstream outage"));
