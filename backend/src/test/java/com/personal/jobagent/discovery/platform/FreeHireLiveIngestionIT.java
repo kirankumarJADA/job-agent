@@ -64,6 +64,8 @@ class FreeHireLiveIngestionIT {
         assertThat(sourceId).as("V044 seed row for FREEHIRE/backend must exist").isNotNull();
 
         BoardDiscoveryService.SourceRunReport first = boards.run(sourceId, BoardDiscoveryService.Mode.MANUAL);
+        // Printed before any assertion so a failing run still shows where the page's records went.
+        System.out.println("LIVE FreeHire first run " + first.counts());
 
         assertThat(first.ok()).as("first live run failed: " + first.failureCategory() + " " + first.failureDetail()).isTrue();
         assertThat(first.complete()).as("FreeHire listings must never be reported complete").isFalse();

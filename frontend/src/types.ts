@@ -851,8 +851,14 @@ export interface PlatformCoverage {
   adapter: boolean;
   status: 'SUPPORTED' | 'NEEDS_BOARD_CONFIGURATION' | 'TEMPORARILY_UNAVAILABLE' | 'BLOCKED' | 'UNVERIFIED';
   configuration: string;
+  /** Installation settings the platform needs (such as API keys) are present. */
+  settings_configured: boolean;
   configured_sources: number;
   enabled_sources: number;
+  /** Enabled sources that have run at least once. */
+  attempted_sources: number;
+  /** Enabled sources that have succeeded and are not failing now. */
+  successful_sources: number;
   failing_sources: number;
   last_success_at: string | null;
 }

@@ -620,15 +620,31 @@ class CrossSourceDiscoveryIT {
         jdbc.update("update job_sources set enabled = false where kind = 'ADZUNA'");
         UUID country = source("ADZUNA", "coverage-" + unique());
         PlatformCoverageService coverage = new PlatformCoverageService(jdbc, new PlatformRegistry(40, "fixture-id", "fixture-key"));
-        java.util.function.Supplier<Object> status = () -> coverage.coverage().stream()
-                .filter(row -> "ADZUNA".equals(row.get("kind"))).findFirst().orElseThrow().get("status");
-        assertThat(status.get()).isEqualTo("UNVERIFIED");
-        jdbc.update("update job_sources set last_success_at = now() where id = ?", country);
-        assertThat(status.get()).isEqualTo("SUPPORTED");
+        java.util.function.Supplier<Map<String, Object>> row = () -> coverage.coverage().stream()
+                .filter(r -> "ADZUNA".equals(r.get("kind"))).findFirst().orElseThrow();
+
+        // Keys present and a board enabled, but never run: not SUPPORTED, and the row says why.
+        assertThat(row.get()).containsEntry("status", "UNVERIFIED").containsEntry("settings_configured", true)
+                .containsEntry("enabled_sources", 1L).containsEntry("attempted_sources", 0L)
+                .containsEntry("successful_sources", 0L).containsEntry("failing_sources", 0L);
+        // Attempted and failed: still nothing proven.
+        jdbc.update("update job_sources set last_run_at = now(), failure_streak = 1 where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "TEMPORARILY_UNAVAILABLE").containsEntry("attempted_sources", 1L)
+                .containsEntry("successful_sources", 0L).containsEntry("failing_sources", 1L);
+        // A successful, currently healthy run is the only thing that makes it SUPPORTED.
+        jdbc.update("update job_sources set last_success_at = now(), failure_streak = 0 where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "SUPPORTED").containsEntry("attempted_sources", 1L)
+                .containsEntry("successful_sources", 1L).containsEntry("failing_sources", 0L);
         jdbc.update("update job_sources set failure_streak = 1 where id = ?", country);
-        assertThat(status.get()).isEqualTo("TEMPORARILY_UNAVAILABLE");
+        assertThat(row.get()).containsEntry("status", "TEMPORARILY_UNAVAILABLE").containsEntry("successful_sources", 0L);
+
+        // Without its keys the platform cannot run at all, whatever its sources say.
+        PlatformCoverageService keyless = new PlatformCoverageService(jdbc, new PlatformRegistry(40));
+        assertThat(keyless.coverage().stream().filter(r -> "ADZUNA".equals(r.get("kind"))).findFirst().orElseThrow())
+                .containsEntry("status", "NEEDS_BOARD_CONFIGURATION").containsEntry("settings_configured", false);
+
         jdbc.update("update job_sources set enabled = false where id = ?", country);
-        assertThat(status.get()).isEqualTo("NEEDS_BOARD_CONFIGURATION");
+        assertThat(row.get()).containsEntry("status", "NEEDS_BOARD_CONFIGURATION").containsEntry("enabled_sources", 0L);
     }
 
     @Test
