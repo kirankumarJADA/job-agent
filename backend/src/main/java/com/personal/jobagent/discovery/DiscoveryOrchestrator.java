@@ -1,6 +1,7 @@
 package com.personal.jobagent.discovery;
 
 import com.personal.jobagent.discovery.platform.EmployerDestination;
+import com.personal.jobagent.discovery.platform.JobIdentity;
 import com.personal.jobagent.discovery.platform.SafeHttpClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
@@ -104,7 +105,10 @@ public class DiscoveryOrchestrator {
         List<ScraperProvider.ExtractedJob> primaryJobs = successfulJobs(primaryResults);
 
         boolean primaryFailed = primaryJobs.isEmpty();
-        boolean primaryIncomplete = primaryJobs.stream().anyMatch(job -> job.confidence() < primaryConfidenceThreshold);
+        // A job with no employer name can never pass destination verification, so it is as incomplete as a
+        // low-confidence one: the secondary providers are asked, exactly as when the primary found nothing.
+        boolean primaryIncomplete = primaryJobs.stream().anyMatch(job -> job.confidence() < primaryConfidenceThreshold
+                || JobIdentity.employerKey(job.company()) == null);
         ExtractionComparisonService.ComparisonResult primaryComparison = primaryJobs.size() >= 2
                 ? comparison.compare(primaryJobs.get(0), primaryJobs.get(1), conflictThreshold) : null;
         boolean verify = primaryFailed || primaryIncomplete
