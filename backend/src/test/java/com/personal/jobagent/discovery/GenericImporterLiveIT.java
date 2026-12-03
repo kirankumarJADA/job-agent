@@ -41,10 +41,10 @@ import static org.assertj.core.api.Assertions.assertThat;
  * imported from one must be one of that employer's own verified postings.
  *
  * <p>Each vacancy is whichever posting is open on the employer's public board when the test runs, as Robin's own
- * adapter for that platform lists it, so nothing is fixed in advance or invented. The postings carry a JSON-LD
- * {@code JobPosting}, the only place the generic importer reads the employer from. jobs.jobvite.com publishes no
- * robots.txt; jobs.lever.co's robots.txt shuts out named AI crawlers but allows every other crawler, Robin included.
- * Current Greenhouse job pages carry no {@code JobPosting} data, so nothing from FREENOW's index can be verified.
+ * adapter for that platform lists it, so nothing is fixed in advance or invented. Jobvite and Lever publish JSON-LD
+ * {@code JobPosting}; Greenhouse pages carry legitimate page-level employer evidence even when JSON-LD is omitted.
+ * jobs.jobvite.com publishes no robots.txt; jobs.lever.co's robots.txt shuts out named AI crawlers but allows every
+ * other crawler, Robin included; job-boards.greenhouse.io allows crawling.
  */
 @Tag("live")
 @EnabledIfSystemProperty(named = "live.discovery", matches = "true",
@@ -103,7 +103,8 @@ class GenericImporterLiveIT {
     static Stream<Arguments> employerBoards() {
         return Stream.of(
                 Arguments.of(PlatformKind.JOBVITE, "egnyte", EGNYTE_POSTING),
-                Arguments.of(PlatformKind.LEVER, "palantir", PALANTIR_POSTING));
+                Arguments.of(PlatformKind.LEVER, "palantir", PALANTIR_POSTING),
+                Arguments.of(PlatformKind.GREENHOUSE, "freenow", FREENOW_POSTING));
     }
 
     @ParameterizedTest(name = "{0} {1}")

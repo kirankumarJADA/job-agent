@@ -553,6 +553,443 @@ public final class DetailFetchAdapters {
     }
 
     // ==========================================================================================
+    /** BambooHR public careers API ({sub}.bamboohr.com/careers/list + /{id}/detail). */
+    public static class BambooHr implements BoardAdapter {
+        @Override public PlatformKind kind() { return PlatformKind.BAMBOOHR; }
+
+        @Override
+        public Optional<BoardRef> recognize(URI url) {
+            return SinglePayloadAdapters.subdomainOf(url, ".bamboohr.com", this);
+        }
+
+        @Override
+        public BoardRef parseIdentifier(String id) {
+            return new BoardRef(kind(), Parsing.requireSlug(id, "BambooHR company subdomain", "[a-z0-9-]{1,63}"), Map.of());
+        }
+
+        @Override
+        public ListingResult list(BoardRef board, CrawlContext context) {
+            Crawl crawl = new Crawl(context);
+            return crawl.run(() -> {
+                crawl.beforePage();
+                JsonNode root = Parsing.json(context.http().get(
+                        Parsing.uri("https://" + board.identifier() + ".bamboohr.com/careers/list"), SafeHttpClient.Accept.JSON));
+                crawl.afterPage();
+                JsonNode results = root.get("result");
+                if (results == null || !results.isArray()) throw new Parsing.MalformedException("result array missing");
+                for (JsonNode j : results) {
+                    String id = Parsing.text(j, "id");
+                    String title = Parsing.text(j, "jobOpeningName");
+                    if (id == null || title == null) continue;
+                    Map<String, String> hints = new HashMap<>();
+                    String city = Normalize.first(Parsing.textAt(j, "/location/city"), Parsing.textAt(j, "/atsLocation/city"));
+                    String state = Normalize.first(Parsing.textAt(j, "/location/state"), Parsing.textAt(j, "/atsLocation/state"));
+                    String country = Parsing.textAt(j, "/atsLocation/country");
+                    putIf(hints, "city", city);
+                    putIf(hints, "country", country);
+                    putIf(hints, "location", Normalize.join(city, state, country));
+                    putIf(hints, "employmentType", Parsing.text(j, "employmentStatusLabel"));
+                    if (j.path("isRemote").asBoolean(false)) hints.put("remote", "REMOTE");
+                    String jobUrl = "https://" + board.identifier() + ".bamboohr.com/careers/" + Parsing.enc(id);
+                    crawl.add(ListingEntry.partial(id, jobUrl, title, hints));
+                }
+            });
+        }
+
+        @Override
+        public NormalizedJob detail(BoardRef board, ListingEntry entry, CrawlContext context) {
+            JsonNode root = Parsing.json(context.http().get(
+                    Parsing.uri("https://" + board.identifier() + ".bamboohr.com/careers/" + Parsing.enc(entry.externalId()) + "/detail"),
+                    SafeHttpClient.Accept.JSON));
+            JsonNode jo = root.at("/result/jobOpening");
+            if (!jo.isObject()) throw new Parsing.MalformedException("jobOpening missing");
+            Map<String, String> h = entry.hints();
+            String city = Normalize.first(Parsing.textAt(jo, "/location/city"), h.get("city"));
+            String state = Parsing.textAt(jo, "/location/state");
+            String country = Normalize.first(Parsing.textAt(jo, "/location/addressCountry"), h.get("country"));
+            String shareUrl = Normalize.httpUrlOrNull(Parsing.text(jo, "jobOpeningShareUrl"));
+            String status = Parsing.text(jo, "jobOpeningStatus");
+            NormalizedJob.Builder b = NormalizedJob.builder(entry.externalId(), Normalize.first(Parsing.text(jo, "jobOpeningName"), entry.title()))
+                    .employer(context.employerName())
+                    .location(Normalize.first(Normalize.join(city, state, country), h.get("location")))
+                    .city(city)
+                    .country(country)
+                    .remote(h.get("remote"))
+                    .employmentType(Normalize.first(Parsing.text(jo, "employmentStatusLabel"), h.get("employmentType")))
+                    .description(Normalize.htmlToText(Parsing.text(jo, "description")))
+                    .applicationUrl(Normalize.first(shareUrl, entry.jobUrl()))
+                    .sourceUrl(entry.jobUrl())
+                    .postedAt(Normalize.postedAt(Parsing.text(jo, "datePosted"), context.now()));
+            if ("Closed".equalsIgnoreCase(status)) b.active(false);
+            return b.build();
+        }
+    }
+
+    // ==========================================================================================
+    /** Polymer Hire public jobs API (api.polymer.co/v1/hire/organizations/{org}/jobs). */
+    public static class Polymer implements BoardAdapter {
+        static final int PAGE_SIZE = 50;
+
+        @Override public PlatformKind kind() { return PlatformKind.POLYMER; }
+
+        @Override
+        public Optional<BoardRef> recognize(URI url) {
+            String host = Parsing.host(url);
+            List<String> s = Parsing.pathSegments(url);
+            if (host.equals("jobs.polymer.co") && !s.isEmpty()) {
+                return Optional.of(parseIdentifier(s.get(0)));
+            }
+            if (host.equals("api.polymer.co") && s.size() >= 4 && s.get(2).equals("organizations")) {
+                return Optional.of(parseIdentifier(s.get(3)));
+            }
+            return Optional.empty();
+        }
+
+        @Override
+        public BoardRef parseIdentifier(String id) {
+            return new BoardRef(kind(), Parsing.requireSlug(id, "Polymer organisation slug", "[a-z0-9-]{1,100}"), Map.of());
+        }
+
+        @Override
+        public ListingResult list(BoardRef board, CrawlContext context) {
+            Crawl crawl = new Crawl(context);
+            return crawl.run(() -> {
+                for (int page = 1; ; page++) {
+                    crawl.beforePage();
+                    JsonNode root = Parsing.json(context.http().get(
+                            Parsing.uri("https://api.polymer.co/v1/hire/organizations/" + Parsing.enc(board.identifier())
+                                    + "/jobs?limit=" + PAGE_SIZE + "&page=" + page), SafeHttpClient.Accept.JSON));
+                    crawl.afterPage();
+                    crawl.employerFromBoard(Parsing.textAt(root, "/meta/organization_name"));
+                    JsonNode items = root.get("items");
+                    if (items == null || !items.isArray()) throw new Parsing.MalformedException("items array missing");
+                    for (JsonNode p : items) {
+                        String id = Parsing.text(p, "id");
+                        String title = Parsing.text(p, "title");
+                        if (id == null || title == null) continue;
+                        crawl.employerFromBoard(Parsing.text(p, "organization_name"));
+                        Map<String, String> hints = new HashMap<>();
+                        putIf(hints, "location", Normalize.first(Parsing.text(p, "display_location"),
+                                Normalize.join(Parsing.text(p, "city"), Parsing.text(p, "state_region"), Parsing.text(p, "country"))));
+                        putIf(hints, "city", Parsing.text(p, "city"));
+                        putIf(hints, "country", Parsing.text(p, "country"));
+                        putIf(hints, "remote", Normalize.remoteType(Parsing.text(p, "remoteness_pretty")));
+                        putIf(hints, "employmentType", Parsing.text(p, "kind_pretty"));
+                        putIf(hints, "postedAt", Parsing.text(p, "published_at"));
+                        String jobUrl = Normalize.first(Normalize.httpUrlOrNull(Parsing.text(p, "job_post_url")),
+                                "https://jobs.polymer.co/" + board.identifier() + "/" + id);
+                        crawl.add(ListingEntry.partial(id, jobUrl, title, hints));
+                    }
+                    JsonNode meta = root.path("meta");
+                    if (items.isEmpty() || meta.path("is_last").asBoolean(false) || meta.path("next_page").isNull()) return;
+                }
+            });
+        }
+
+        @Override
+        public NormalizedJob detail(BoardRef board, ListingEntry entry, CrawlContext context) {
+            JsonNode p = Parsing.json(context.http().get(
+                    Parsing.uri("https://api.polymer.co/v1/hire/organizations/" + Parsing.enc(board.identifier())
+                            + "/jobs/" + Parsing.enc(entry.externalId())), SafeHttpClient.Accept.JSON));
+            Map<String, String> h = entry.hints();
+            String appUrl = Normalize.first(Normalize.httpUrlOrNull(Parsing.text(p, "job_post_url")), entry.jobUrl());
+            return NormalizedJob.builder(entry.externalId(), Normalize.first(Parsing.text(p, "title"), entry.title()))
+                    .employer(Normalize.first(context.employerName(), Parsing.text(p, "organization_name")))
+                    .location(Normalize.first(Parsing.text(p, "display_location"), h.get("location")))
+                    .city(Normalize.first(Parsing.text(p, "city"), h.get("city")))
+                    .country(Normalize.first(Parsing.text(p, "country"), h.get("country")))
+                    .remote(Normalize.first(Normalize.remoteType(Parsing.text(p, "remoteness_pretty")), h.get("remote")))
+                    .employmentType(Normalize.first(Parsing.text(p, "kind_pretty"), h.get("employmentType")))
+                    .description(Normalize.htmlToText(Parsing.text(p, "description")))
+                    .applicationUrl(appUrl)
+                    .sourceUrl(entry.jobUrl())
+                    .postedAt(Normalize.postedAt(Normalize.first(Parsing.text(p, "published_at"), h.get("postedAt")), context.now()))
+                    .build();
+        }
+    }
+
+    // ==========================================================================================
+    /** ADP Workforce Now public recruitment API (workforcenow.adp.com). */
+    public static class Adp implements BoardAdapter {
+        static final int PAGE_SIZE = 20;
+        static final String DEFAULT_CC_ID = "19000101_000001";
+
+        @Override public PlatformKind kind() { return PlatformKind.ADP; }
+
+        @Override
+        public Optional<BoardRef> recognize(URI url) {
+            String host = Parsing.host(url);
+            if (!host.equals("workforcenow.adp.com")) return Optional.empty();
+            String query = url.getRawQuery() == null ? "" : url.getRawQuery();
+            String cid = queryParam(query, "cid");
+            if (cid == null) return Optional.empty();
+            String ccId = queryParam(query, "ccId");
+            String id = ccId == null ? cid : cid + "/" + ccId;
+            return Optional.of(parseIdentifier(id));
+        }
+
+        @Override
+        public BoardRef parseIdentifier(String id) {
+            String v = id == null ? "" : id.strip();
+            String[] parts = v.split("/", -1);
+            if (parts.length < 1 || parts.length > 2) {
+                throw new BoardConfigException("ADP board must be cid or cid/ccId from workforcenow.adp.com");
+            }
+            String cid = Parsing.requireSlug(parts[0], "ADP cid", "[A-Za-z0-9_-]{1,64}");
+            String ccId = parts.length == 2 && !parts[1].isBlank()
+                    ? Parsing.requireSlug(parts[1], "ADP ccId", "[A-Za-z0-9_-]{1,64}") : DEFAULT_CC_ID;
+            return new BoardRef(kind(), cid + "/" + ccId, Map.of("cid", cid, "ccId", ccId));
+        }
+
+        @Override
+        public ListingResult list(BoardRef board, CrawlContext context) {
+            String cid = board.params().get("cid");
+            String ccId = board.params().getOrDefault("ccId", DEFAULT_CC_ID);
+            Crawl crawl = new Crawl(context);
+            return crawl.run(() -> {
+                int total = -1;
+                for (int skip = 0; ; skip += PAGE_SIZE) {
+                    crawl.beforePage();
+                    URI uri = Parsing.uri("https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions?cid="
+                            + Parsing.enc(cid) + "&ccId=" + Parsing.enc(ccId) + "&lang=en_US&$top=" + PAGE_SIZE + "&$skip=" + skip);
+                    JsonNode root = Parsing.json(context.http().get(uri, SafeHttpClient.Accept.JSON));
+                    crawl.afterPage();
+                    JsonNode reqs = root.get("jobRequisitions");
+                    if (reqs == null || !reqs.isArray()) throw new Parsing.MalformedException("jobRequisitions missing");
+                    if (total < 0) total = root.at("/meta/totalNumber").asInt(-1);
+                    for (JsonNode r : reqs) {
+                        String id = Parsing.text(r, "itemID");
+                        String title = Parsing.text(r, "requisitionTitle");
+                        if (id == null || title == null) continue;
+                        Map<String, String> hints = new HashMap<>();
+                        extractLocations(r.get("requisitionLocations"), hints);
+                        putIf(hints, "employmentType", Parsing.textAt(r, "/workLevelCode/shortName"));
+                        putIf(hints, "requisitionId", Parsing.text(r, "clientRequisitionID"));
+                        putIf(hints, "postedAt", Normalize.first(postingDate(r), Parsing.text(r, "postDate")));
+                        String jobUrl = "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid="
+                                + Parsing.enc(cid) + "&ccId=" + Parsing.enc(ccId) + "&jobId=" + Parsing.enc(id) + "&lang=en_US";
+                        crawl.add(ListingEntry.partial(id, jobUrl, title, hints));
+                    }
+                    if (reqs.isEmpty() || (total >= 0 && skip + reqs.size() >= total) || reqs.size() < PAGE_SIZE) return;
+                }
+            });
+        }
+
+        @Override
+        public NormalizedJob detail(BoardRef board, ListingEntry entry, CrawlContext context) {
+            String cid = board.params().get("cid");
+            String ccId = board.params().getOrDefault("ccId", DEFAULT_CC_ID);
+            URI uri = Parsing.uri("https://workforcenow.adp.com/mascsr/default/careercenter/public/events/staffing/v1/job-requisitions/"
+                    + Parsing.enc(entry.externalId()) + "?cid=" + Parsing.enc(cid) + "&ccId=" + Parsing.enc(ccId) + "&lang=en_US");
+            JsonNode d = Parsing.json(context.http().get(uri, SafeHttpClient.Accept.JSON));
+            Map<String, String> h = new HashMap<>(entry.hints());
+            extractLocations(d.get("requisitionLocations"), h);
+            NormalizedJob.Builder b = NormalizedJob.builder(entry.externalId(), Normalize.first(Parsing.text(d, "requisitionTitle"), entry.title()))
+                    .employer(Normalize.first(context.employerName(), organizationalUnitName(d)))
+                    .location(h.get("location"))
+                    .city(h.get("city"))
+                    .country(h.get("country"))
+                    .employmentType(Normalize.first(Parsing.textAt(d, "/workLevelCode/shortName"), h.get("employmentType")))
+                    .description(Normalize.htmlToText(Parsing.text(d, "requisitionDescription")))
+                    .applicationUrl(entry.jobUrl())
+                    .sourceUrl(entry.jobUrl())
+                    .postedAt(Normalize.postedAt(Normalize.first(postingDate(d), Parsing.text(d, "postDate"), h.get("postedAt")), context.now()))
+                    .requisitionId(Normalize.first(Parsing.text(d, "clientRequisitionID"), h.get("requisitionId")));
+            JsonNode min = d.at("/payGradeRange/minimumRate/amountValue");
+            JsonNode max = d.at("/payGradeRange/maximumRate/amountValue");
+            String currency = Normalize.currencyOrNull(Parsing.textAt(d, "/payGradeRange/minimumRate/currencyCode"));
+            if (currency != null && (min.isNumber() || max.isNumber())) {
+                b.salary(min.isNumber() ? min.decimalValue() : null, max.isNumber() ? max.decimalValue() : null, currency, null);
+            }
+            return b.build();
+        }
+
+        private static String queryParam(String rawQuery, String wanted) {
+            for (String pair : rawQuery.split("&")) {
+                String[] kv = pair.split("=", 2);
+                if (kv.length == 2 && kv[0].equalsIgnoreCase(wanted) && !kv[1].isBlank()) return kv[1];
+            }
+            return null;
+        }
+
+        private static String postingDate(JsonNode node) {
+            JsonNode dates = node.at("/customFieldGroup/dateFields");
+            if (!dates.isArray()) return null;
+            for (JsonNode f : dates) {
+                if ("PostingDate".equalsIgnoreCase(Parsing.textAt(f, "/nameCode/codeValue"))) {
+                    return Parsing.text(f, "dateValue");
+                }
+            }
+            return null;
+        }
+
+        private static String organizationalUnitName(JsonNode node) {
+            JsonNode units = node.get("organizationalUnits");
+            if (units != null && units.isArray() && !units.isEmpty()) {
+                return Parsing.textAt(units.get(0), "/nameCode/shortName");
+            }
+            return null;
+        }
+
+        private static void extractLocations(JsonNode locs, Map<String, String> hints) {
+            if (locs == null || !locs.isArray() || locs.isEmpty()) return;
+            List<String> places = new ArrayList<>();
+            for (JsonNode l : locs) {
+                String name = Normalize.blankToNull(Parsing.textAt(l, "/nameCode/shortName"));
+                String city = Parsing.textAt(l, "/address/cityName");
+                String state = Parsing.textAt(l, "/address/countrySubdivisionLevel1/codeValue");
+                String place = name != null ? name : Normalize.join(city, state);
+                if (place != null) places.add(place);
+                if (hints.get("city") == null && city != null) hints.put("city", city);
+            }
+            String joined = Normalize.joinPlaces(places);
+            if (joined != null) hints.put("location", joined);
+        }
+    }
+
+    // ==========================================================================================
+    /** CareerPlug career portals ({sub}.careerplug.com/jobs + schema.org JSON-LD job pages). */
+    public static class CareerPlug implements BoardAdapter {
+        private static final Pattern JOB_PATH = Pattern.compile("^/jobs/(\\d+)(?:[/?#].*)?$");
+
+        @Override public PlatformKind kind() { return PlatformKind.CAREERPLUG; }
+
+        @Override
+        public Optional<BoardRef> recognize(URI url) {
+            return SinglePayloadAdapters.subdomainOf(url, ".careerplug.com", this);
+        }
+
+        @Override
+        public BoardRef parseIdentifier(String id) {
+            return new BoardRef(kind(), Parsing.requireSlug(id, "CareerPlug company subdomain", "[a-z0-9-]{1,63}"), Map.of());
+        }
+
+        @Override
+        public ListingResult list(BoardRef board, CrawlContext context) {
+            Crawl crawl = new Crawl(context);
+            return crawl.run(() -> {
+                java.util.Set<String> visited = new java.util.HashSet<>();
+                String next = "https://" + board.identifier() + ".careerplug.com/jobs";
+                while (next != null) {
+                    if (!visited.add(next)) throw new Parsing.MalformedException("pagination loop");
+                    crawl.beforePage();
+                    String html = context.http().get(Parsing.uri(next), SafeHttpClient.Accept.HTML);
+                    crawl.afterPage();
+                    next = parsePage(html, board, crawl);
+                }
+            });
+        }
+
+        static String parsePage(String html, BoardRef board, Crawl crawl) {
+            String host = board.identifier() + ".careerplug.com";
+            Document doc = Parsing.html(html, "https://" + host + "/");
+            crawl.employerFromBoard(Normalize.blankToNull(doc.title()));
+            for (Element a : doc.select("a[href]")) {
+                URI href = Parsing.uri(a.absUrl("href"));
+                if (!Parsing.host(href).equals(host)) continue;
+                Matcher m = JOB_PATH.matcher(href.getRawPath());
+                if (!m.matches()) continue;
+                Element nameEl = a.selectFirst(".name");
+                String title = Normalize.blankToNull(nameEl != null ? nameEl.text() : a.text());
+                if (title == null) continue;
+                Map<String, String> hints = new HashMap<>();
+                Element locEl = a.selectFirst(".job-location");
+                if (locEl != null) {
+                    String locText = locEl.text().replaceFirst("(?i)^Location:\\s*", "").strip();
+                    putIf(hints, "location", locText);
+                }
+                Element typeEl = a.selectFirst(".job-type");
+                if (typeEl != null) {
+                    String typeText = typeEl.text().replaceFirst("(?i)^Full\\s*/\\s*Part\\s*Time:\\s*", "").strip();
+                    putIf(hints, "employmentType", typeText);
+                }
+                crawl.add(ListingEntry.partial(m.group(1), "https://" + host + "/jobs/" + m.group(1), title, hints));
+            }
+            Element nextLink = doc.selectFirst("a[rel=next][href]");
+            if (nextLink == null) return null;
+            URI target = Parsing.uri(nextLink.absUrl("href"));
+            return Parsing.host(target).equals(host) ? target.toString() : null;
+        }
+
+        @Override
+        public NormalizedJob detail(BoardRef board, ListingEntry entry, CrawlContext context) {
+            return jsonLdDetail(context.http().get(Parsing.uri(entry.jobUrl()), SafeHttpClient.Accept.HTML), entry, context);
+        }
+    }
+
+    // ==========================================================================================
+    /** Hireology careers pages (careers.hireology.com/{slug} + schema.org JSON-LD job pages). */
+    public static class Hireology implements BoardAdapter {
+        private static final Pattern DESC_PATH = Pattern.compile("^/([A-Za-z0-9_-]+)/(\\d+)/description$");
+
+        @Override public PlatformKind kind() { return PlatformKind.HIREOLOGY; }
+
+        @Override
+        public Optional<BoardRef> recognize(URI url) {
+            String host = Parsing.host(url);
+            List<String> s = Parsing.pathSegments(url);
+            if (host.equals("careers.hireology.com") && !s.isEmpty()) {
+                return Optional.of(parseIdentifier(s.get(0)));
+            }
+            if (host.endsWith(".hireology.careers")) {
+                String sub = host.substring(0, host.length() - ".hireology.careers".length());
+                if (!sub.isEmpty() && !sub.contains(".") && !sub.equals("www")) {
+                    return Optional.of(parseIdentifier(sub));
+                }
+            }
+            return Optional.empty();
+        }
+
+        @Override
+        public BoardRef parseIdentifier(String id) {
+            return new BoardRef(kind(), Parsing.requireSlug(id, "Hireology careers slug", "[A-Za-z0-9_-]{1,100}"), Map.of());
+        }
+
+        @Override
+        public ListingResult list(BoardRef board, CrawlContext context) {
+            Crawl crawl = new Crawl(context);
+            return crawl.run(() -> {
+                java.util.Set<String> visited = new java.util.HashSet<>();
+                String next = "https://careers.hireology.com/" + Parsing.enc(board.identifier());
+                while (next != null) {
+                    if (!visited.add(next)) throw new Parsing.MalformedException("pagination loop");
+                    crawl.beforePage();
+                    String html = context.http().get(Parsing.uri(next), SafeHttpClient.Accept.HTML);
+                    crawl.afterPage();
+                    next = parsePage(html, board, crawl);
+                }
+            });
+        }
+
+        static String parsePage(String html, BoardRef board, Crawl crawl) {
+            Document doc = Parsing.html(html, "https://careers.hireology.com/" + board.identifier());
+            String docTitle = Normalize.blankToNull(doc.title());
+            if (docTitle != null && docTitle.toLowerCase(Locale.ROOT).startsWith("jobs for ")) {
+                crawl.employerFromBoard(docTitle.substring("jobs for ".length()).strip());
+            }
+            for (Element a : doc.select("a[href]")) {
+                URI href = Parsing.uri(a.absUrl("href"));
+                if (!Parsing.host(href).equals("careers.hireology.com")) continue;
+                Matcher m = DESC_PATH.matcher(href.getRawPath());
+                if (!m.matches() || !m.group(1).equalsIgnoreCase(board.identifier())) continue;
+                String title = Normalize.blankToNull(a.text());
+                if (title == null) continue;
+                String jobUrl = "https://careers.hireology.com/" + board.identifier() + "/" + m.group(2) + "/description";
+                crawl.add(ListingEntry.partial(m.group(2), jobUrl, title, Map.of()));
+            }
+            Element nextLink = doc.selectFirst("a[rel=next][href]");
+            if (nextLink == null) return null;
+            URI target = Parsing.uri(nextLink.absUrl("href"));
+            return Parsing.host(target).equals("careers.hireology.com") ? target.toString() : null;
+        }
+
+        @Override
+        public NormalizedJob detail(BoardRef board, ListingEntry entry, CrawlContext context) {
+            return jsonLdDetail(context.http().get(Parsing.uri(entry.jobUrl()), SafeHttpClient.Accept.HTML), entry, context);
+        }
+    }
+
+    // ==========================================================================================
     /** Shared: a detail page whose schema.org JobPosting carries the posting. */
     static NormalizedJob jsonLdDetail(String html, BoardAdapter.ListingEntry entry, BoardAdapter.CrawlContext context) {
         Document doc = Parsing.html(html, entry.jobUrl());

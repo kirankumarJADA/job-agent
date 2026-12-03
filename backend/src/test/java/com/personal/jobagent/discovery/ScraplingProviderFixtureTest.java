@@ -17,9 +17,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  * the fixture is the head of an actual public Greenhouse job page
  * (boards.greenhouse.io / job-boards.greenhouse.io template, fetched live
  * through the sidecar during integration verification). Greenhouse's current
- * template carries the job title in &lt;title&gt; and og:title but no JSON-LD
- * JobPosting, so this pins the parser's fallback behavior on real content —
- * the case a synthetic fixture would hide.
+ * template omits JSON-LD JobPosting, so this pins the parser's corroborated
+ * Greenhouse page-evidence extraction for title, employer, and HTTPS URL.
  *
  * The sidecar is stubbed with an in-process HTTP server returning exactly the
  * bytes Scrapling returned for that page; everything downstream (provider →
@@ -53,11 +52,11 @@ class ScraplingProviderFixtureTest {
         assertThat(result.jobs()).hasSize(1);
         var job = result.jobs().get(0);
         assertThat(job.title()).isEqualTo("Operational Tax, Senior Manager");
-        assertThat(job.company()).isNull(); // Greenhouse's template exposes no company meta
-        // The real page declares its own canonical (with http://) and the
-        // parser prefers it over the requested URL — verified live behavior.
-        assertThat(job.sourceUrl()).isEqualTo("http://job-boards.greenhouse.io/monzo/jobs/8200681");
-        assertThat(job.applicationUrl()).isEqualTo("http://job-boards.greenhouse.io/monzo/jobs/8200681");
+        assertThat(job.company()).isEqualTo("Monzo");
+        // Greenhouse declares http:// in <link rel="canonical"> while og:url and the
+        // requested URL use https:// for the same posting; HTTPS is preferred.
+        assertThat(job.sourceUrl()).isEqualTo("https://job-boards.greenhouse.io/monzo/jobs/8200681");
+        assertThat(job.applicationUrl()).isEqualTo("https://job-boards.greenhouse.io/monzo/jobs/8200681");
         assertThat(job.contentHash()).hasSize(64);
         assertThat(job.confidence()).isEqualTo(ScraplingProvider.CONFIDENCE);
     }

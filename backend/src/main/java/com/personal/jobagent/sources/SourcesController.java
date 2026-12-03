@@ -1,8 +1,10 @@
 package com.personal.jobagent.sources;
 
 import com.fasterxml.jackson.annotation.JsonAlias;
+import com.personal.jobagent.discovery.DiscoveryQualityService;
 import com.personal.jobagent.discovery.platform.BoardDiscoveryService;
 import com.personal.jobagent.discovery.platform.PlatformCoverageService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.scheduling.support.CronExpression;
@@ -37,11 +39,19 @@ public class SourcesController {
     private final JdbcTemplate jdbcTemplate;
     private final BoardDiscoveryService boards;
     private final PlatformCoverageService coverage;
+    private final DiscoveryQualityService quality;
 
     public SourcesController(JdbcTemplate jdbcTemplate, BoardDiscoveryService boards, PlatformCoverageService coverage) {
+        this(jdbcTemplate, boards, coverage, new DiscoveryQualityService(jdbcTemplate));
+    }
+
+    @Autowired
+    public SourcesController(JdbcTemplate jdbcTemplate, BoardDiscoveryService boards,
+                             PlatformCoverageService coverage, DiscoveryQualityService quality) {
         this.jdbcTemplate = jdbcTemplate;
         this.boards = boards;
         this.coverage = coverage;
+        this.quality = quality;
     }
 
     public record UpdateSourceRequest(
@@ -160,6 +170,21 @@ public class SourcesController {
     @GetMapping("/coverage")
     public List<Map<String, Object>> coverage() {
         return coverage.coverage();
+    }
+
+    /** Reproducible discovery quality benchmarks across sources, yields, resolution rates, freshness and rejections. */
+    @GetMapping("/quality")
+    public DiscoveryQualityService.QualityBenchmarkReport qualityBenchmark(
+            @RequestParam(defaultValue = "10") int windowRuns) {
+        return quality.benchmark(windowRuns, java.time.Instant.now());
+    }
+
+    /** Downgrades or disables persistently low-yield sources without affecting healthy discovery sources. */
+    @PostMapping("/quality/enforce")
+    public Map<String, Object> enforceQualityPolicy(
+            @RequestParam(defaultValue = "3") int zeroYieldThreshold,
+            @RequestParam(defaultValue = "false") boolean disableDegraded) {
+        return quality.enforceQualityPolicy(zeroYieldThreshold, disableDegraded);
     }
 
     @PostMapping("/{id}/health-check")

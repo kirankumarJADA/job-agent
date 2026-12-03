@@ -275,6 +275,25 @@ public final class JobIdentity {
                 return "phenom:" + host + ":" + s.get(j + 1).toLowerCase(Locale.ROOT);
             }
         }
+        if (host.endsWith(".bamboohr.com") && n >= 2 && s.get(0).equals("careers") && s.get(1).matches("\\d+")) {
+            return "bamboohr:" + host.substring(0, host.indexOf('.')).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("jobs.polymer.co") && n >= 2 && s.get(1).matches("\\d+")) {
+            return "polymer:" + s.get(0).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("workforcenow.adp.com")) {
+            Matcher mCid = Pattern.compile("(?:^|&)cid=([^&]+)").matcher(query);
+            Matcher mJob = Pattern.compile("(?:^|&)jobId=([^&]+)").matcher(query);
+            if (mCid.find() && mJob.find()) {
+                return "adp:" + mCid.group(1).toLowerCase(Locale.ROOT) + ":" + mJob.group(1);
+            }
+        }
+        if (host.endsWith(".careerplug.com") && n >= 2 && s.get(0).equals("jobs") && s.get(1).matches("\\d+")) {
+            return "careerplug:" + host.substring(0, host.indexOf('.')).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("careers.hireology.com") && n >= 3 && s.get(2).equals("description") && s.get(1).matches("\\d+")) {
+            return "hireology:" + s.get(0).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
         return null;
     }
 

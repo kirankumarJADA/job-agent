@@ -619,4 +619,107 @@ class PlatformAdapterFixtureTest {
         assertThat(r.entries()).hasSize(2);
         assertThat(List.copyOf(r.entries())).extracting(ListingEntry::externalId).doesNotHaveDuplicates();
     }
+
+    @Nested
+    class ExpandedAtsCoverage {
+        @Test
+        void bambooHrParsesListAndDetail() {
+            var a = new DetailFetchAdapters.BambooHr();
+            BoardRef b = a.parseIdentifier("coople");
+            assertThat(a.recognize(URI.create("https://coople.bamboohr.com/careers/416")).map(BoardRef::identifier))
+                    .contains("coople");
+            FixtureHttp f = new FixtureHttp()
+                    .on("GET", "/careers/list", json(fixture("bamboohr-list.json")))
+                    .on("GET", "/careers/416/detail", json(fixture("bamboohr-detail.json")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.complete()).isTrue();
+            assertThat(r.entries()).hasSize(2);
+            NormalizedJob job = detail(a, b, first(r), f);
+            assertThat(job.title()).isEqualTo("New Business Manager");
+            assertThat(job.city()).isEqualTo("Zurich");
+            assertThat(job.country()).isEqualTo("Switzerland");
+            assertThat(job.applicationUrl()).isEqualTo("https://coople.bamboohr.com/careers/416");
+            assertThat(job.descriptionText()).isNotBlank();
+        }
+
+        @Test
+        void polymerParsesListAndDetail() {
+            var a = new DetailFetchAdapters.Polymer();
+            BoardRef b = a.parseIdentifier("knowt-inc");
+            assertThat(a.recognize(URI.create("https://jobs.polymer.co/knowt-inc/41992")).map(BoardRef::identifier))
+                    .contains("knowt-inc");
+            FixtureHttp f = new FixtureHttp()
+                    .on("GET", "/v1/hire/organizations/knowt-inc/jobs?", json(fixture("polymer-list.json")))
+                    .on("GET", "/v1/hire/organizations/knowt-inc/jobs/41992", json(fixture("polymer-detail.json")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.complete()).isTrue();
+            assertThat(r.entries()).hasSize(2);
+            NormalizedJob job = detail(a, b, first(r), f);
+            assertThat(job.title()).isEqualTo("Account Executive (K-12 Public Schools)");
+            assertThat(job.employerName()).isEqualTo("Knowt Inc.");
+            assertThat(job.remoteType()).isEqualTo("REMOTE");
+            assertThat(job.applicationUrl()).isEqualTo("https://jobs.polymer.co/knowt-inc/41992");
+            assertThat(job.descriptionText()).contains("Knowt");
+        }
+
+        @Test
+        void adpParsesListAndDetail() {
+            var a = new DetailFetchAdapters.Adp();
+            String cid = "3596e582-3d6f-4ff5-9ad4-e1274c4b619c";
+            BoardRef b = a.parseIdentifier(cid + "/19000101_000001");
+            assertThat(a.recognize(URI.create("https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=" + cid))
+                    .map(BoardRef::identifier)).contains(cid + "/19000101_000001");
+            FixtureHttp f = new FixtureHttp()
+                    .on("GET", "/staffing/v1/job-requisitions?", json(fixture("adp-list.json")))
+                    .on("GET", "/staffing/v1/job-requisitions/9206081625003_178", json(fixture("adp-detail.json")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.complete()).isTrue();
+            assertThat(r.entries()).hasSize(2);
+            NormalizedJob job = detail(a, b, first(r), f);
+            assertThat(job.title()).isEqualTo("Supervisor, Care Coordinator");
+            assertThat(job.requisitionId()).isEqualTo("3345");
+            assertThat(job.salaryCurrency()).isEqualTo("USD");
+            assertThat(job.salaryMin()).isEqualByComparingTo(new BigDecimal("54885.0"));
+            assertThat(job.applicationUrl()).contains("jobId=9206081625003_178");
+            assertThat(job.descriptionText()).isNotBlank();
+        }
+
+        @Test
+        void careerPlugParsesHtmlListAndJsonLdDetail() {
+            var a = new DetailFetchAdapters.CareerPlug();
+            BoardRef b = a.parseIdentifier("comfort-keepers");
+            assertThat(a.recognize(URI.create("https://comfort-keepers.careerplug.com/jobs")).map(BoardRef::identifier))
+                    .contains("comfort-keepers");
+            FixtureHttp f = new FixtureHttp()
+                    .on("GET", "/jobs/3719574", html(fixture("careerplug-detail.html")))
+                    .on("GET", "/jobs", html(fixture("careerplug-list.html")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.complete()).isTrue();
+            assertThat(r.entries()).hasSize(2);
+            NormalizedJob job = detail(a, b, first(r), f);
+            assertThat(job.title()).isEqualTo("24/7 Caregiver Needed in Benton PA");
+            assertThat(job.employerName()).isEqualTo("Comfort Keepers");
+            assertThat(job.applicationUrl()).contains("comfort-keepers.careerplug.com/jobs/3719574");
+            assertThat(job.descriptionText()).isNotBlank();
+        }
+
+        @Test
+        void hireologyParsesHtmlCardsAndJsonLdDetail() {
+            var a = new DetailFetchAdapters.Hireology();
+            BoardRef b = a.parseIdentifier("seminoletoyota");
+            assertThat(a.recognize(URI.create("https://careers.hireology.com/seminoletoyota")).map(BoardRef::identifier))
+                    .contains("seminoletoyota");
+            FixtureHttp f = new FixtureHttp()
+                    .on("GET", "/seminoletoyota/2947861/description", html(fixture("hireology-detail.html")))
+                    .on("GET", "careers.hireology.com/seminoletoyota", html(fixture("hireology-list.html")));
+            ListingResult r = a.list(b, f.context());
+            assertThat(r.complete()).isTrue();
+            assertThat(r.entries()).hasSize(2);
+            NormalizedJob job = detail(a, b, first(r), f);
+            assertThat(job.title()).isEqualTo("Auto Body Technician");
+            assertThat(job.employerName()).isEqualTo("Seminole Toyota");
+            assertThat(job.applicationUrl()).isEqualTo("https://careers.hireology.com/seminoletoyota/2947861/description");
+            assertThat(job.descriptionText()).isNotBlank();
+        }
+    }
 }

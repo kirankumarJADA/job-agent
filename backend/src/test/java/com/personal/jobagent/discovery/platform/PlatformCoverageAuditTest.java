@@ -60,7 +60,12 @@ class PlatformCoverageAuditTest {
                     "tsenta-detail-unsupported.html", "tsenta-robots.txt")),
             Map.entry(PlatformKind.FREEHIRE, List.of("freehire-search-page1.json")),
             Map.entry(PlatformKind.ARBEITNOW, List.of("arbeitnow-page1.json")),
-            Map.entry(PlatformKind.ADZUNA, List.of("adzuna-search-page1.json")));
+            Map.entry(PlatformKind.ADZUNA, List.of("adzuna-search-page1.json")),
+            Map.entry(PlatformKind.BAMBOOHR, List.of("bamboohr-list.json", "bamboohr-detail.json")),
+            Map.entry(PlatformKind.POLYMER, List.of("polymer-list.json", "polymer-detail.json")),
+            Map.entry(PlatformKind.ADP, List.of("adp-list.json", "adp-detail.json")),
+            Map.entry(PlatformKind.CAREERPLUG, List.of("careerplug-list.html", "careerplug-detail.html")),
+            Map.entry(PlatformKind.HIREOLOGY, List.of("hireology-list.html", "hireology-detail.html")));
 
     private final PlatformRegistry registry = new PlatformRegistry(40);
 
@@ -143,14 +148,9 @@ class PlatformCoverageAuditTest {
     @Test
     void unverifiedAndBlockedPlatformsAreStillRecognisedSoImportsCanExplainWhy() {
         Map<PlatformKind, String> samples = Map.of(
-                PlatformKind.BAMBOOHR, "https://acme.bamboohr.com/careers/12",
-                PlatformKind.ADP, "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=x",
                 PlatformKind.DOVER, "https://app.dover.com/jobs/careeros",
                 PlatformKind.BRASSRING, "https://sjobs.brassring.com/TGnewUI/Search/Home/Home?partnerid=25526&siteid=5032",
-                PlatformKind.CAREERPLUG, "https://acme.careerplug.com/jobs",
                 PlatformKind.DAYFORCE, "https://jobs.dayforcehcm.com/en-US/acme/CANDIDATEPORTAL",
-                PlatformKind.HIREOLOGY, "https://careers.hireology.com/acme",
-                PlatformKind.POLYMER, "https://jobs.polymer.co/outcome",
                 PlatformKind.SAP_SUCCESSFACTORS, "https://career4.successfactors.com/career?company=C0004326754P",
                 PlatformKind.TSENTA, "https://tsenta.com/jobs");
         for (PlatformKind kind : PlatformKind.values()) {
@@ -185,9 +185,13 @@ class PlatformCoverageAuditTest {
             "https://careers.phenom.com/us/en/search-results, PHENOM",
             "https://workwithus.pinpointhq.com/, PINPOINT",
             "https://vandebron.recruitee.com/, RECRUITEE",
-            "https://career.teamtailor.com/jobs, TEAMTAILOR"
-            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable — covered by
-            // unverifiedAndBlockedPlatformsAreStillRecognisedSoImportsCanExplainWhy.
+            "https://career.teamtailor.com/jobs, TEAMTAILOR",
+            "https://coople.bamboohr.com/careers, BAMBOOHR",
+            "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=3596e582-3d6f-4ff5-9ad4-e1274c4b619c, ADP",
+            "https://comfort-keepers.careerplug.com/jobs, CAREERPLUG",
+            "https://careers.hireology.com/seminoletoyota, HIREOLOGY",
+            "https://jobs.polymer.co/knowt-inc, POLYMER"
+            // Tsenta, Dover, BrassRing and Dayforce are BLOCKED; SAP SuccessFactors is UNVERIFIED.
     })
     void everyLivePlatformIsRecognisedFromItsPublicUrl(String url, String kind) {
         var recognition = registry.recognize(URI.create(url));
@@ -224,6 +228,10 @@ class PlatformCoverageAuditTest {
         assertThat(PlatformCoverageService.status(PlatformKind.BRASSRING, null, 3, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.BLOCKED);
         assertThat(PlatformCoverageService.status(PlatformKind.DOVER, null, 1, 0, 0))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.BLOCKED);
+        assertThat(PlatformCoverageService.status(PlatformKind.DAYFORCE, null, 1, 0, 0))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.BLOCKED);
+        assertThat(PlatformCoverageService.status(PlatformKind.SAP_SUCCESSFACTORS, null, 1, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.UNVERIFIED);
         assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, workday, 0, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.NEEDS_BOARD_CONFIGURATION);
@@ -258,8 +266,8 @@ class PlatformCoverageAuditTest {
         long unverified = PlatformKind.atsPlatforms().stream().filter(k -> k.readiness() == PlatformKind.Readiness.UNVERIFIED).count();
         long blocked = PlatformKind.atsPlatforms().stream().filter(k -> k.readiness() == PlatformKind.Readiness.BLOCKED).count();
         // Documented in docs/PHASE8_FIND_WORKFLOW.md; change both together.
-        assertThat(live).isEqualTo(21);
-        assertThat(unverified).isEqualTo(8);
-        assertThat(blocked).isEqualTo(1);
+        assertThat(live).isEqualTo(26);
+        assertThat(unverified).isEqualTo(1);
+        assertThat(blocked).isEqualTo(3);
     }
 }

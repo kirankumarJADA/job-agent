@@ -507,6 +507,8 @@ public class DomainRateLimiter {
             case CAREERPLUG -> "careerplug.com";
             case DAYFORCE -> "dayforce.com";
             case HIREOLOGY -> "hireology.com";
+            case POLYMER -> "polymer.co";
+            case SAP_SUCCESSFACTORS -> "successfactors.com";
             default -> kind.name().toLowerCase(Locale.ROOT);
         };
     }
@@ -548,6 +550,11 @@ public class DomainRateLimiter {
         if (clean.endsWith(".freehire.me") || clean.equals("freehire.me")) return "freehire.me";
         if (clean.endsWith(".arbeitnow.com") || clean.equals("arbeitnow.com")) return "arbeitnow.com";
         if (clean.endsWith(".adzuna.com") || clean.equals("adzuna.com")) return "adzuna.com";
+        if (clean.endsWith(".bamboohr.com")) return "bamboohr.com";
+        if (clean.endsWith(".polymer.co") || clean.equals("polymer.co")) return "polymer.co";
+        if (clean.endsWith(".adp.com")) return "adp.com";
+        if (clean.endsWith(".careerplug.com")) return "careerplug.com";
+        if (clean.endsWith(".hireology.com") || clean.endsWith(".hireology.careers")) return "hireology.com";
 
         return clean;
     }

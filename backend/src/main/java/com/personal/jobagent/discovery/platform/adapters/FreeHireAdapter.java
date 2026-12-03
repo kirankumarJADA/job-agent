@@ -152,6 +152,30 @@ public class FreeHireAdapter implements BoardAdapter {
         return new BoardRef(kind(), category, Map.of());
     }
 
+    public int pageSize() {
+        return pageSize;
+    }
+
+    /**
+     * Fetches one bounded FreeHire page starting at {@code offset} (newest-first).
+     * Used by {@code BoardDiscoveryService} for bounded adaptive live verification.
+     */
+    public ListingResult listPage(BoardRef board, CrawlContext context, int offset) {
+        if (offset < 0 || offset + pageSize > MAX_PAGINATION_DEPTH) {
+            return ListingResult.partial(List.of(), 0, null, "aggregator pagination depth limit", null);
+        }
+        Crawl crawl = new Crawl(context);
+        ListingResult result = crawl.run(() -> {
+            crawl.beforePage();
+            String body = context.http().get(buildUri(board.identifier(), offset, pageSize), SafeHttpClient.Accept.JSON);
+            crawl.afterPage();
+            parsePage(body, crawl, context.now());
+        });
+        FailureCategory failure = result.failure();
+        return ListingResult.partial(result.entries(), result.pagesFetched(), failure,
+                failure == null ? "aggregator listing is never exhaustive" : result.failureDetail(), null);
+    }
+
     @Override
     public ListingResult list(BoardRef board, CrawlContext context) {
         Crawl crawl = new Crawl(context);

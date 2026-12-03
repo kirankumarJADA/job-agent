@@ -574,7 +574,7 @@ discovered from a platform until a board is configured.
 | 4 | Ashby | LIVE_VALIDATED | Posting API (existing `AshbyProvider`) | board name | ramp | yes |
 | 5 | Rippling | LIVE_VALIDATED | `api.rippling.com/platform/api/ats/v1/board/{slug}/jobs` + per-job detail | board slug | rippling | yes |
 | 6 | iCIMS | LIVE_VALIDATED | Server-rendered `/jobs/search?pr=N&in_iframe=1` following `<link rel=next>`; JSON-LD job pages | portal host `*.icims.com` | us-erac.icims.com | yes |
-| 7 | BambooHR | UNVERIFIED | `/{sub}.bamboohr.com/careers/list` answers (`{meta,result}`) but the only tenants found had zero openings, so the job schema could not be validated | company subdomain | — | — |
+| 7 | BambooHR | LIVE_VALIDATED | `/{sub}.bamboohr.com/careers/list` + `/{sub}.bamboohr.com/careers/{id}/detail` JSON | company subdomain | coople | yes |
 | 8 | Workable | LIVE_VALIDATED | Widget API `/api/v1/widget/accounts/{account}?details=true` | account | huggingface | yes |
 | 9 | JazzHR | LIVE_VALIDATED | Public XML feed `app.jazz.co/feeds/export/jobs/{sub}` (served as `text/html`; still parsed only as XML with a `jobs` root) | applytojob subdomain | labelmaster | yes |
 | 10 | Jobvite | LIVE_VALIDATED | Server-rendered `jobs.jobvite.com/{slug}/jobs` + job pages (a posting with no description keeps it unknown) | company slug | oneco (fixtures), egnyte (live suite) | yes |
@@ -583,27 +583,27 @@ discovered from a platform until a board is configured.
 | 13 | SmartRecruiters | LIVE_VALIDATED | Posting API (`limit/offset`, `totalFound`) + posting detail | company identifier | BoschGroup | yes |
 | 14 | Paylocity | LIVE_VALIDATED | `Recruiting/Jobs/All/{guid}` (`window.pageData`) + JSON-LD job pages | company GUID | 3876b9cb-… (BCI Burke) | yes |
 | 15 | UltiPro (UKG Pro) | LIVE_VALIDATED | `JobBoardView/LoadSearchResults` (Top/Skip, totalCount) + embedded `CandidateOpportunityDetail` | `host/tenant/boardGuid` | recruiting2.ultipro.com/HEL1006HELI/73d20f56-… | yes |
-| 16 | ADP | UNVERIFIED | No public Workforce Now / Recruiting Management tenant (cid) could be found to validate against | — | — | — |
-| 17 | Dover | UNVERIFIED | Careers pages are a JS app (Cloudflare Turnstile on the page); no public listing endpoint identified | — | — | — |
+| 16 | ADP | LIVE_VALIDATED | Workforce Now public `job-requisitions` + `job-requisitions/{itemID}` JSON API | `cid[/ccId]` | 3596e582-3d6f-4ff5-9ad4-e1274c4b619c/19000101_000001 | yes |
+| 17 | Dover | **BLOCKED** | Careers pages embed Cloudflare Turnstile anti-bot challenge; no public unauthenticated listing API exists | — | — | — |
 | 18 | Gem | LIVE_VALIDATED | `api.gem.com/job_board/v0/{board}/job_posts/` | board | gem | yes |
 | 19 | Zoho Recruit | LIVE_VALIDATED | `/recruit/v2/public/Job_Openings?pagename=Careers` | career-site host | sehyog.zohorecruit.in | **never** (pagination unobserved) |
 | 20 | BrassRing | **BLOCKED** | Search results are only returned to a POST carrying a session-bound `__RequestVerificationToken`; the initial page lists no jobs. Replaying anti-forgery tokens is outside "public listing" scope | — | — | — |
-| 21 | CareerPlug | UNVERIFIED | Tested subdomains redirect to a single application or a sign-in page; no public listing endpoint confirmed | — | — | — |
-| 22 | Dayforce | UNVERIFIED | Page is client-rendered; the search API answered 403 to a plain public request | — | — | — |
-| 23 | Hireology | UNVERIFIED | No public tenant or listing endpoint confirmed | — | — | — |
+| 21 | CareerPlug | LIVE_VALIDATED | Server-rendered `{sub}.careerplug.com/jobs` (`rel=next`) + JSON-LD job pages | company subdomain | comfort-keepers | yes |
+| 22 | Dayforce | **BLOCKED** | Page shell is client-rendered and public `/api/CandidatePortal/.../jobs` returns HTTP 403 | — | — | — |
+| 23 | Hireology | LIVE_VALIDATED | Server-rendered `careers.hireology.com/{slug}` + JSON-LD job pages | careers slug | seminoletoyota | yes |
 | 24 | Join | LIVE_VALIDATED | `__NEXT_DATA__` job list with `pagination.pageCount` + JSON-LD job pages | company slug | join | yes |
 | 25 | Phenom | LIVE_VALIDATED | `POST https://{careers host}/widgets` (`refineSearch`, from/size, totalHits) + JSON-LD job pages; custom domains accepted only via the import flow's page signature check | `host/country/lang` | careers.phenom.com/us/en | yes |
 | 26 | Pinpoint | LIVE_VALIDATED | `{sub}.pinpointhq.com/postings.json` | subdomain | workwithus | yes |
-| 27 | Polymer | UNVERIFIED | `api.polymer.co/v1/hire/organizations/{org}/jobs` exists but rejected every real slug tried (`organization could not be found`) | — | — | — |
+| 27 | Polymer | LIVE_VALIDATED | Public REST API `api.polymer.co/v1/hire/organizations/{org}/jobs` + `/jobs/{id}` | organisation slug | knowt-inc | yes |
 | 28 | Recruitee | LIVE_VALIDATED | `{sub}.recruitee.com/api/offers/` | subdomain | vandebron | yes |
-| 29 | SAP SuccessFactors | UNVERIFIED | Classic career sites render jobs client-side; no stable public listing endpoint validated | — | — | — |
+| 29 | SAP SuccessFactors | UNVERIFIED | Classic `career*.successfactors.com` sites render an opaque SAP UI5 shell; custom RMK hosts vary per employer | — | — | — |
 | 30 | Teamtailor | LIVE_VALIDATED | `{host}/jobs.rss` (full descriptions) | `*.teamtailor.com` host | career.teamtailor.com | **never** (feed not documented as exhaustive) |
 | 31 | Tsenta (aggregator) | BLOCKED | Public listing returned HTTP 410. Adapter registration is disabled. | — | tsenta.com/jobs | **never** |
-| 32 | FreeHire (aggregator) | LIVE_VALIDATED | Keyless public REST API, `GET /api/v1/agent/jobs/search` | category facet | freehire.me/api/v1 | **never** |
+| 32 | FreeHire (aggregator) | LIVE_VALIDATED | Keyless public REST API, `GET /api/v1/agent/jobs/search` (bounded adaptive 100+100 verification) | category facet | freehire.me/api/v1 | **never** |
 | 33 | Arbeitnow (aggregator) | LIVE_VALIDATED | Public jobs API, bounded referral verification | `jobs` | arbeitnow.com | **never** |
 | 34 | Adzuna (aggregator) | FIXTURE_VALIDATED | Documented keyed search API, tested with schema samples | credentials and supported country | api.adzuna.com | **never** |
 
-Of 30 ATS platforms, 21 have live validation, eight are unverified and one is blocked. Four aggregators are tracked separately.
+Of 30 ATS platforms, 26 have live validation, one is unverified (SAP SuccessFactors) and three are blocked (BrassRing, Dover, Dayforce). Four aggregators are tracked separately.
 Unverified/blocked platforms have **no registered adapter** —
 no placeholder that returns nothing or fake data — but their URLs are still recognised, so an
 import explains exactly which platform it is and why it cannot be followed yet.

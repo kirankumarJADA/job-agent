@@ -338,6 +338,92 @@ class BoardDiscoveryServiceTest {
         assertThat(first.applicationUrl())
                 .isEqualTo("https://sanasofteg.zohorecruit.com/jobs/Careers/681293000002210024?utm_source=freehire.me");
         assertThat(first.canonicalUrl()).isEqualTo(first.applicationUrl());
+        assertThat(report.counts().get("samples_checked")).isEqualTo(1);
+        assertThat(report.counts().get("verification_outcome")).isEqualTo("VERIFIED");
+    }
+
+    @Test
+    void freeHireAdaptiveVerificationSamplesSecondPageOnlyWhenFirstSampleHasZeroVerifiedDestinations() {
+        BoardAdapter freeHire = new com.personal.jobagent.discovery.platform.adapters.FreeHireAdapter(2);
+        String page1Referrals = """
+                {"data":[
+                  {"public_slug":"ref-1","title":"Java Dev","company":"Acme","apply_url":"https://freehire.me/api/v1/go/ref-1","description":"Desc"},
+                  {"public_slug":"ref-2","title":"Go Dev","company":"Beta","url":"https://careers.beta.example/jobs/2","description":"Desc"}
+                ]}
+                """;
+        http.sequence("GET", "api/v1/agent/jobs/search",
+                json(page1Referrals),
+                json(fixture("freehire-search-page1.json")),
+                json(fixture("freehire-search-page1.json")))
+                .on("GET", "freehire.me/api/v1/go/ref-1", redirect("https://uk.whatjobs.com/job/99"))
+                .on("GET", "careers.beta.example/jobs/2", html("<html><body><h1>Go Dev</h1></body></html>"))
+                .on("GET", "sanasofteg.zohorecruit.com", html("<title>Sana Soft</title><h1>System Engineer</h1>"))
+                .on("GET", "rvs-it.zohorecruit.com", html("<title>RVS iGlobal</title><h1>System Engineer - L2 - Data and Integration</h1>"));
+
+        var report = service.run(SOURCE, freeHire, "software_engineering", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.ok()).isTrue();
+        assertThat(report.counts()).containsEntry("samples_checked", 2)
+                .containsEntry("pages", 2)
+                .containsEntry("sample_size", 4)
+                .containsEntry("verified_count", 2)
+                .containsEntry("destination_job_board", 1)
+                .containsEntry("destination_unverified", 1)
+                .containsEntry("verification_outcome", "VERIFIED")
+                .containsEntry("source_health", "HEALTHY");
+        verify(ingestion, times(2)).ingestJob(any());
+    }
+
+    @Test
+    void freeHireReportsNoVerifiableListingsWhenBothBoundedSamplesYieldZeroVerifiedDestinations() {
+        BoardAdapter freeHire = new com.personal.jobagent.discovery.platform.adapters.FreeHireAdapter(2);
+        String pageReferrals1 = """
+                {"data":[
+                  {"public_slug":"ref-1","title":"Java Dev","company":"Acme","apply_url":"https://freehire.me/api/v1/go/ref-1","description":"Desc"},
+                  {"public_slug":"ref-2","title":"Go Dev","company":"Beta","url":"https://careers.beta.example/jobs/2","description":"Desc"}
+                ]}
+                """;
+        String pageReferrals2 = """
+                {"data":[
+                  {"public_slug":"ref-3","title":"Rust Dev","company":"Gamma","apply_url":"https://freehire.me/api/v1/go/ref-3","description":"Desc"},
+                  {"public_slug":"ref-4","title":"Python Dev","company":"Delta","url":"https://careers.delta.example/jobs/4","description":"Desc"}
+                ]}
+                """;
+        String page3ShouldNeverBeFetched = """
+                {"data":[
+                  {"public_slug":"ref-5","title":"Staff Dev","company":"Epsilon","url":"https://sanasofteg.zohorecruit.com/jobs/Careers/9","description":"Desc"}
+                ]}
+                """;
+        http.sequence("GET", "api/v1/agent/jobs/search",
+                json(pageReferrals1),
+                json(pageReferrals2),
+                json(page3ShouldNeverBeFetched))
+                .on("GET", "freehire.me/api/v1/go/ref-1", redirect("https://uk.whatjobs.com/job/1"))
+                .on("GET", "careers.beta.example/jobs/2", html("<html><body><h1>Go Dev</h1></body></html>"))
+                .on("GET", "freehire.me/api/v1/go/ref-3", redirect("https://www.linkedin.com/jobs/view/3"))
+                .on("GET", "careers.delta.example/jobs/4", status(503));
+
+        var report = service.run(SOURCE, freeHire, "backend", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.ok()).isTrue();
+        assertThat(report.complete()).isFalse();
+        assertThat(report.counts()).containsEntry("samples_checked", 2)
+                .containsEntry("pages", 2)
+                .containsEntry("sample_size", 4)
+                .containsEntry("verified_count", 0)
+                .containsEntry("destination_job_board", 2)
+                .containsEntry("destination_unverified", 1)
+                .containsEntry("destination_unreachable", 1)
+                .containsEntry("verification_outcome", "NO_VERIFIABLE_LISTINGS")
+                .containsEntry("source_health", "NO_VERIFIABLE_LISTINGS");
+        assertThat(report.counts().get("checked_at")).isNotNull();
+        assertThat(report.counts().get("rejection_reasons")).isEqualTo(Map.of(
+                "third_party_job_site", 2,
+                "unverified", 1,
+                "unreachable", 1,
+                "closed", 0));
+        verify(ingestion, never()).ingestJob(any());
+        verify(db).update(contains("health_status = 'DEGRADED'"), anyString(), contains("NO_VERIFIABLE_LISTINGS"), eq(SOURCE));
     }
 
     @Test

@@ -42,7 +42,12 @@ class JobIdentityTest {
             "https://vandebron.recruitee.com/o/manager-backoffice, recruitee:vandebron:manager-backoffice",
             "https://vandebron.recruitee.com/l/en/o/manager-backoffice/c/new, recruitee:vandebron:manager-backoffice",
             "https://careers.phenom.com/us/en/job/12345/senior-engineer, phenom:careers.phenom.com:12345",
-            "https://careers.phenompeople.com/us/en/job/67890, phenom:careers.phenompeople.com:67890"
+            "https://careers.phenompeople.com/us/en/job/67890, phenom:careers.phenompeople.com:67890",
+            "https://coople.bamboohr.com/careers/416, bamboohr:coople:416",
+            "https://jobs.polymer.co/knowt-inc/41992, polymer:knowt-inc:41992",
+            "https://workforcenow.adp.com/mascsr/default/mdf/recruitment/recruitment.html?cid=3596e582-3d6f-4ff5-9ad4-e1274c4b619c&jobId=9206081625003_178, adp:3596e582-3d6f-4ff5-9ad4-e1274c4b619c:9206081625003_178",
+            "https://comfort-keepers.careerplug.com/jobs/3719574, careerplug:comfort-keepers:3719574",
+            "https://careers.hireology.com/seminoletoyota/2947861/description?ref=career_site, hireology:seminoletoyota:2947861"
     })
     void platformJobIdsAreReadFromJobAndApplyUrls(String url, String expected) {
         assertThat(JobIdentity.atsKey(url)).isEqualTo(expected);

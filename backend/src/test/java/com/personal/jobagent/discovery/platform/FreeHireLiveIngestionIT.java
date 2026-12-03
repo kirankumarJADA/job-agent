@@ -35,7 +35,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 @Tag("live")
 @EnabledIfSystemProperty(named = "live.discovery", matches = "true",
         disabledReason = "Live FreeHire ingestion runs only with -Dlive.discovery=true")
-@SpringBootTest(properties = {"app.discovery.scheduler-enabled=false", "app.discovery.max-pages=1"})
+@SpringBootTest(properties = {
+        "app.discovery.scheduler-enabled=false",
+        "app.discovery.max-details-per-run=150",
+        "app.discovery.max-requests-per-run=450"
+})
 @Testcontainers
 class FreeHireLiveIngestionIT {
 
@@ -71,16 +75,35 @@ class FreeHireLiveIngestionIT {
         assertThat(first.complete()).as("FreeHire listings must never be reported complete").isFalse();
         int listed = (Integer) first.counts().get("listed");
         int created = (Integer) first.counts().get("created");
+        int verified = (Integer) first.counts().get("verified_count");
+        int sampleSize = (Integer) first.counts().get("sample_size");
+        int samplesChecked = (Integer) first.counts().get("samples_checked");
         assertThat(listed).as("one real page returned no records").isPositive();
-        assertThat(created).as("no new rows were persisted from a real page").isPositive();
-        assertThat((Integer) first.counts().get("pages")).isEqualTo(1);
-        assertThat((Integer) first.counts().get("skipped_no_employer_url"))
-                .as("every FreeHire record in this page lacked an application URL").isLessThan(listed);
+        assertThat(sampleSize).as("bounded sample must check at least one listing up to 200").isBetween(1, 200);
+        assertThat(samplesChecked).as("bounded adaptive verification checks 1 sample, or 2 when sample 1 yields 0")
+                .isBetween(1, 2);
+        assertThat((Integer) first.counts().get("pages")).isBetween(1, 2);
+        assertThat(first.counts().get("checked_at")).isNotNull();
+        assertThat((Long) first.counts().get("duration_ms")).isGreaterThanOrEqualTo(0L);
+        assertThat(first.counts().get("rejection_reasons")).isNotNull();
 
         List<Map<String, Object>> rows = jdbc.queryForList("""
                 select external_id, title, company_name_raw, application_url, canonical_url, description_text, source_id
                 from jobs where source_id = ? and deleted_at is null
                 """, sourceId);
+        if (verified == 0) {
+            assertThat(created).isZero();
+            assertThat(first.counts().get("verification_outcome")).isEqualTo("NO_VERIFIABLE_LISTINGS");
+            assertThat(first.counts().get("source_health")).isEqualTo("NO_VERIFIABLE_LISTINGS");
+            assertThat(rows).as("unverified listings must never be stored").isEmpty();
+            System.out.println("LIVE FreeHire bounded outcome: NO_VERIFIABLE_LISTINGS " + first.counts());
+            return;
+        }
+
+        assertThat(created).as("verified employer destinations should persist").isPositive();
+        assertThat(first.counts().get("verification_outcome")).isEqualTo("VERIFIED");
+        assertThat((Integer) first.counts().get("skipped_no_employer_url"))
+                .as("every FreeHire record in this sample lacked an application URL").isLessThan(listed);
         assertThat(rows).as("persisted rows must match what was created this run").hasSizeGreaterThanOrEqualTo(created);
         for (Map<String, Object> row : rows) {
             assertThat(row.get("title")).as("title must be real, never fabricated").isNotNull();
@@ -119,16 +142,14 @@ class FreeHireLiveIngestionIT {
                 Integer.class, sourceId);
         assertThat(distinctExternalIdsAfterSecond).as("no duplicate external_id rows after the repeat run")
                 .isEqualTo(countAfterSecond);
-        // The second run's own page may have shifted (newest-first, real postings
-        // arrive between calls), so growth is allowed, but every row from the
-        // first run's set must still be present — nothing was dropped or
-        // incorrectly closed by a second, independently-successful run.
-        Integer stillPresentFromFirstRun = jdbc.queryForObject("""
-                select count(*) from jobs where source_id = ? and deleted_at is null
-                  and external_id in (%s)
-                """.formatted(String.join(",", rows.stream().map(r -> "'" + r.get("external_id") + "'").toList())),
-                Integer.class, sourceId);
-        assertThat(stillPresentFromFirstRun).isEqualTo(countAfterFirst);
+        if (!rows.isEmpty()) {
+            Integer stillPresentFromFirstRun = jdbc.queryForObject("""
+                    select count(*) from jobs where source_id = ? and deleted_at is null
+                      and external_id in (%s)
+                    """.formatted(String.join(",", rows.stream().map(r -> "'" + r.get("external_id") + "'").toList())),
+                    Integer.class, sourceId);
+            assertThat(stillPresentFromFirstRun).isEqualTo(countAfterFirst);
+        }
 
         System.out.println("LIVE FreeHire ingestion " + Map.of(
                 "sourceId", sourceId, "firstRun", first.counts(), "secondRun", second.counts(),

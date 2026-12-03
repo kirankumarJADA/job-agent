@@ -62,6 +62,7 @@ public class PlatformRegistry {
         register(new ProviderBackedAdapter.Ashby(ashby));
         register(new RipplingAdapter());
         register(new MarkupAdapters.Icims());
+        register(new DetailFetchAdapters.BambooHr());
         register(new SinglePayloadAdapters.Workable());
         register(new MarkupAdapters.JazzHr());
         register(new MarkupAdapters.Jobvite());
@@ -70,11 +71,15 @@ public class PlatformRegistry {
         register(new DetailFetchAdapters.SmartRecruiters());
         register(new DetailFetchAdapters.Paylocity());
         register(new DetailFetchAdapters.UltiPro());
+        register(new DetailFetchAdapters.Adp());
         register(new SinglePayloadAdapters.Gem());
         register(new SinglePayloadAdapters.ZohoRecruit());
+        register(new DetailFetchAdapters.CareerPlug());
+        register(new DetailFetchAdapters.Hireology());
         register(new MarkupAdapters.Join());
         register(new DetailFetchAdapters.Phenom());
         register(new SinglePayloadAdapters.Pinpoint());
+        register(new DetailFetchAdapters.Polymer());
         register(new SinglePayloadAdapters.Recruitee());
         register(new MarkupAdapters.Teamtailor());
         // TsentaJobSource is not registered: Tsenta's listing answers 410 Gone (see PlatformKind.TSENTA).
@@ -119,14 +124,9 @@ public class PlatformRegistry {
     }
 
     private static final Map<PlatformKind, Pattern> UNSUPPORTED_HOSTS = Map.of(
-            PlatformKind.BAMBOOHR, Pattern.compile("^[a-z0-9-]+\\.bamboohr\\.com$"),
-            PlatformKind.ADP, Pattern.compile("^(workforcenow|myjobs|recruiting)\\.adp\\.com$"),
-            PlatformKind.DOVER, Pattern.compile("^app\\.dover\\.com$"),
+            PlatformKind.DOVER, Pattern.compile("^(app|jobs)\\.dover\\.com$"),
             PlatformKind.BRASSRING, Pattern.compile("^([a-z0-9-]+-)?sjobs\\.brassring\\.com$"),
-            PlatformKind.CAREERPLUG, Pattern.compile("^[a-z0-9-]+\\.careerplug\\.com$"),
             PlatformKind.DAYFORCE, Pattern.compile("^jobs\\.dayforcehcm\\.com$"),
-            PlatformKind.HIREOLOGY, Pattern.compile("^(careers\\.hireology\\.com|[a-z0-9-]+\\.hireology\\.careers)$"),
-            PlatformKind.POLYMER, Pattern.compile("^jobs\\.polymer\\.co$"),
             PlatformKind.SAP_SUCCESSFACTORS, Pattern.compile("^(career\\d*|[a-z0-9-]+)\\.(successfactors\\.(com|eu)|sapsf\\.(com|eu))$"),
             PlatformKind.TSENTA, Pattern.compile("^(www\\.)?tsenta\\.com$"));
 
