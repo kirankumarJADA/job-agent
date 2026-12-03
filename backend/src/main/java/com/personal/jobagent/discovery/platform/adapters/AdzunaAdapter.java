@@ -110,8 +110,13 @@ public class AdzunaAdapter implements BoardAdapter {
     }
 
     @Override
+    public boolean isConfigured() {
+        return !appId.isEmpty() && !appKey.isEmpty();
+    }
+
+    @Override
     public BoardRef parseIdentifier(String orgIdentifier) {
-        if (appId.isEmpty() || appKey.isEmpty()) {
+        if (!isConfigured()) {
             throw new BoardConfigException(
                     "Adzuna requires app_id and app_key to be configured (app.discovery.adzuna.app-id/app-key) "
                             + "before this source can be run");

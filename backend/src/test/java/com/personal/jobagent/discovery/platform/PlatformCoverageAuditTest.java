@@ -33,7 +33,7 @@ class PlatformCoverageAuditTest {
             "Dover", "Gem", "Zoho Recruit", "BrassRing", "CareerPlug", "Dayforce", "Hireology", "Join", "Phenom", "Pinpoint",
             "Polymer", "Recruitee", "SAP SuccessFactors", "Teamtailor");
 
-    /** Real captured fixtures backing each live adapter. */
+    /** Captured fixtures and documented schema samples for registered adapters. */
     static final Map<PlatformKind, List<String>> FIXTURES = Map.ofEntries(
             Map.entry(PlatformKind.WORKDAY, List.of("workday-list.json", "workday-list-page2.json", "workday-detail.json")),
             Map.entry(PlatformKind.GREENHOUSE, List.of("../greenhouse-board-fixture.json")),
@@ -95,17 +95,18 @@ class PlatformCoverageAuditTest {
     }
 
     @Test
-    void liveValidatedPlatformsAndOnlyThoseHaveARegisteredAdapter() {
+    void onlyLiveOrFixtureValidatedPlatformsHaveARegisteredAdapter() {
         for (PlatformKind kind : PlatformKind.values()) {
             boolean adapter = registry.adapter(kind).isPresent();
             assertThat(adapter).as(kind + " adapter presence must match readiness " + kind.readiness())
-                    .isEqualTo(kind.readiness() == PlatformKind.Readiness.LIVE_VALIDATED);
+                    .isEqualTo(kind.readiness() == PlatformKind.Readiness.LIVE_VALIDATED
+                            || kind.readiness() == PlatformKind.Readiness.FIXTURE_VALIDATED);
             registry.adapter(kind).ifPresent(a -> assertThat(a.kind()).isEqualTo(kind));
         }
     }
 
     @Test
-    void everyLiveAdapterIsBackedByRealFixturesThatExist() throws IOException {
+    void everyRegisteredAdapterHasItsDeclaredFixtures() throws IOException {
         for (PlatformKind kind : registry.supportedKinds()) {
             assertThat(FIXTURES).as(kind + " has no fixtures listed").containsKey(kind);
             for (String name : FIXTURES.get(kind)) {
@@ -153,7 +154,7 @@ class PlatformCoverageAuditTest {
                 PlatformKind.SAP_SUCCESSFACTORS, "https://career4.successfactors.com/career?company=C0004326754P",
                 PlatformKind.TSENTA, "https://tsenta.com/jobs");
         for (PlatformKind kind : PlatformKind.values()) {
-            if (kind.readiness() == PlatformKind.Readiness.LIVE_VALIDATED) continue;
+            if (registry.adapter(kind).isPresent()) continue;
             assertThat(samples).as(kind + " needs a recognition sample").containsKey(kind);
             var recognition = registry.recognize(URI.create(samples.get(kind)));
             assertThat(recognition).as(kind.name()).isPresent();
@@ -185,7 +186,7 @@ class PlatformCoverageAuditTest {
             "https://workwithus.pinpointhq.com/, PINPOINT",
             "https://vandebron.recruitee.com/, RECRUITEE",
             "https://career.teamtailor.com/jobs, TEAMTAILOR"
-            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable — covered by
+            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable â€” covered by
             // unverifiedAndBlockedPlatformsAreStillRecognisedSoImportsCanExplainWhy.
     })
     void everyLivePlatformIsRecognisedFromItsPublicUrl(String url, String kind) {
@@ -199,7 +200,7 @@ class PlatformCoverageAuditTest {
     void theDatabaseAcceptsEveryManifestKind() throws IOException {
         // The CHECK constraint is replaced wholesale by each migration that
         // touches it (drop + re-add), so the CURRENT accepted set is whatever
-        // the LATEST such migration says — V048 (Adzuna) superseded V045
+        // the LATEST such migration says â€” V048 (Adzuna) superseded V045
         // (Arbeitnow), which superseded V044 (FreeHire), which itself
         // superseded V037 (Tsenta + the 30 ATS platforms), with every one of
         // its kinds plus 'ADZUNA'. Reading the latest migration, not an
@@ -219,19 +220,36 @@ class PlatformCoverageAuditTest {
 
     @Test
     void coverageStatusIsDerivedHonestly() {
-        assertThat(PlatformCoverageService.status(PlatformKind.BRASSRING, false, 3, 0))
+        BoardAdapter workday = registry.adapter(PlatformKind.WORKDAY).orElseThrow();
+        assertThat(PlatformCoverageService.status(PlatformKind.BRASSRING, null, 3, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.BLOCKED);
-        assertThat(PlatformCoverageService.status(PlatformKind.DOVER, false, 1, 0))
+        assertThat(PlatformCoverageService.status(PlatformKind.DOVER, null, 1, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.UNVERIFIED);
-        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, true, 0, 0))
+        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, workday, 0, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.NEEDS_BOARD_CONFIGURATION);
-        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, true, 2, 2))
+        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, workday, 2, 2, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.TEMPORARILY_UNAVAILABLE);
-        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, true, 2, 1))
+        assertThat(PlatformCoverageService.status(PlatformKind.WORKDAY, workday, 2, 1, 1))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.SUPPORTED);
         // An adapter is never SUPPORTED on readiness alone.
-        assertThat(PlatformCoverageService.status(PlatformKind.LEVER, false, 2, 0))
+        assertThat(PlatformCoverageService.status(PlatformKind.LEVER, null, 2, 0, 0))
                 .isEqualTo(PlatformCoverageService.CoverageStatus.UNVERIFIED);
+    }
+
+    @Test
+    void keyedSourceRequiresConfigurationAndASuccessfulEnabledSource() {
+        PlatformKind kind = PlatformKind.ADZUNA;
+        assertThat(kind.readiness()).isEqualTo(PlatformKind.Readiness.FIXTURE_VALIDATED);
+        BoardAdapter missingKeys = registry.adapter(kind).orElseThrow();
+        assertThat(PlatformCoverageService.status(kind, missingKeys, 1, 0, 1))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.NEEDS_BOARD_CONFIGURATION);
+        BoardAdapter configured = new PlatformRegistry(40, "fixture-id", "fixture-key").adapter(kind).orElseThrow();
+        assertThat(PlatformCoverageService.status(kind, configured, 2, 1, 0))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.UNVERIFIED);
+        assertThat(PlatformCoverageService.status(kind, configured, 2, 2, 0))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.TEMPORARILY_UNAVAILABLE);
+        assertThat(PlatformCoverageService.status(kind, configured, 2, 1, 1))
+                .isEqualTo(PlatformCoverageService.CoverageStatus.SUPPORTED);
     }
 
     @Test

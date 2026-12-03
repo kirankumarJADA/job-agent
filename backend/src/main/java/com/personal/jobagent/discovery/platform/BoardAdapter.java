@@ -22,6 +22,9 @@ public interface BoardAdapter {
 
     PlatformKind kind();
 
+    /** Whether installation-wide settings required to fetch this platform are present. */
+    default boolean isConfigured() { return true; }
+
     /** Board reference for a public URL on this platform, or empty when the URL is not one of ours. */
     Optional<BoardRef> recognize(URI url);
 

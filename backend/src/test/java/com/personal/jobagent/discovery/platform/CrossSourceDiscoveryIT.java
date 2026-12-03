@@ -449,7 +449,7 @@ class CrossSourceDiscoveryIT {
         boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(deletedAt(gem, "2")).isNull();
 
-        // A complete listing without posting 2: the only source no longer lists it → removed.
+        // A complete listing without posting 2: the only source no longer lists it â†’ removed.
         a.listing = BoardAdapter.ListingResult.complete(List.of(posting(board, "1")), 1, null);
         var report = boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(report.counts().get("removed")).isEqualTo(1);
@@ -459,7 +459,7 @@ class CrossSourceDiscoveryIT {
                 select source_status from job_source_observations where source_id = ? and external_job_id = '2'
                 """, String.class, gem)).isEqualTo("MISSING");
 
-        // Listed again → restored automatically.
+        // Listed again â†’ restored automatically.
         a.listing = BoardAdapter.ListingResult.complete(List.of(posting(board, "1"), posting(board, "2")), 1, null);
         boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(deletedAt(gem, "2")).isNull();
@@ -592,6 +592,23 @@ class CrossSourceDiscoveryIT {
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(body).contains(term, "Acme Ltd", employerUrl)
                 .doesNotContainIgnoringCase("tsenta").doesNotContain("source_name", "source_kind", "canonical_url", "external_id");
+    }
+
+    @Test
+    @org.springframework.transaction.annotation.Transactional
+    void coverageRequiresSuccessfulEnabledAdzunaSource() {
+        jdbc.update("update job_sources set enabled = false where kind = 'ADZUNA'");
+        UUID country = source("ADZUNA", "coverage-" + unique());
+        PlatformCoverageService coverage = new PlatformCoverageService(jdbc, new PlatformRegistry(40, "fixture-id", "fixture-key"));
+        java.util.function.Supplier<Object> status = () -> coverage.coverage().stream()
+                .filter(row -> "ADZUNA".equals(row.get("kind"))).findFirst().orElseThrow().get("status");
+        assertThat(status.get()).isEqualTo("UNVERIFIED");
+        jdbc.update("update job_sources set last_success_at = now() where id = ?", country);
+        assertThat(status.get()).isEqualTo("SUPPORTED");
+        jdbc.update("update job_sources set failure_streak = 1 where id = ?", country);
+        assertThat(status.get()).isEqualTo("TEMPORARILY_UNAVAILABLE");
+        jdbc.update("update job_sources set enabled = false where id = ?", country);
+        assertThat(status.get()).isEqualTo("NEEDS_BOARD_CONFIGURATION");
     }
 
     @Test

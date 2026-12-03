@@ -598,13 +598,13 @@ discovered from a platform until a board is configured.
 | 28 | Recruitee | LIVE_VALIDATED | `{sub}.recruitee.com/api/offers/` | subdomain | vandebron | yes |
 | 29 | SAP SuccessFactors | UNVERIFIED | Classic career sites render jobs client-side; no stable public listing endpoint validated | — | — | — |
 | 30 | Teamtailor | LIVE_VALIDATED | `{host}/jobs.rss` (full descriptions) | `*.teamtailor.com` host | career.teamtailor.com | **never** (feed not documented as exhaustive) |
-| 31 | Tsenta (aggregator) | LIVE_VALIDATED | Public SSR pages (see 12.4) | scope `jobs`, `jobs/remote`, `jobs/internships`, `jobs/entry-level` | tsenta.com/jobs | **never** |
-| 32 | FreeHire (aggregator) | LIVE_VALIDATED | Keyless public REST API, `GET /api/v1/agent/jobs/search` (see 12.6) | `category` facet value, e.g. `software_engineering`, `backend`, `frontend`, `fullstack`, `devops` | freehire.me/api/v1 | **never** |
+| 31 | Tsenta (aggregator) | BLOCKED | Public listing returned HTTP 410. Adapter registration is disabled. | — | tsenta.com/jobs | **never** |
+| 32 | FreeHire (aggregator) | LIVE_VALIDATED | Keyless public REST API, `GET /api/v1/agent/jobs/search` | category facet | freehire.me/api/v1 | **never** |
+| 33 | Arbeitnow (aggregator) | LIVE_VALIDATED | Public jobs API, bounded referral verification | `jobs` | arbeitnow.com | **never** |
+| 34 | Adzuna (aggregator) | FIXTURE_VALIDATED | Documented keyed search API, tested with schema samples | credentials and supported country | api.adzuna.com | **never** |
 
-Totals: 21 of 30 ATS platforms LIVE_VALIDATED (adapter + real fixtures + live fetch), 8
-UNVERIFIED, 1 BLOCKED; Tsenta and FreeHire both LIVE_VALIDATED (added later, Robin x Tsenta
-continuation — see 12.6; the 21/8/1 ATS-platform split above is unaffected since both
-aggregators are excluded from that count, same as Tsenta always was). Unverified/blocked platforms have **no adapter** —
+Of 30 ATS platforms, 21 have live validation, eight are unverified and one is blocked. Four aggregators are tracked separately.
+Unverified/blocked platforms have **no registered adapter** —
 no placeholder that returns nothing or fake data — but their URLs are still recognised, so an
 import explains exactly which platform it is and why it cannot be followed yet.
 

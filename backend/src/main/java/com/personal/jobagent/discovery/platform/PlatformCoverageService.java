@@ -18,7 +18,8 @@ import java.util.Map;
  *   <li>{@code TEMPORARILY_UNAVAILABLE} — every configured, enabled source of this platform
  *       failed its most recent run;</li>
  *   <li>{@code SUPPORTED} — live-validated adapter with at least one enabled source whose
- *       most recent run did not fail (or that has not run yet).</li>
+ *       most recent run did not fail (or that has not run yet). A fixture-validated
+ *       adapter requires credentials and a successful, currently healthy source.</li>
  * </ul>
  * This is an operations surface (Sources page), never part of a candidate's job view.
  */
@@ -41,6 +42,8 @@ public class PlatformCoverageService {
                 select kind,
                        count(*) filter (where enabled and policy <> 'DISABLED') as enabled_sources,
                        count(*) filter (where enabled and policy <> 'DISABLED' and failure_streak > 0) as failing_sources,
+                       count(*) filter (where enabled and policy <> 'DISABLED' and failure_streak = 0
+                                             and last_success_at is not null) as healthy_sources,
                        count(*) as configured_sources,
                        max(last_success_at) as last_success_at
                 from job_sources group by kind
@@ -52,15 +55,15 @@ public class PlatformCoverageService {
             Map<String, Object> s = stats.getOrDefault(kind.name(), Map.of());
             long enabled = number(s.get("enabled_sources"));
             long failing = number(s.get("failing_sources"));
-            boolean adapter = registry.adapter(kind).isPresent();
+            BoardAdapter adapter = registry.adapter(kind).orElse(null);
             Map<String, Object> row = new LinkedHashMap<>();
             row.put("kind", kind.name());
             row.put("name", kind.displayName());
             row.put("group", kind.group().name());
             row.put("aliases", kind.aliases());
             row.put("readiness", kind.readiness().name());
-            row.put("adapter", adapter);
-            row.put("status", status(kind, adapter, enabled, failing).name());
+            row.put("adapter", adapter != null);
+            row.put("status", status(kind, adapter, enabled, failing, number(s.get("healthy_sources"))).name());
             row.put("configuration", kind.configHint());
             row.put("configured_sources", number(s.get("configured_sources")));
             row.put("enabled_sources", enabled);
@@ -71,11 +74,14 @@ public class PlatformCoverageService {
         return rows;
     }
 
-    static CoverageStatus status(PlatformKind kind, boolean adapter, long enabledSources, long failingSources) {
+    static CoverageStatus status(PlatformKind kind, BoardAdapter adapter, long enabledSources, long failingSources, long healthySources) {
         if (kind.readiness() == PlatformKind.Readiness.BLOCKED) return CoverageStatus.BLOCKED;
-        if (kind.readiness() == PlatformKind.Readiness.UNVERIFIED || !adapter) return CoverageStatus.UNVERIFIED;
-        if (enabledSources == 0) return CoverageStatus.NEEDS_BOARD_CONFIGURATION;
+        if (kind.readiness() == PlatformKind.Readiness.UNVERIFIED || adapter == null) return CoverageStatus.UNVERIFIED;
+        if (enabledSources == 0 || !adapter.isConfigured()) return CoverageStatus.NEEDS_BOARD_CONFIGURATION;
         if (failingSources >= enabledSources) return CoverageStatus.TEMPORARILY_UNAVAILABLE;
+        if (kind.readiness() == PlatformKind.Readiness.FIXTURE_VALIDATED && healthySources == 0) {
+            return CoverageStatus.UNVERIFIED;
+        }
         return CoverageStatus.SUPPORTED;
     }
 

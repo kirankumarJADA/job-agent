@@ -847,7 +847,7 @@ export interface PlatformCoverage {
   name: string;
   group: 'A' | 'B' | 'C' | 'AGGREGATOR';
   aliases: string[];
-  readiness: 'LIVE_VALIDATED' | 'UNVERIFIED' | 'BLOCKED';
+  readiness: 'LIVE_VALIDATED' | 'FIXTURE_VALIDATED' | 'UNVERIFIED' | 'BLOCKED';
   adapter: boolean;
   status: 'SUPPORTED' | 'NEEDS_BOARD_CONFIGURATION' | 'TEMPORARILY_UNAVAILABLE' | 'BLOCKED' | 'UNVERIFIED';
   configuration: string;

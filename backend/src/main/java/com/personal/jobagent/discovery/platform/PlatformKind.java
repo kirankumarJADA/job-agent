@@ -33,6 +33,8 @@ import java.util.Optional;
  *   <li>{@code LIVE_VALIDATED} — a real adapter exists, its parsers are tested
  *       against fixtures captured from a real public board, and the endpoint
  *       was fetched live during this phase;</li>
+ *   <li>{@code FIXTURE_VALIDATED} — tested against documented schema samples;
+ *       a live run requires operator credentials;</li>
  *   <li>{@code UNVERIFIED} — no adapter is registered: either no public
  *       listing endpoint could be confirmed or no public tenant with live
  *       openings was found to validate the job schema against;</li>
@@ -126,13 +128,13 @@ public enum PlatformKind {
     ARBEITNOW("Arbeitnow", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
             "fixed identifier 'jobs' — one global catalogue, no per-category partition",
             List.of("arbeitnow.com")),
-    ADZUNA("Adzuna", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
-            "ISO-3166-1 alpha-2 country code Adzuna supports, e.g. gb, us, de — one source row per country",
+    ADZUNA("Adzuna", Group.AGGREGATOR, Readiness.FIXTURE_VALIDATED,
+            "Set app.discovery.adzuna.app-id and app-key and configure one supported country per source, e.g. gb, us, de",
             List.of("adzuna.com"));
 
     public enum Group { A, B, C, AGGREGATOR }
 
-    public enum Readiness { LIVE_VALIDATED, UNVERIFIED, BLOCKED }
+    public enum Readiness { LIVE_VALIDATED, FIXTURE_VALIDATED, UNVERIFIED, BLOCKED }
 
     private final String displayName;
     private final Group group;

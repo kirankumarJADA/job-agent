@@ -354,7 +354,7 @@ class PlatformAdapterFixtureTest {
             NormalizedJob j = detail(a, b, first(r), f);
             assertThat(j.applicationUrl()).isEqualTo("https://eeho.fa.us2.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_45001/job/331138");
             assertThat(j.postedAt()).isEqualTo(Instant.parse("2026-10-08T20:59:40Z"));
-            assertThat(j.descriptionText()).contains("Oracle Health");
+            assertThat(j.descriptionText()).contains("Oracle Health", "No visa sponsorship available");
         }
 
         @Test

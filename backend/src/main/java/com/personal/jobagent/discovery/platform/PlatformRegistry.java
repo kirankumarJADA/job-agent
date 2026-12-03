@@ -29,7 +29,7 @@ import java.util.regex.Pattern;
  * registry — the scheduler, the health check, {@code /discovery/run} and the
  * URL import all resolve adapters through this class.
  *
- * <p>Only platforms whose readiness is {@code LIVE_VALIDATED} have an adapter
+ * <p>Only platforms with live or fixture validation have an adapter
  * (enforced by {@code PlatformCoverageAuditTest}). Unverified and blocked
  * platforms are still RECOGNISED from their URLs so an import can tell the
  * candidate exactly which platform it is and why it cannot be fetched yet.
