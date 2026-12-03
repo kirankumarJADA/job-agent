@@ -186,7 +186,7 @@ class PlatformCoverageAuditTest {
             "https://workwithus.pinpointhq.com/, PINPOINT",
             "https://vandebron.recruitee.com/, RECRUITEE",
             "https://career.teamtailor.com/jobs, TEAMTAILOR"
-            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable â€” covered by
+            // Tsenta is BLOCKED (listing removed, 410 Gone): it is recognised but not fetchable — covered by
             // unverifiedAndBlockedPlatformsAreStillRecognisedSoImportsCanExplainWhy.
     })
     void everyLivePlatformIsRecognisedFromItsPublicUrl(String url, String kind) {
@@ -200,7 +200,7 @@ class PlatformCoverageAuditTest {
     void theDatabaseAcceptsEveryManifestKind() throws IOException {
         // The CHECK constraint is replaced wholesale by each migration that
         // touches it (drop + re-add), so the CURRENT accepted set is whatever
-        // the LATEST such migration says â€” V048 (Adzuna) superseded V045
+        // the LATEST such migration says — V048 (Adzuna) superseded V045
         // (Arbeitnow), which superseded V044 (FreeHire), which itself
         // superseded V037 (Tsenta + the 30 ATS platforms), with every one of
         // its kinds plus 'ADZUNA'. Reading the latest migration, not an

@@ -68,17 +68,19 @@ class CrossSourceDiscoveryIT {
     private UUID ats;
     private UUID ats2;
     private UUID aggregator;
-    private MockHttpSession session;
 
     @BeforeEach
-    void setUp() throws Exception {
+    void setUp() {
         ats = source("GREENHOUSE", "xs-acme-" + UUID.randomUUID().toString().substring(0, 8));
         ats2 = source("LEVER", "xs-acme-" + UUID.randomUUID().toString().substring(0, 8));
         aggregator = source("TSENTA", "jobs-" + UUID.randomUUID().toString().substring(0, 8));
+    }
+
+    private MockHttpSession login() throws Exception {
         MvcResult login = mockMvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"dev@example.local\",\"password\":\"DevPassword123!\"}"))
                 .andExpect(status().isOk()).andReturn();
-        session = (MockHttpSession) login.getRequest().getSession(false);
+        return (MockHttpSession) login.getRequest().getSession(false);
     }
 
     private UUID source(String kind, String org) {
@@ -111,6 +113,24 @@ class CrossSourceDiscoveryIT {
         assertThat(jdbc.queryForObject("select source_status from job_source_observations where job_id=?", String.class, job))
                 .isEqualTo("SEEN");
         assertThat(jdbc.queryForObject("select deleted_at is null from jobs where id=?", Boolean.class, job)).isTrue();
+    }
+
+    @Test
+    void historicalGenericExtractionNeedsFreshDestinationEvidenceForMatch() {
+        String id = unique();
+        String url = "https://boards.greenhouse.io/acme/jobs/" + id;
+        UUID job = ingest(ats, id, "Engineer", "Description", url, url).jobId();
+        jdbc.update("update job_source_observations set last_detail_at = null where job_id = ?", job);
+        jdbc.update("""
+                insert into job_source_observations (id,job_id,source_type,provider,source_url,external_job_id,
+                    extraction_confidence,last_seen_at)
+                values (?,?,'WEB','our-own-scraper',?,?,1,now())
+                """, UUID.randomUUID(), job, url, id);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
+        ingest(ats, id, "Engineer", "Description", url, url);
+        assertThat(handoff.findForDiscoveryMatch(job)).isPresent();
+        jdbc.update("update jobs set application_url='https://www.linkedin.com/jobs/search/' where id=?", job);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
     }
 
     @Test
@@ -449,7 +469,7 @@ class CrossSourceDiscoveryIT {
         boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(deletedAt(gem, "2")).isNull();
 
-        // A complete listing without posting 2: the only source no longer lists it â†’ removed.
+        // A complete listing without posting 2: the only source no longer lists it → removed.
         a.listing = BoardAdapter.ListingResult.complete(List.of(posting(board, "1")), 1, null);
         var report = boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(report.counts().get("removed")).isEqualTo(1);
@@ -459,7 +479,7 @@ class CrossSourceDiscoveryIT {
                 select source_status from job_source_observations where source_id = ? and external_job_id = '2'
                 """, String.class, gem)).isEqualTo("MISSING");
 
-        // Listed again â†’ restored automatically.
+        // Listed again → restored automatically.
         a.listing = BoardAdapter.ListingResult.complete(List.of(posting(board, "1"), posting(board, "2")), 1, null);
         boards.run(gem, a, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
         assertThat(deletedAt(gem, "2")).isNull();
@@ -588,7 +608,7 @@ class CrossSourceDiscoveryIT {
         String term = "Quillfeather" + n;
         String employerUrl = "https://acme" + n + ".example.com/careers/" + n;
         ingest(aggregator, "ts-" + n, term + " Engineer", "Body", employerUrl, "https://tsenta.com/jobs/" + n);
-        String body = mockMvc.perform(get("/api/v1/jobs?q=" + term).session(session))
+        String body = mockMvc.perform(get("/api/v1/jobs?q=" + term).session(login()))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(body).contains(term, "Acme Ltd", employerUrl)
                 .doesNotContainIgnoringCase("tsenta").doesNotContain("source_name", "source_kind", "canonical_url", "external_id");
@@ -613,6 +633,7 @@ class CrossSourceDiscoveryIT {
 
     @Test
     void operatorEndpointsExposeCoverageAndImportIsSsrfSafe() throws Exception {
+        MockHttpSession session = login();
         String coverage = mockMvc.perform(get("/api/v1/sources/coverage").session(session))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         assertThat(coverage).contains("\"WORKDAY\"", "\"TSENTA\"", "\"BLOCKED\"", "\"UNVERIFIED\"");

@@ -186,7 +186,7 @@ public class JobDiscoveryService {
         java.sql.Timestamp postedAtTs = cmd.postedAt() == null ? null : java.sql.Timestamp.from(cmd.postedAt());
         String contentHash = sha256(cmd.title() + "\n" + cmd.descriptionText());
         // Aggregator pages are provenance, never the employer's application page.
-        String applicationUrl = JobIdentity.isJobBoardUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        String applicationUrl = JobIdentity.isThirdPartyJobSite(cmd.applicationUrl()) ? null : cmd.applicationUrl();
 
         List<JobIdentity.Key> keys = JobIdentity.keys(cmd.sourceId(), cmd.externalId(), cmd.canonicalUrl(),
                 applicationUrl, cmd.companyNameRaw(), cmd.requisitionId());
@@ -443,7 +443,7 @@ public class JobDiscoveryService {
     }
 
     private void recordObservation(UUID jobId, IngestJobCommand cmd, String contentHash) {
-        String destination = JobIdentity.isJobBoardUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        String destination = JobIdentity.isThirdPartyJobSite(cmd.applicationUrl()) ? null : cmd.applicationUrl();
         jdbcTemplate.update("""
                 insert into job_source_observations
                     (id,job_id,source_type,provider,source_url,external_job_id,content_hash,extraction_hash,

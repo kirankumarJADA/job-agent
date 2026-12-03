@@ -20,7 +20,7 @@ import java.util.Set;
  * on the hiring organisation's own domain (or, on a known ATS without JSON-LD, the vacancy heading and employer name).
  * Anything else leaves {@link NormalizedJob#applicationUrl()} null. No URL is ever constructed or guessed.
  */
-final class EmployerDestination {
+public final class EmployerDestination {
     private EmployerDestination() {}
 
     /** What the bounded check found for one listing. */
@@ -44,16 +44,30 @@ final class EmployerDestination {
     }
 
     static Result check(PlatformKind kind, NormalizedJob listing, BoardAdapter.CrawlContext context) {
-        NormalizedJob.Builder result = listing.toBuilder().applicationUrl(null);
         boolean hostedListing = kind == PlatformKind.ARBEITNOW || kind == PlatformKind.ADZUNA;
         String start = hostedListing ? listing.sourceUrl() : listing.applicationUrl();
         if (start == null && kind == PlatformKind.FREEHIRE) start = listing.sourceUrl();
+        return checkPage(listing, context, start, kind == PlatformKind.ARBEITNOW);
+    }
+
+    /** Generic extractors can propose a URL. Only the final employer vacancy page can confirm it. */
+    public static String verifyExtracted(String title, String employer, String candidate, String source, SafeHttpClient http) {
+        String start = Normalize.httpUrlOrNull(candidate);
+        if (start == null || JobIdentity.employerKey(employer) == null) return null;
+        NormalizedJob listing = NormalizedJob.builder(null, title).employer(employer).sourceUrl(source).build();
+        var context = new BoardAdapter.CrawlContext(http, 1, null, employer);
+        return checkPage(listing, context, start, false).job().applicationUrl();
+    }
+
+    private static Result checkPage(NormalizedJob listing, BoardAdapter.CrawlContext context, String start,
+                                    boolean followArbeitnowButton) {
+        NormalizedJob.Builder result = listing.toBuilder().applicationUrl(null);
         if (start == null) return new Result(result.build(), Outcome.UNVERIFIED);
 
         try {
             SafeHttpClient.Page page = context.http().getPage(URI.create(start), SafeHttpClient.Accept.HTML);
             Document doc = Parsing.html(page.body(), page.uri().toString());
-            if (kind == PlatformKind.ARBEITNOW && JobIdentity.isJobBoardUrl(page.uri().toString())) {
+            if (followArbeitnowButton && JobIdentity.isJobBoardUrl(page.uri().toString())) {
                 Set<String> targets = new LinkedHashSet<>();
                 for (Element link : doc.select("a[href]:has([data-apply-button]), a[data-apply-button][href]")) {
                     String href = Normalize.httpUrlOrNull(link.absUrl("href"));
