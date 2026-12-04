@@ -86,14 +86,16 @@ class AdzunaLiveIngestionIT {
         assertThat(created).as("no new rows were persisted from a real page").isPositive();
 
         java.util.List<Map<String, Object>> rows = jdbc.queryForList("""
-                select external_id, title, application_url, description_text from jobs
+                select external_id, title, application_url, canonical_url, description_text from jobs
                 where source_id = ? and deleted_at is null
                 """, sourceId);
         assertThat(rows).as("persisted rows must match what was created this run").hasSizeGreaterThanOrEqualTo(created);
         for (Map<String, Object> row : rows) {
             assertThat(row.get("title")).as("title must be real, never fabricated").isNotNull();
-            assertThat(row.get("application_url")).as("Adzuna's own redirect URL must be preserved, not dropped").isNotNull();
-            assertThat(String.valueOf(row.get("application_url"))).matches("https://www\\.adzuna\\.[a-z.]+/.*");
+            assertThat(row.get("application_url")).isNotNull();
+            assertThat(JobIdentity.isThirdPartyJobSite(String.valueOf(row.get("application_url"))))
+                    .as("stored destination %s is another job board", row.get("application_url")).isFalse();
+            assertThat(JobIdentity.isJobBoardUrl(String.valueOf(row.get("canonical_url")))).isTrue();
         }
 
         BoardDiscoveryService.SourceRunReport second = boards.run(sourceId, BoardDiscoveryService.Mode.MANUAL);

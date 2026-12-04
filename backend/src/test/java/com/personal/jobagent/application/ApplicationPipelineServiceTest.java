@@ -79,6 +79,7 @@ class ApplicationPipelineServiceTest {
                 null, null, null, "A role.", List.of(), "https://example.com", "https://example.com",
                 java.time.Instant.now(), "DISCOVERED");
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(defaultJob));
+        when(jobRepository.findForDiscoveryMatch(JOB)).thenReturn(Optional.of(defaultJob));
         when(hardFilterService.evaluate(any(JobRecord.class), any())).thenReturn(HardFilterResult.pass());
     }
 

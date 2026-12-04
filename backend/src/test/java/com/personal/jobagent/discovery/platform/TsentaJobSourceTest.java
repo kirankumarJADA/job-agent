@@ -118,14 +118,9 @@ class TsentaJobSourceTest {
         assertThat(robotsAllow("User-agent: other\nDisallow: /\n\nUser-agent: *\nAllow: /\n", "/jobs")).isTrue();
     }
 
+    /** Tsenta reads its robots.txt through the shared RFC 9309 evaluator. */
     private static boolean robotsAllow(String robots, String path) {
-        try {
-            var m = TsentaJobSource.class.getDeclaredMethod("robotsAllow", String.class, String.class);
-            m.setAccessible(true);
-            return (boolean) m.invoke(null, robots, path);
-        } catch (ReflectiveOperationException e) {
-            throw new IllegalStateException(e);
-        }
+        return RobotsTxt.allows(robots, path);
     }
 
     @Test

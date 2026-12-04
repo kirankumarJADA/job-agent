@@ -66,6 +66,39 @@ class SafeHttpClientTest {
     }
 
     @Test
+    void aFailureNamesTheHopThatFailedWithoutItsQuery() {
+        FixtureHttp f = new FixtureHttp()
+                .on("GET", "api.board.example", redirect("https://careers.employer.example/jobs/42?app_key=SECRET-KEY&x=1"))
+                .on("GET", "careers.employer.example", status(403));
+        var e = fails(() -> f.client().get(URI.create("https://api.board.example/go/42?app_id=ID&app_key=OTHER-SECRET"),
+                SafeHttpClient.Accept.HTML));
+        assertThat(e.category()).isEqualTo(FailureCategory.ACCESS_DENIED);
+        assertThat(e.uri()).hasToString("https://careers.employer.example/jobs/42");
+        assertThat(String.valueOf(e.uri())).doesNotContain("SECRET").doesNotContain("app_key");
+    }
+
+    @Test
+    void aGateAdmitsEveryHopBeforeItIsSentAndARefusedRequestIsNeverSent() {
+        List<String> admitted = new ArrayList<>();
+        FixtureHttp f = new FixtureHttp()
+                .on("GET", "api.board.example", redirect("https://careers.employer.example/jobs/42"))
+                .on("GET", "careers.employer.example", html("<h1>Engineer</h1>"));
+        f.client().withGate((uri, deadline) -> admitted.add(uri.getHost()))
+                .get(URI.create("https://api.board.example/go/42"), SafeHttpClient.Accept.HTML);
+        assertThat(admitted).containsExactly("api.board.example", "careers.employer.example");
+
+        FixtureHttp g = new FixtureHttp().on("GET", "api.board.example", html("never served"));
+        SafeHttpClient refusing = g.client().withGate((uri, deadline) -> {
+            throw new SafeHttpClient.FetchException(FailureCategory.BUDGET_EXHAUSTED, "allowance in use", 0);
+        }).withDeadline(System.nanoTime() + TimeUnit.SECONDS.toNanos(30)).withTimeout(Duration.ofSeconds(5));
+        var e = fails(() -> refusing.get(URI.create("https://api.board.example/go/42"), SafeHttpClient.Accept.HTML));
+        assertThat(e.category()).isEqualTo(FailureCategory.BUDGET_EXHAUSTED);
+        assertThat(e.uri()).hasToString("https://api.board.example/go/42");
+        assertThat(g.requests).isEmpty();
+        assertThat(refusing.requestsMade()).isZero();
+    }
+
+    @Test
     void redirectsToHttpAreRefusedAndChainsAreBounded() {
         FixtureHttp toHttp = new FixtureHttp().on("GET", "a.example.com", redirect("http://a.example.com/plain"));
         assertThat(fails(() -> toHttp.client().get(URI.create("https://a.example.com/"), SafeHttpClient.Accept.JSON)).category())

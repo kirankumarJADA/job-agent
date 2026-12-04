@@ -1,0 +1,47 @@
+{
+  "meta": {
+    "totalCount": 9
+  },
+  "result": [
+    {
+      "id": "416",
+      "jobOpeningName": "New Business Manager",
+      "departmentId": "19167",
+      "departmentLabel": "Commercial",
+      "employmentStatusLabel": "Full-Time",
+      "employmentType": null,
+      "location": {
+        "city": "Zurich",
+        "state": "Zurich"
+      },
+      "atsLocation": {
+        "country": null,
+        "state": null,
+        "province": null,
+        "city": null
+      },
+      "isRemote": null,
+      "locationType": "2"
+    },
+    {
+      "id": "421",
+      "jobOpeningName": "Senior Account Manager",
+      "departmentId": "19167",
+      "departmentLabel": "Commercial",
+      "employmentStatusLabel": "Full-Time",
+      "employmentType": null,
+      "location": {
+        "city": "Zurich",
+        "state": "Zurich"
+      },
+      "atsLocation": {
+        "country": null,
+        "state": null,
+        "province": null,
+        "city": null
+      },
+      "isRemote": null,
+      "locationType": "2"
+    }
+  ]
+}

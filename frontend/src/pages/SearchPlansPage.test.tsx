@@ -208,6 +208,32 @@ describe('SearchPlansPage', () => {
     expect(screen.getByText('Fullstack React Search')).toBeTruthy();
   });
 
+  it('sends each target board\'s weight with the plan so the result budget is shared as configured', async () => {
+    mockedFetchSearchPlans.mockResolvedValueOnce([mockPlan1]);
+    mockedCreateSearchPlan.mockResolvedValueOnce({ ...mockPlan1, id: 'sp-weights', name: 'Weighted Search' });
+
+    renderPage();
+    await waitFor(() => {
+      expect(screen.getByText('UK Backend Senior Search')).toBeTruthy();
+    });
+    fireEvent.click(screen.getByRole('button', { name: /Create Search Plan/i }));
+    fireEvent.change(screen.getByLabelText(/Plan Name \*/i), { target: { value: 'Weighted Search' } });
+    fireEvent.change(screen.getByLabelText(/Target Roles & Titles \*/i), { target: { value: 'Platform Engineer' } });
+
+    const adzunaWeight = screen.getByLabelText('ADZUNA weight') as HTMLInputElement;
+    expect(adzunaWeight.value).toBe('1');
+    fireEvent.change(adzunaWeight, { target: { value: '3' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Create Plan' }));
+
+    await waitFor(() => {
+      expect(mockedCreateSearchPlan).toHaveBeenCalledWith(
+        expect.objectContaining({
+          queryFacets: expect.objectContaining({ sourceWeights: { ADZUNA: 3 } }),
+        })
+      );
+    });
+  });
+
   it('executes Run Now and displays execution summary banner with provider transparency', async () => {
     mockedFetchSearchPlans.mockResolvedValueOnce([mockPlan1]);
     const summary: SearchPlanExecutionSummary = {

@@ -993,7 +993,9 @@ async function inspectLiveFormDomOnce(page) {
     ).length > 0 || /verify you are human|complete the captcha|cloudflare turnstile/.test(bodyText);
 
     const passwordInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter((el) => isElementVisible(el));
-    const authenticatorMfaPresent = /two-factor|2fa|authenticator\s*(?:app|code)|google\s*authenticator|authy|totp|security\s*key|sms\s*(?:code|otp|verification)|verification\s*code\s*(?:on|from)\s*(?:your\s*)?(?:phone|authenticator)/i.test(bodyText);
+    // 2fa, authy and totp count only as whole words: a page showing an id or file name such as
+    // "cv-01a23870-c2fa-....pdf" is not asking for a second factor (a CI run stopped on exactly that).
+    const authenticatorMfaPresent = /two-factor|\b2fa\b|authenticator\s*(?:app|code)|google\s*authenticator|\bauthy\b|\btotp\b|security\s*key|sms\s*(?:code|otp|verification)|verification\s*code\s*(?:on|from)\s*(?:your\s*)?(?:phone|authenticator)/i.test(bodyText);
     const emailContextHint = /e-?mail|inbox|sent\s*(?:a|you\s*a|to)\s*(?:.*?)(?:code|link|otp)|verify\s*(?:your\s*)?e-?mail|confirm\s*(?:your\s*)?e-?mail|check\s*(?:your\s*)?e-?mail/i.test(bodyText);
 
     let emailVerification = { present: false, verified: false, ambiguous: false, hasOtpInput: false, waitingForLinkOnly: false };

@@ -11,7 +11,6 @@ import com.personal.jobagent.discovery.platform.adapters.MarkupAdapters;
 import com.personal.jobagent.discovery.platform.adapters.ProviderBackedAdapter;
 import com.personal.jobagent.discovery.platform.adapters.RipplingAdapter;
 import com.personal.jobagent.discovery.platform.adapters.SinglePayloadAdapters;
-import com.personal.jobagent.discovery.platform.adapters.TsentaJobSource;
 import com.personal.jobagent.discovery.platform.adapters.WorkdayAdapter;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Component;
@@ -30,7 +29,7 @@ import java.util.regex.Pattern;
  * registry — the scheduler, the health check, {@code /discovery/run} and the
  * URL import all resolve adapters through this class.
  *
- * <p>Only platforms whose readiness is {@code LIVE_VALIDATED} have an adapter
+ * <p>Only platforms with live or fixture validation have an adapter
  * (enforced by {@code PlatformCoverageAuditTest}). Unverified and blocked
  * platforms are still RECOGNISED from their URLs so an import can tell the
  * candidate exactly which platform it is and why it cannot be fetched yet.
@@ -63,6 +62,7 @@ public class PlatformRegistry {
         register(new ProviderBackedAdapter.Ashby(ashby));
         register(new RipplingAdapter());
         register(new MarkupAdapters.Icims());
+        register(new DetailFetchAdapters.BambooHr());
         register(new SinglePayloadAdapters.Workable());
         register(new MarkupAdapters.JazzHr());
         register(new MarkupAdapters.Jobvite());
@@ -71,14 +71,19 @@ public class PlatformRegistry {
         register(new DetailFetchAdapters.SmartRecruiters());
         register(new DetailFetchAdapters.Paylocity());
         register(new DetailFetchAdapters.UltiPro());
+        register(new DetailFetchAdapters.Adp());
         register(new SinglePayloadAdapters.Gem());
         register(new SinglePayloadAdapters.ZohoRecruit());
+        register(new DetailFetchAdapters.CareerPlug());
+        register(new DetailFetchAdapters.Hireology());
         register(new MarkupAdapters.Join());
         register(new DetailFetchAdapters.Phenom());
         register(new SinglePayloadAdapters.Pinpoint());
+        register(new DetailFetchAdapters.Polymer());
         register(new SinglePayloadAdapters.Recruitee());
         register(new MarkupAdapters.Teamtailor());
-        register(new TsentaJobSource(tsentaMaxDetails));
+        // TsentaJobSource is not registered: Tsenta's listing answers 410 Gone (see PlatformKind.TSENTA).
+        // tsentaMaxDetails stays a constructor input so its configuration needs no change if it returns.
         register(new FreeHireAdapter());
         register(new ArbeitnowAdapter());
         register(new AdzunaAdapter(adzunaAppId, adzunaAppKey));
@@ -119,15 +124,11 @@ public class PlatformRegistry {
     }
 
     private static final Map<PlatformKind, Pattern> UNSUPPORTED_HOSTS = Map.of(
-            PlatformKind.BAMBOOHR, Pattern.compile("^[a-z0-9-]+\\.bamboohr\\.com$"),
-            PlatformKind.ADP, Pattern.compile("^(workforcenow|myjobs|recruiting)\\.adp\\.com$"),
-            PlatformKind.DOVER, Pattern.compile("^app\\.dover\\.com$"),
+            PlatformKind.DOVER, Pattern.compile("^(app|jobs)\\.dover\\.com$"),
             PlatformKind.BRASSRING, Pattern.compile("^([a-z0-9-]+-)?sjobs\\.brassring\\.com$"),
-            PlatformKind.CAREERPLUG, Pattern.compile("^[a-z0-9-]+\\.careerplug\\.com$"),
             PlatformKind.DAYFORCE, Pattern.compile("^jobs\\.dayforcehcm\\.com$"),
-            PlatformKind.HIREOLOGY, Pattern.compile("^(careers\\.hireology\\.com|[a-z0-9-]+\\.hireology\\.careers)$"),
-            PlatformKind.POLYMER, Pattern.compile("^jobs\\.polymer\\.co$"),
-            PlatformKind.SAP_SUCCESSFACTORS, Pattern.compile("^(career\\d*|[a-z0-9-]+)\\.(successfactors\\.(com|eu)|sapsf\\.(com|eu))$"));
+            PlatformKind.SAP_SUCCESSFACTORS, Pattern.compile("^(career\\d*|[a-z0-9-]+)\\.(successfactors\\.(com|eu)|sapsf\\.(com|eu))$"),
+            PlatformKind.TSENTA, Pattern.compile("^(www\\.)?tsenta\\.com$"));
 
     static Optional<PlatformKind> identifyUnsupported(URI url) {
         String host = url.getHost() == null ? "" : url.getHost().toLowerCase(Locale.ROOT);

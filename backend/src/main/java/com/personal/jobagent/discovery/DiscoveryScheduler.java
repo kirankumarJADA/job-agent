@@ -56,6 +56,9 @@ public class DiscoveryScheduler {
     private final boolean enabled;
     private final MaintenanceModeService maintenanceMode;
 
+    @Value("${app.discovery.scheduled-run-timeout-ms:300000}")
+    private long runTimeoutMs = 300000;
+
     @Autowired(required = false)
     private SchedulerDatabaseGuard databaseGuard;
 
@@ -124,15 +127,33 @@ public class DiscoveryScheduler {
             try {
                 if (!due(source)) continue;
                 if (rateLimited(source)) continue;
-                run(source);
+                UUID token = UUID.randomUUID();
+                long timeout = Math.max(1, runTimeoutMs);
+                int claimed = db.update("""
+                        update job_sources set scheduled_owner = ?,
+                            scheduled_until = clock_timestamp() + (? * interval '1 millisecond') + interval '1 minute'
+                        where id = ? and enabled and policy <> 'DISABLED'
+                          and last_run_at is not distinct from ?::timestamptz
+                          and (scheduled_until is null or scheduled_until < clock_timestamp())
+                        """, token, timeout, source.id(), source.lastRunAt() == null ? null : java.sql.Timestamp.from(source.lastRunAt()));
+                if (claimed == 0) continue;
+                try {
+                    run(source, timeout);
+                } catch (RuntimeException e) {
+                    recordFailure(source, e.getClass().getSimpleName(), token);
+                    throw e;
+                } finally {
+                    db.update("update job_sources set scheduled_owner = null, scheduled_until = null where id = ? and scheduled_owner = ?",
+                            source.id(), token);
+                }
             } catch (Exception e) {
                 if (databaseGuard != null && !databaseGuard.isReady()) {
                     return;
                 }
                 // One broken source must never starve the others in the sweep.
                 metrics.scheduledDiscoveryRun("failed");
+                // The failure was already recorded under this run's claim token before it was rethrown.
                 log.warn("Scheduled discovery for source {} failed: {}", source.id(), e.getMessage());
-                recordFailure(source, e.getClass().getSimpleName());
             }
         }
     }
@@ -171,10 +192,10 @@ public class DiscoveryScheduler {
         return limited;
     }
 
-    private void run(SchedulableSource source) {
+    private void run(SchedulableSource source, long timeout) {
         BoardDiscoveryService.SourceRunReport report;
         try {
-            report = boards.run(source.id(), BoardDiscoveryService.Mode.SCHEDULED);
+            report = boards.run(source.id(), BoardDiscoveryService.Mode.SCHEDULED, Map.of(), null, null, null, timeout);
         } catch (BoardDiscoveryService.RunRefused refused) {
             // Disabled between the query and the run: nothing to record.
             log.info("Scheduled discovery for source {} skipped: {}", source.id(), refused.getMessage());
@@ -188,7 +209,7 @@ public class DiscoveryScheduler {
         }
     }
 
-    private void recordFailure(SchedulableSource source, String error) {
+    private void recordFailure(SchedulableSource source, String error, UUID token) {
         db.update("""
                 update job_sources
                 set last_run_at = now(), failure_streak = failure_streak + 1,
@@ -198,8 +219,8 @@ public class DiscoveryScheduler {
                         'error', ?,
                         'failure_streak', failure_streak + 1,
                         'circuit', case when failure_streak + 1 >= ? then 'open' else 'closed' end)
-                where id = ?
-                """, error, circuitOpenAfterFailures, source.id());
+                where id = ? and scheduled_owner = ?
+                """, error, circuitOpenAfterFailures, source.id(), token);
     }
 
     private String healthJson(String status, String error, String detail) {

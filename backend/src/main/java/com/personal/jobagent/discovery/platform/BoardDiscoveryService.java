@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.personal.jobagent.discovery.JobDiscoveryService;
 import com.personal.jobagent.discovery.plan.ExecutionFencedException;
 import com.personal.jobagent.discovery.plan.SearchPlanRepository;
+import com.personal.jobagent.discovery.platform.adapters.FreeHireAdapter;
 import com.personal.jobagent.discovery.platform.adapters.TsentaJobSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -51,6 +52,12 @@ public class BoardDiscoveryService {
 
     private static final Logger log = LoggerFactory.getLogger(BoardDiscoveryService.class);
     private static final ObjectMapper JSON = new ObjectMapper();
+    /** Requests one aggregator check can send to the aggregator's own site: its listing page and its apply redirect. */
+    static final int AGGREGATOR_REQUESTS_PER_CHECK = 2;
+    /** FreeHire bounded adaptive verification checks the newest 100 listings and at most one additional sample of 100. */
+    static final int FREEHIRE_SAMPLE_LIMIT = 100;
+    /** Time kept back before a run's deadline (at most a quarter of the run) so a paced aggregator check can finish. */
+    static final long AGGREGATOR_CHECK_MARGIN_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
 
     public enum Mode { SCHEDULED, MANUAL, HEALTH_CHECK, IMPORT }
 
@@ -83,6 +90,8 @@ public class BoardDiscoveryService {
     private final int maxPages;
     private final int maxDetails;
     private final int tsentaMaxPages;
+    /** Arbeitnow checks are paced (see DomainRateLimiter), so a manual run, which a request waits on, stays short. */
+    private int arbeitnowMaxDetails = 30;
     private final int circuitOpenAfter;
     private final DomainRateLimiter rateLimiter;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -174,6 +183,13 @@ public class BoardDiscoveryService {
         this.transactionTemplate = transactionManager != null ? new org.springframework.transaction.support.TransactionTemplate(transactionManager) : null;
     }
 
+    public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
+                                 int maxPages, int maxDetails, int maxRequests, int tsentaMaxPages,
+                                 long tsentaIntervalMs, int circuitOpenAfter) {
+        this(db, ingestion, registry, maxPages, maxDetails, maxRequests, tsentaMaxPages, tsentaIntervalMs,
+                circuitOpenAfter, 30);
+    }
+
     @org.springframework.beans.factory.annotation.Autowired
     public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
                                  @Value("${app.discovery.max-pages:50}") int maxPages,
@@ -181,13 +197,15 @@ public class BoardDiscoveryService {
                                  @Value("${app.discovery.max-requests-per-run:400}") int maxRequests,
                                  @Value("${app.discovery.tsenta.max-pages:3}") int tsentaMaxPages,
                                  @Value("${app.discovery.tsenta.min-interval-ms:1500}") long tsentaIntervalMs,
-                                 @Value("${app.discovery.circuit-open-after-failures:10}") int circuitOpenAfter) {
+                                 @Value("${app.discovery.circuit-open-after-failures:10}") int circuitOpenAfter,
+                                 @Value("${app.discovery.arbeitnow.max-details-per-run:30}") int arbeitnowMaxDetails) {
         this(db, ingestion, registry, kind -> SafeHttpClient.live(kind == PlatformKind.TSENTA
                         ? SafeHttpClient.Settings.defaults().withMinInterval(tsentaIntervalMs)
                             .withMaxRequests(2 + tsentaMaxPages + Math.max(1, registry.adapter(PlatformKind.TSENTA)
                                     .map(a -> ((TsentaJobSource) a).maxDetailsPerRun()).orElse(40)))
                         : SafeHttpClient.Settings.defaults().withMaxRequests(maxRequests)),
                 maxPages, maxDetails, tsentaMaxPages, circuitOpenAfter);
+        this.arbeitnowMaxDetails = Math.max(1, arbeitnowMaxDetails);
     }
 
     public BoardDiscoveryService(JdbcTemplate db, JobDiscoveryService ingestion, PlatformRegistry registry,
@@ -233,6 +251,11 @@ public class BoardDiscoveryService {
 
     public void setRateLimiterSleeper(SafeHttpClient.Sleeper sleeper) {
         rateLimiter.setSleeper(sleeper);
+    }
+
+    /** Test seam: the time source of rate-limit buckets created after this call. */
+    void setRateLimiterClock(java.util.function.LongSupplier clock) {
+        rateLimiter.setBucketClock(clock);
     }
 
     /** Whether this persisted kind is a board platform with a registered adapter. */
@@ -324,10 +347,17 @@ public class BoardDiscoveryService {
         int detailBudget = kind == PlatformKind.TSENTA
                 ? Math.min(healthCheck ? 3 : maxDetails, ((TsentaJobSource) adapter).maxDetailsPerRun())
                 : (healthCheck ? Math.min(5, maxDetails) : maxDetails);
+        if (kind == PlatformKind.ARBEITNOW) detailBudget = Math.min(detailBudget, arbeitnowMaxDetails);
+        // A paced aggregator check starts only if it can finish before the deadline; the rest wait for the next run.
+        // The margin is 10 s (a quarter of a shorter run), so even a short run still checks something.
+        long checkLatestNanos = deadlineNanos == Long.MAX_VALUE ? Long.MAX_VALUE : deadlineNanos - Math.min(
+                AGGREGATOR_CHECK_MARGIN_NANOS, (deadlineNanos - started) / 4);
         SafeHttpClient http = httpFactory.apply(kind);
         if (timeoutMs != null && timeoutMs > 0) {
             http = http.withDeadline(deadlineNanos);
         }
+        DomainRateLimiter.SiteAllowanceGate siteAllowance = rateLimiter.siteAllowanceGate();
+        http = http.withGate(siteAllowance);
         BoardAdapter.CrawlContext context = new BoardAdapter.CrawlContext(http, pageCap, Instant.now(), employer, deadlineNanos);
 
         // Pre-request deadline check
@@ -348,25 +378,11 @@ public class BoardDiscoveryService {
                     e.category(), e.getMessage(), mode, searchPlanId);
         }
 
-        BoardAdapter.ListingResult listing;
-        try {
-            listing = adapter.list(board, context);
-            if (listing.failure() == FailureCategory.RATE_LIMITED) {
-                rateLimiter.onRateLimited(domain);
-            } else if (listing.failure() == null) {
-                rateLimiter.onSuccess(domain);
-            }
-        } catch (SafeHttpClient.FetchException e) {
-            if (e.category() == FailureCategory.RATE_LIMITED) {
-                rateLimiter.onRateLimited(domain);
-            }
-            log.warn("Adapter {} fetch failed for source {}: category={} message={}", kind, sourceId, e.category(), e.getMessage());
-            listing = BoardAdapter.ListingResult.failed(e.category(), e.getMessage());
-        } catch (RuntimeException e) {
-            // An adapter bug must not take the sweep down; it is recorded, never hidden.
-            log.warn("Adapter {} failed for source {}: {}", kind, sourceId, e.getClass().getSimpleName());
-            listing = BoardAdapter.ListingResult.failed(FailureCategory.MALFORMED_RESPONSE, e.getClass().getSimpleName());
-        }
+        boolean adaptiveFreeHire = kind == PlatformKind.FREEHIRE && adapter instanceof FreeHireAdapter;
+        BoardAdapter.ListingResult listing = listSample(
+                adapter, board, context, domain, sourceId, kind, adaptiveFreeHire ? 0 : -1);
+        // From here a site's allowance is waited for only while a check can still finish before the deadline.
+        siteAllowance.checkingUntil(checkLatestNanos);
         counts.put("listed", listing.entries().size());
         counts.put("pages", listing.pagesFetched());
         String employerName = Normalize.first(employer, listing.employerName());
@@ -395,122 +411,87 @@ public class BoardDiscoveryService {
 
         boolean authoritative = !kind.isAggregator();
         Set<String> known = knownExternalIds(sourceId);
-        int detailsUsed = 0;
-        boolean detailBudgetGone = false;
-        boolean truncatedByBudget = false;
-        boolean truncatedByTimeout = false;
-
         int maxEntriesToProcess = (maxResults != null && maxResults > 0) ? Math.max(maxResults * 20, 2000) : 5000;
-        int entriesProcessed = 0;
-        int resultCount = 0;
+        int sample1DetailBudget = adaptiveFreeHire && detailBudget >= FREEHIRE_SAMPLE_LIMIT
+                ? FREEHIRE_SAMPLE_LIMIT : detailBudget;
 
         int totalEntries = listing.entries().size();
-        int startOffset = getPersistedScanOffset(sourceId, searchPlanId);
-        int offset = (totalEntries > 0) ? (startOffset % totalEntries) : 0;
+        int startOffset = adaptiveFreeHire ? 0 : getPersistedScanOffset(sourceId, searchPlanId);
+        int offset = (!adaptiveFreeHire && totalEntries > 0) ? (startOffset % totalEntries) : 0;
 
-        for (int i = 0; i < totalEntries; i++) {
-            if (maxResults != null && maxResults > 0 && resultCount >= maxResults) {
-                truncatedByBudget = true;
-                log.info("Search plan {} source {} reached max results budget ({} new/updated jobs); ceasing further ingestion",
-                        searchPlanId, sourceId, maxResults);
-                break;
-            }
-            if (entriesProcessed >= maxEntriesToProcess) {
-                truncatedByBudget = true;
-                log.info("Search plan {} source {} reached max entry inspection cap ({}); halting",
-                        searchPlanId, sourceId, maxEntriesToProcess);
-                break;
-            }
-            if (System.nanoTime() >= deadlineNanos) {
-                truncatedByTimeout = true;
-                log.warn("Search plan {} source {} exceeded timeout ({}ms); ceasing further ingestion",
-                        searchPlanId, sourceId, timeoutMs);
-                break;
-            }
+        ScanProgress progress = new ScanProgress();
+        processEntries(sourceId, adapter, board, context, kind, domain, employerName, mode,
+                searchPlanId, executionOwnerToken, maxResults, timeoutMs, deadlineNanos, checkLatestNanos,
+                authoritative, known, sample1DetailBudget, maxEntriesToProcess, listing.entries(), offset,
+                counts, ingested, progress);
 
-            int entryIndex = (offset + i) % totalEntries;
-            BoardAdapter.ListingEntry entry = listing.entries().get(entryIndex);
-            entriesProcessed++;
-
-            try {
-                if (!entry.needsDetail()) {
-                    if (System.nanoTime() >= deadlineNanos) {
-                        truncatedByTimeout = true;
-                        break;
-                    }
-                    JobDiscoveryService.IngestResult res = ingest(sourceId, kind, entry.job(), employerName, counts, ingested, searchPlanId, executionOwnerToken);
-                    if (res != null && ("INSERTED".equals(res.action()) || "UPDATED".equals(res.action()))) {
-                        resultCount++;
-                    }
-                } else if (known.contains(entry.externalId())) {
-                    if (System.nanoTime() >= deadlineNanos) {
-                        truncatedByTimeout = true;
-                        break;
-                    }
-                    touch(sourceId, entry.externalId(), authoritative, searchPlanId, executionOwnerToken);
-                    bump(counts, "unchanged");
-                } else if (!detailBudgetGone && detailsUsed < detailBudget) {
-                    if (System.nanoTime() >= deadlineNanos) {
-                        truncatedByTimeout = true;
-                        break;
-                    }
-                    detailsUsed++;
-                    try {
-                        rateLimiter.acquire(domain, deadlineNanos);
-                    } catch (InterruptedException e) {
-                        Thread.currentThread().interrupt();
-                        truncatedByTimeout = true;
-                        break;
-                    } catch (SafeHttpClient.FetchException e) {
-                        if (e.category() == FailureCategory.TIMEOUT) {
-                            truncatedByTimeout = true;
-                            break;
+        if (adaptiveFreeHire && mode != Mode.HEALTH_CHECK
+                && listing.failure() == null
+                && !listing.entries().isEmpty()
+                && intCount(counts, "resolved_employer_url") == 0
+                && !progress.truncatedByTimeout
+                && !progress.detailBudgetGone
+                && (maxResults == null || maxResults <= 0 || progress.resultCount < maxResults)
+                && System.nanoTime() < deadlineNanos) {
+            FreeHireAdapter freeHire = (FreeHireAdapter) adapter;
+            if (rateLimiter.siteCanTake(domain, 1 + AGGREGATOR_REQUESTS_PER_CHECK, checkLatestNanos)) {
+                counts.put("samples_checked", 2);
+                int sample2Offset = freeHire.pageSize();
+                try {
+                    rateLimiter.acquire(domain, checkLatestNanos);
+                    BoardAdapter.ListingResult sample2 = freeHire.listPage(board, context, sample2Offset);
+                    if (sample2.failure() == FailureCategory.RATE_LIMITED) {
+                        rateLimiter.onRateLimited(domain);
+                    } else if (sample2.failure() == null) {
+                        rateLimiter.onSuccess(domain);
+                        counts.put("pages", intCount(counts, "pages") + sample2.pagesFetched());
+                        counts.put("listed", intCount(counts, "listed") + sample2.entries().size());
+                        if (!sample2.entries().isEmpty()) {
+                            int sample2Cap = progress.detailsUsed
+                                    + (detailBudget >= FREEHIRE_SAMPLE_LIMIT ? FREEHIRE_SAMPLE_LIMIT : detailBudget);
+                            processEntries(sourceId, adapter, board, context, kind, domain, employerName, mode,
+                                    searchPlanId, executionOwnerToken, maxResults, timeoutMs, deadlineNanos,
+                                    checkLatestNanos, false, known, sample2Cap, maxEntriesToProcess,
+                                    sample2.entries(), 0, counts, ingested, progress);
                         }
-                        throw e;
+                    } else {
+                        log.info("FreeHire second bounded sample stopped cleanly: {} {}",
+                                sample2.failure(), sample2.failureDetail());
+                        if (sample2.failure() == FailureCategory.TIMEOUT) {
+                            progress.truncatedByTimeout = true;
+                        }
                     }
-                    NormalizedJob job = adapter.detail(board, entry, context);
-                    rateLimiter.onSuccess(domain);
-                    if (System.nanoTime() >= deadlineNanos) {
-                        truncatedByTimeout = true;
-                        break;
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    progress.truncatedByTimeout = true;
+                } catch (SafeHttpClient.FetchException e) {
+                    if (e.category() == FailureCategory.RATE_LIMITED) {
+                        rateLimiter.onRateLimited(domain);
+                    } else if (e.category() == FailureCategory.TIMEOUT) {
+                        progress.truncatedByTimeout = true;
                     }
-                    JobDiscoveryService.IngestResult res = ingest(sourceId, kind, job, employerName, counts, ingested, searchPlanId, executionOwnerToken);
-                    if (res != null && ("INSERTED".equals(res.action()) || "UPDATED".equals(res.action()))) {
-                        resultCount++;
-                    }
-                } else {
-                    bump(counts, "deferred");
+                    log.info("FreeHire second bounded sample stopped on site limit: {} {}", e.category(), e.getMessage());
                 }
-            } catch (ExecutionFencedException e) {
-                log.warn("Search plan {} execution fenced out during ingestion: {}", searchPlanId, e.getMessage());
-                throw e;
-            } catch (SafeHttpClient.FetchException e) {
-                bump(counts, "detail_failures");
-                if (e.category() == FailureCategory.TIMEOUT) {
-                    truncatedByTimeout = true;
-                    break;
-                }
-                if (e.category() == FailureCategory.RATE_LIMITED) {
-                    rateLimiter.onRateLimited(domain);
-                }
-                if (e.category() == FailureCategory.BUDGET_EXHAUSTED || e.category() == FailureCategory.RATE_LIMITED
-                        || e.category() == FailureCategory.ACCESS_DENIED) {
-                    detailBudgetGone = true; // stop asking; the rest wait for the next run
-                }
-            } catch (Parsing.MalformedException | BoardConfigException | UnsupportedOperationException e) {
-                bump(counts, "detail_failures");
+            } else {
+                counts.put("samples_checked", 1);
+                log.info("Source {} (FREEHIRE): site allowance reached before second sample", sourceId);
             }
+        } else if (adaptiveFreeHire) {
+            counts.put("samples_checked", listing.entries().isEmpty() ? 0 : 1);
         }
+
         counts.put("requests", http.requestsMade());
-        counts.put("result_count", resultCount);
+        counts.put("result_count", progress.resultCount);
 
         int nextOffset;
-        if (listing.failure() != null && totalEntries == 0) {
+        if (adaptiveFreeHire) {
+            nextOffset = 0; // Always re-verify the newest listings first on FreeHire.
+        } else if (listing.failure() != null && totalEntries == 0) {
             // Upstream listing failure with zero entries (e.g. HTTP 500, 429, or network error):
             // preserve the previously persisted scan offset rather than resetting pagination cursor to 0.
             nextOffset = startOffset;
         } else {
-            nextOffset = (totalEntries > 0) ? (offset + entriesProcessed) % totalEntries : 0;
+            nextOffset = (totalEntries > 0) ? (offset + progress.entriesProcessed) % totalEntries : 0;
         }
         counts.put("scan_offset", nextOffset);
         if (searchPlanId != null) {
@@ -521,27 +502,198 @@ public class BoardDiscoveryService {
         // A listing truncated by maxResults or timeout must NEVER remove or unlist active jobs.
         // Removal requires a complete, non-failed listing that was NOT truncated and actually returned entries.
         boolean isDeadlineExceeded = System.nanoTime() >= deadlineNanos;
-        if (!truncatedByBudget && !truncatedByTimeout && !isDeadlineExceeded
+        if (!progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded
+                && Integer.valueOf(0).equals(counts.get("deferred")) && Integer.valueOf(0).equals(counts.get("detail_failures"))
                 && listing.complete() && listing.failure() == null && !listing.entries().isEmpty()) {
             counts.put("removed", markUnlisted(sourceId, runStart, authoritative, searchPlanId, executionOwnerToken));
-        } else if (truncatedByBudget || truncatedByTimeout || isDeadlineExceeded) {
+        } else if (progress.truncatedByBudget || progress.truncatedByTimeout || isDeadlineExceeded) {
             log.info("Listing was truncated (budget={}, timeout={}, deadlineExceeded={}); skipping markUnlisted to protect active jobs for source {}",
-                    truncatedByBudget, truncatedByTimeout, isDeadlineExceeded, sourceId);
+                    progress.truncatedByBudget, progress.truncatedByTimeout, isDeadlineExceeded, sourceId);
         } else if (listing.complete() && listing.failure() == null && listing.entries().isEmpty()) {
             log.warn("Safe deletion guard activated: listing completed with 0 jobs for source {} in {} mode; skipping markUnlisted",
                     sourceId, mode);
         }
 
-        boolean isComplete = listing.complete() && !truncatedByBudget && !truncatedByTimeout && !isDeadlineExceeded;
+        boolean isComplete = listing.complete() && !progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded;
         FailureCategory failureCat = listing.failure();
         String failureDetail = listing.failureDetail();
-        if ((truncatedByTimeout || isDeadlineExceeded) && failureCat == null) {
+        if ((progress.truncatedByTimeout || isDeadlineExceeded) && failureCat == null) {
             failureCat = FailureCategory.TIMEOUT;
             failureDetail = "Source execution exceeded timeout (" + timeoutMs + "ms)";
         }
 
         return finish(sourceId, kind, correlationId, started, counts, ingested, isComplete,
                 failureCat, failureDetail, mode, searchPlanId);
+    }
+
+    private static final class ScanProgress {
+        int detailsUsed = 0;
+        boolean detailBudgetGone = false;
+        boolean truncatedByBudget = false;
+        boolean truncatedByTimeout = false;
+        int entriesProcessed = 0;
+        int resultCount = 0;
+    }
+
+    private BoardAdapter.ListingResult listSample(BoardAdapter adapter, BoardAdapter.BoardRef board,
+                                                   BoardAdapter.CrawlContext context, String domain,
+                                                   UUID sourceId, PlatformKind kind, int freeHireOffset) {
+        try {
+            BoardAdapter.ListingResult listing = (freeHireOffset >= 0 && adapter instanceof FreeHireAdapter freeHire)
+                    ? freeHire.listPage(board, context, freeHireOffset)
+                    : adapter.list(board, context);
+            if (listing.failure() == FailureCategory.RATE_LIMITED) {
+                rateLimiter.onRateLimited(domain);
+            } else if (listing.failure() == null) {
+                rateLimiter.onSuccess(domain);
+            }
+            return listing;
+        } catch (SafeHttpClient.FetchException e) {
+            if (e.category() == FailureCategory.RATE_LIMITED) {
+                rateLimiter.onRateLimited(domain);
+            }
+            log.warn("Adapter {} fetch failed for source {}: category={} message={}", kind, sourceId, e.category(), e.getMessage());
+            return BoardAdapter.ListingResult.failed(e.category(), e.getMessage());
+        } catch (RuntimeException e) {
+            // An adapter bug must not take the sweep down; it is recorded, never hidden.
+            log.warn("Adapter {} failed for source {}: {}", kind, sourceId, e.getClass().getSimpleName());
+            return BoardAdapter.ListingResult.failed(FailureCategory.MALFORMED_RESPONSE, e.getClass().getSimpleName());
+        }
+    }
+
+    private void processEntries(UUID sourceId, BoardAdapter adapter, BoardAdapter.BoardRef board,
+                                BoardAdapter.CrawlContext context, PlatformKind kind, String domain,
+                                String employerName, Mode mode, UUID searchPlanId, UUID executionOwnerToken,
+                                Integer maxResults, Long timeoutMs, long deadlineNanos, long checkLatestNanos,
+                                boolean authoritative, Set<String> known, int detailBudget, int maxEntriesToProcess,
+                                List<BoardAdapter.ListingEntry> entries, int offset,
+                                Map<String, Object> counts, List<JobDiscoveryService.IngestResult> ingested,
+                                ScanProgress progress) {
+        int totalEntries = entries.size();
+        for (int i = 0; i < totalEntries; i++) {
+            if (maxResults != null && maxResults > 0 && progress.resultCount >= maxResults) {
+                progress.truncatedByBudget = true;
+                log.info("Search plan {} source {} reached max results budget ({} new/updated jobs); ceasing further ingestion",
+                        searchPlanId, sourceId, maxResults);
+                break;
+            }
+            if (progress.entriesProcessed >= maxEntriesToProcess) {
+                progress.truncatedByBudget = true;
+                log.info("Search plan {} source {} reached max entry inspection cap ({}); halting",
+                        searchPlanId, sourceId, maxEntriesToProcess);
+                break;
+            }
+            if (System.nanoTime() >= deadlineNanos) {
+                progress.truncatedByTimeout = true;
+                log.warn("Search plan {} source {} exceeded timeout ({}ms); ceasing further ingestion",
+                        searchPlanId, sourceId, timeoutMs);
+                break;
+            }
+
+            int entryIndex = (offset + i) % totalEntries;
+            BoardAdapter.ListingEntry entry = entries.get(entryIndex);
+            progress.entriesProcessed++;
+
+            try {
+                if (!entry.needsDetail() && authoritative) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        progress.truncatedByTimeout = true;
+                        break;
+                    }
+                    JobDiscoveryService.IngestResult res = ingest(sourceId, kind, entry.job(), employerName, counts, ingested, searchPlanId, executionOwnerToken);
+                    if (res != null && ("INSERTED".equals(res.action()) || "UPDATED".equals(res.action()))) {
+                        progress.resultCount++;
+                    }
+                } else if (authoritative && known.contains(entry.externalId())) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        progress.truncatedByTimeout = true;
+                        break;
+                    }
+                    touch(sourceId, entry.externalId(), authoritative, searchPlanId, executionOwnerToken);
+                    bump(counts, "unchanged");
+                } else if (!progress.detailBudgetGone && progress.detailsUsed < detailBudget) {
+                    if (System.nanoTime() >= deadlineNanos) {
+                        progress.truncatedByTimeout = true;
+                        break;
+                    }
+                    if (!authoritative && !rateLimiter.siteCanTake(domain, AGGREGATOR_REQUESTS_PER_CHECK, checkLatestNanos)) {
+                        deferForSiteLimit(counts, totalEntries - i, sourceId, kind, domain);
+                        progress.entriesProcessed--;
+                        progress.truncatedByBudget = true;
+                        break;
+                    }
+                    progress.detailsUsed++;
+                    try {
+                        rateLimiter.acquire(domain, authoritative ? deadlineNanos : checkLatestNanos);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        progress.truncatedByTimeout = true;
+                        break;
+                    } catch (SafeHttpClient.FetchException e) {
+                        if (e.category() == FailureCategory.TIMEOUT && !authoritative) {
+                            deferForSiteLimit(counts, totalEntries - i, sourceId, kind, domain);
+                            progress.entriesProcessed--;
+                            progress.truncatedByBudget = true;
+                            break;
+                        }
+                        if (e.category() == FailureCategory.TIMEOUT) {
+                            progress.truncatedByTimeout = true;
+                            break;
+                        }
+                        throw e;
+                    }
+                    NormalizedJob job = entry.needsDetail() ? adapter.detail(board, entry, context) : entry.job();
+                    if (!authoritative && job != null && !Boolean.FALSE.equals(job.active())) {
+                        EmployerDestination.Result checked = EmployerDestination.check(kind, job, context);
+                        job = checked.job();
+                        switch (checked.outcome()) {
+                            case RESOLVED -> bump(counts, "resolved_employer_url");
+                            case THIRD_PARTY_JOB_SITE -> bump(counts, "destination_job_board");
+                            case DESTINATION_UNREACHABLE -> bump(counts, "destination_unreachable");
+                            case UNVERIFIED -> bump(counts, "destination_unverified");
+                            case CLOSED -> bump(counts, "destination_closed");
+                        }
+                    }
+                    rateLimiter.onSuccess(domain);
+                    if (System.nanoTime() >= deadlineNanos) {
+                        progress.truncatedByTimeout = true;
+                        break;
+                    }
+                    JobDiscoveryService.IngestResult res = ingest(sourceId, kind, job, employerName, counts, ingested, searchPlanId, executionOwnerToken);
+                    if (res != null && ("INSERTED".equals(res.action()) || "UPDATED".equals(res.action()))) {
+                        progress.resultCount++;
+                    }
+                } else {
+                    if (!authoritative) {
+                        counts.put("deferred", totalEntries - i);
+                        progress.entriesProcessed--;
+                        progress.truncatedByBudget = true;
+                        break;
+                    }
+                    bump(counts, "deferred");
+                }
+            } catch (ExecutionFencedException e) {
+                log.warn("Search plan {} execution fenced out during ingestion: {}", searchPlanId, e.getMessage());
+                throw e;
+            } catch (SafeHttpClient.FetchException e) {
+                bump(counts, "detail_failures");
+                log.warn("Source {} ({}): detail check of listing {} failed: {} {} at {}", sourceId, kind,
+                        entry.externalId(), e.category(), e.getMessage(), e.uri());
+                if (e.category() == FailureCategory.TIMEOUT) {
+                    progress.truncatedByTimeout = true;
+                    break;
+                }
+                if (e.category() == FailureCategory.RATE_LIMITED) {
+                    rateLimiter.onRateLimited(domain);
+                }
+                if (e.category() == FailureCategory.BUDGET_EXHAUSTED || e.category() == FailureCategory.RATE_LIMITED
+                        || e.category() == FailureCategory.ACCESS_DENIED) {
+                    progress.detailBudgetGone = true;
+                }
+            } catch (Parsing.MalformedException | BoardConfigException | UnsupportedOperationException e) {
+                bump(counts, "detail_failures");
+            }
+        }
     }
 
     private JobDiscoveryService.IngestResult ingest(UUID sourceId, PlatformKind kind, NormalizedJob job, String employer,
@@ -561,7 +713,7 @@ public class BoardDiscoveryService {
             bump(counts, "closed");
             return null;
         }
-        if (kind.isAggregator() && job.applicationUrl() == null) {
+        if (kind.isAggregator() && (job.applicationUrl() == null || JobIdentity.isJobBoardUrl(job.applicationUrl()))) {
             // Without the employer's own application URL the posting cannot be
             // applied to honestly; it is not stored with an aggregator URL instead.
             bump(counts, "skipped_no_employer_url");
@@ -597,6 +749,7 @@ public class BoardDiscoveryService {
         for (Map<String, Object> r : db.queryForList("""
                 select external_job_id from job_source_observations
                 where source_id = ? and source_status = 'SEEN'
+                  and last_detail_at > now() - interval '1 day'
                 """, sourceId)) {
             Object id = r.get("external_job_id");
             if (id != null) known.add(String.valueOf(id));
@@ -622,7 +775,7 @@ public class BoardDiscoveryService {
             db.update("update job_source_observations set last_seen_at = now() where source_id = ? and external_job_id = ?",
                     sourceId, externalId);
             db.update("""
-                    update jobs set last_seen_at = now(),
+                    update jobs set last_seen_at = now(), status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end,
                         deleted_at = case
                             when ? then null
                             when exists (
@@ -768,9 +921,41 @@ public class BoardDiscoveryService {
                                    boolean complete, FailureCategory failure, String detail, Mode mode,
                                    UUID searchPlanId) {
         long durationMs = Duration.ofNanos(System.nanoTime() - startedNanos).toMillis();
+        String checkedAt = Instant.now().toString();
         counts.put("duration_ms", durationMs);
+        counts.put("checked_at", checkedAt);
         counts.put("complete", complete);
+        int resolvedEmployerUrl = intCount(counts, "resolved_employer_url");
+        int destJobBoard = intCount(counts, "destination_job_board");
+        int destUnverified = intCount(counts, "destination_unverified");
+        int destUnreachable = intCount(counts, "destination_unreachable");
+        int destClosed = intCount(counts, "destination_closed");
+        int sampleSize = resolvedEmployerUrl + destJobBoard + destUnverified + destUnreachable + destClosed;
         boolean ok = failure == null;
+        boolean noVerifiableListings = ok && kind.isAggregator() && intCount(counts, "listed") > 0
+                && sampleSize > 0 && resolvedEmployerUrl == 0;
+
+        Map<String, Integer> rejectionReasons = new LinkedHashMap<>();
+        rejectionReasons.put("third_party_job_site", destJobBoard);
+        rejectionReasons.put("unverified", destUnverified);
+        rejectionReasons.put("unreachable", destUnreachable);
+        rejectionReasons.put("closed", destClosed);
+
+        counts.put("sample_size", sampleSize);
+        counts.put("verified_count", resolvedEmployerUrl);
+        counts.put("rejection_reasons", rejectionReasons);
+
+        // Listings found but every check deferred to a later run (budget or the site's allowance): nothing was judged.
+        boolean allDeferred = kind.isAggregator() && intCount(counts, "listed") > 0 && sampleSize == 0
+                && intCount(counts, "deferred") > 0;
+        String verificationOutcome = !ok ? failure.name()
+                : noVerifiableListings ? "NO_VERIFIABLE_LISTINGS"
+                : allDeferred ? "DEFERRED"
+                : (kind.isAggregator() && resolvedEmployerUrl == 0 ? "EMPTY_LISTING" : "VERIFIED");
+        String sourceHealth = noVerifiableListings ? "NO_VERIFIABLE_LISTINGS" : (ok ? "HEALTHY" : "DEGRADED");
+        counts.put("verification_outcome", verificationOutcome);
+        counts.put("source_health", sourceHealth);
+
         String status = !ok ? (ingested.isEmpty() ? "failed" : "degraded") : "ok";
         Map<String, Object> lastRun = new LinkedHashMap<>(counts);
         lastRun.put("mode", mode.name());
@@ -780,8 +965,14 @@ public class BoardDiscoveryService {
         String lastRunJson = toJson(lastRun);
         Map<String, Object> health = new LinkedHashMap<>();
         health.put("status", status);
-        health.put("checked_at", Instant.now().toString());
+        health.put("checked_at", checkedAt);
+        health.put("duration_ms", durationMs);
         health.put("detail", summary(counts));
+        health.put("source_health", sourceHealth);
+        health.put("verification_outcome", verificationOutcome);
+        health.put("sample_size", sampleSize);
+        health.put("verified_count", resolvedEmployerUrl);
+        health.put("rejection_reasons", rejectionReasons);
         if (failure != null) health.put("error", failure.name() + (detail == null ? "" : ": " + truncate(detail)));
 
         Runnable persistAction = () -> {
@@ -789,14 +980,15 @@ public class BoardDiscoveryService {
                 return;
             }
             if (ok) {
+                String healthCol = noVerifiableListings ? "'DEGRADED'" : "'HEALTHY'";
                 db.update("""
                         update job_sources set last_run_at = now(), last_attempted_at = now(), last_success_at = now(),
                             failure_streak = 0,
                             last_run = ?::jsonb || jsonb_build_object('plan_offsets', coalesce(last_run->'plan_offsets', '{}'::jsonb)),
                             health = ?::jsonb || jsonb_build_object('failure_streak', 0, 'circuit', 'closed'),
-                            health_status = 'HEALTHY', consecutive_failures = 0, last_successful_run_at = now(), error_summary = null
+                            health_status = %s, consecutive_failures = 0, last_successful_run_at = now(), error_summary = null
                         where id = ?
-                        """, lastRunJson, toJson(health), sourceId);
+                        """.formatted(healthCol), lastRunJson, toJson(health), sourceId);
             } else {
                 String errSummary = failure.name() + (detail == null ? "" : ": " + truncate(detail));
                 db.update("""
@@ -866,11 +1058,28 @@ public class BoardDiscoveryService {
 
     private static Map<String, Object> newCounts() {
         Map<String, Object> counts = new LinkedHashMap<>();
-        for (String key : List.of("listed", "created", "updated", "unchanged", "duplicates", "deferred", "closed",
-                "removed", "skipped_no_employer_url", "skipped_invalid", "detail_failures", "pages", "requests")) {
+        for (String key : List.of("listed", "created", "updated", "unchanged", "duplicates", "deferred",
+                "deferred_site_limit", "closed",
+                "removed", "resolved_employer_url", "destination_job_board", "destination_unverified",
+                "destination_unreachable", "destination_closed",
+                "skipped_no_employer_url", "skipped_invalid",
+                "detail_failures", "pages", "requests", "samples_checked")) {
             counts.put(key, 0);
         }
         return counts;
+    }
+
+    private static int intCount(Map<String, Object> counts, String key) {
+        Object v = counts.get(key);
+        return v instanceof Number n ? n.intValue() : 0;
+    }
+
+    private static void deferForSiteLimit(Map<String, Object> counts, int remaining, UUID sourceId, PlatformKind kind,
+                                          String domain) {
+        counts.put("deferred", remaining);
+        counts.put("deferred_site_limit", remaining);
+        log.info("Source {} ({}): {} cannot take another check before this run ends; {} listing(s) wait for the next run",
+                sourceId, kind, domain, remaining);
     }
 
     private static void bump(Map<String, Object> counts, String key) {

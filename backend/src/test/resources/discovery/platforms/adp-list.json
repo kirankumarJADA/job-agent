@@ -1,0 +1,385 @@
+{
+  "jobRequisitions": [
+    {
+      "itemID": "9206081625003_178",
+      "postingInstructions": [],
+      "links": [],
+      "clientRequisitionID": "3345",
+      "customFieldGroup": {
+        "codeFields": [
+          {
+            "codeValue": "AN",
+            "nameCode": {
+              "codeValue": "SalaryType"
+            },
+            "shortName": "Annually"
+          },
+          {
+            "codeValue": "RANGE",
+            "nameCode": {
+              "codeValue": "SalaryRangeType"
+            },
+            "shortName": "RANGE"
+          }
+        ],
+        "dateFields": [
+          {
+            "dateValue": "2026-12-03T16:47Z",
+            "nameCode": {
+              "codeValue": "PostingDate"
+            }
+          },
+          {
+            "dateValue": "2026-12-03T12:21Z",
+            "nameCode": {
+              "codeValue": "CurrentServerDateTime"
+            }
+          }
+        ],
+        "indicatorFields": [
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "PriortyStatusFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "InternalPostingFlag"
+            }
+          },
+          {
+            "indicatorValue": true,
+            "nameCode": {
+              "codeValue": "MinValue"
+            }
+          },
+          {
+            "indicatorValue": true,
+            "nameCode": {
+              "codeValue": "IsVsidApplicable"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsSassDlReqForExtPostFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsSassDlReqForIntPostFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsMonetaryFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsNonMonetaryFlag"
+            }
+          }
+        ],
+        "numberFields": [
+          {
+            "categoryCode": {
+              "codeValue": "ApplicantCount"
+            },
+            "numberValue": 0.0
+          },
+          {
+            "categoryCode": {
+              "codeValue": "AwardAmount"
+            }
+          }
+        ],
+        "stringFields": [
+          {
+            "nameCode": {
+              "codeValue": "ExternalJobID"
+            },
+            "stringValue": "958200"
+          },
+          {
+            "nameCode": {
+              "codeValue": "CareerCenterRefId"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "GuidelineOid"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "CurrencySymbolOrCode"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "JobClass"
+            },
+            "stringValue": "Professional"
+          },
+          {
+            "nameCode": {
+              "codeValue": "SalaryRange"
+            },
+            "stringValue": "54885.00 to 66126.00 (USD) Annually"
+          }
+        ]
+      },
+      "organizationalUnits": [],
+      "payGradeRange": {
+        "minimumRate": {
+          "amountValue": 54885.0,
+          "currencyCode": "USD"
+        },
+        "maximumRate": {
+          "amountValue": 66126.0,
+          "currencyCode": "USD"
+        }
+      },
+      "postDate": "2026-12-04T03:17:00",
+      "requisitionLocations": [
+        {
+          "address": {
+            "cityName": "Newark",
+            "countrySubdivisionLevel1": {
+              "codeValue": "OH"
+            },
+            "postalCode": "43058"
+          },
+          "aliasNames": [],
+          "nameCode": {
+            "shortName": " Newark, OH, US"
+          }
+        },
+        {
+          "address": {
+            "cityName": "Delaware",
+            "countrySubdivisionLevel1": {
+              "codeValue": "OH"
+            },
+            "postalCode": "43015"
+          },
+          "aliasNames": [],
+          "nameCode": {
+            "shortName": " Delaware, OH, US"
+          }
+        },
+        {
+          "address": {
+            "cityName": "Mount Gilead",
+            "countrySubdivisionLevel1": {
+              "codeValue": "OH"
+            },
+            "postalCode": "43338"
+          },
+          "aliasNames": [],
+          "nameCode": {
+            "shortName": " Mount Gilead, OH, US"
+          }
+        },
+        {
+          "address": {
+            "cityName": "Mount Vernon",
+            "countrySubdivisionLevel1": {
+              "codeValue": "OH"
+            },
+            "postalCode": "43050"
+          },
+          "aliasNames": [],
+          "nameCode": {
+            "shortName": " Mount Vernon, OH, US"
+          }
+        }
+      ],
+      "requisitionTitle": "Supervisor, Care Coordinator",
+      "screeningRequirements": [],
+      "sponsoredVisaTypeCodes": [],
+      "workLevelCode": {
+        "shortName": "Full-time Regular"
+      }
+    },
+    {
+      "itemID": "9201249395535_1",
+      "postingInstructions": [],
+      "links": [],
+      "clientRequisitionID": "2702",
+      "customFieldGroup": {
+        "codeFields": [
+          {
+            "codeValue": "HR",
+            "nameCode": {
+              "codeValue": "SalaryType"
+            },
+            "shortName": "Hourly"
+          },
+          {
+            "codeValue": "RANGE",
+            "nameCode": {
+              "codeValue": "SalaryRangeType"
+            },
+            "shortName": "RANGE"
+          }
+        ],
+        "dateFields": [
+          {
+            "dateValue": "2026-12-03T12:17Z",
+            "nameCode": {
+              "codeValue": "PostingDate"
+            }
+          },
+          {
+            "dateValue": "2026-12-03T12:21Z",
+            "nameCode": {
+              "codeValue": "CurrentServerDateTime"
+            }
+          }
+        ],
+        "indicatorFields": [
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "PriortyStatusFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "InternalPostingFlag"
+            }
+          },
+          {
+            "indicatorValue": true,
+            "nameCode": {
+              "codeValue": "MinValue"
+            }
+          },
+          {
+            "indicatorValue": true,
+            "nameCode": {
+              "codeValue": "IsVsidApplicable"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsSassDlReqForExtPostFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsSassDlReqForIntPostFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsMonetaryFlag"
+            }
+          },
+          {
+            "indicatorValue": false,
+            "nameCode": {
+              "codeValue": "IsNonMonetaryFlag"
+            }
+          }
+        ],
+        "numberFields": [
+          {
+            "categoryCode": {
+              "codeValue": "ApplicantCount"
+            },
+            "numberValue": 0.0
+          },
+          {
+            "categoryCode": {
+              "codeValue": "AwardAmount"
+            }
+          }
+        ],
+        "stringFields": [
+          {
+            "nameCode": {
+              "codeValue": "ExternalJobID"
+            },
+            "stringValue": "588121"
+          },
+          {
+            "nameCode": {
+              "codeValue": "CareerCenterRefId"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "GuidelineOid"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "CurrencySymbolOrCode"
+            }
+          },
+          {
+            "nameCode": {
+              "codeValue": "JobClass"
+            },
+            "stringValue": "Manual Labor"
+          },
+          {
+            "nameCode": {
+              "codeValue": "SalaryRange"
+            },
+            "stringValue": "17.63 to 18.23 (USD) Hourly"
+          }
+        ]
+      },
+      "organizationalUnits": [],
+      "payGradeRange": {
+        "minimumRate": {
+          "amountValue": 17.63,
+          "currencyCode": "USD"
+        },
+        "maximumRate": {
+          "amountValue": 18.23,
+          "currencyCode": "USD"
+        }
+      },
+      "postDate": "2026-12-03T22:47:00",
+      "requisitionLocations": [
+        {
+          "address": {
+            "cityName": "Cleveland",
+            "countrySubdivisionLevel1": {
+              "codeValue": "OH"
+            },
+            "postalCode": "44135"
+          },
+          "aliasNames": [],
+          "nameCode": {
+            "shortName": " Cleveland, OH, US"
+          }
+        }
+      ],
+      "requisitionTitle": "Residential Specialist",
+      "screeningRequirements": [],
+      "sponsoredVisaTypeCodes": [],
+      "workLevelCode": {
+        "shortName": "Part Time-NBE"
+      }
+    }
+  ],
+  "meta": {
+    "totalNumber": 2,
+    "startSequence": 0
+  }
+}

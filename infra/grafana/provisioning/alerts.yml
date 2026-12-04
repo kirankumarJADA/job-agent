@@ -1,0 +1,38 @@
+# Alert rules for the backend's own metrics (Micrometer, /actuator/prometheus).
+# app_discovery_runs_total is counted per platform kind, run mode and status (ok, degraded, failed);
+# it never carries a source id.
+groups:
+  - name: robin-backend
+    rules:
+      - alert: BackendDown
+        expr: up{job="job-agent-backend"} == 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Backend metrics endpoint has not answered for 5 minutes"
+
+  - name: robin-discovery
+    rules:
+      # A platform whose every run failed for six hours, with not one successful run in that time.
+      - alert: DiscoveryPlatformFailing
+        expr: |
+          sum by (kind) (increase(app_discovery_runs_total{status="failed"}[6h])) > 0
+          unless on (kind)
+          sum by (kind) (increase(app_discovery_runs_total{status="ok"}[6h])) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Discovery for {{ $labels.kind }} has failed every run for 6 hours"
+
+      # No discovery run finished at all in a day: the scheduler is paused, stuck or not claiming sources.
+      - alert: DiscoveryStalled
+        expr: |
+          sum(increase(app_discovery_runs_total[24h])) == 0
+          or absent(app_discovery_runs_total)
+        for: 2h
+        labels:
+          severity: warning
+        annotations:
+          summary: "No discovery run has completed in the last 24 hours"

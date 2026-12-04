@@ -6,6 +6,8 @@ import com.personal.jobagent.common.UuidV7;
 import com.personal.jobagent.discovery.plan.ExecutionFencedException;
 import com.personal.jobagent.discovery.plan.SearchPlanRepository;
 import com.personal.jobagent.discovery.platform.JobIdentity;
+import com.personal.jobagent.discovery.platform.Normalize;
+import com.personal.jobagent.discovery.platform.PlatformKind;
 import com.personal.jobagent.events.OutboxWriter;
 import com.personal.jobagent.notifications.NotificationEvents;
 import org.slf4j.Logger;
@@ -184,7 +186,7 @@ public class JobDiscoveryService {
         java.sql.Timestamp postedAtTs = cmd.postedAt() == null ? null : java.sql.Timestamp.from(cmd.postedAt());
         String contentHash = sha256(cmd.title() + "\n" + cmd.descriptionText());
         // Aggregator pages are provenance, never the employer's application page.
-        String applicationUrl = JobIdentity.isAggregatorUrl(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        String applicationUrl = JobIdentity.isThirdPartyJobSite(cmd.applicationUrl()) ? null : cmd.applicationUrl();
 
         List<JobIdentity.Key> keys = JobIdentity.keys(cmd.sourceId(), cmd.externalId(), cmd.canonicalUrl(),
                 applicationUrl, cmd.companyNameRaw(), cmd.requisitionId());
@@ -202,21 +204,20 @@ public class JobDiscoveryService {
             boolean crossSource = primarySource != null && cmd.sourceId() != null && !primarySource.equals(cmd.sourceId());
             String prevHash = (String) row.get("content_hash");
             improveUrls(existingId, (String) row.get("application_url"), (String) row.get("canonical_url"),
-                    applicationUrl, cmd.canonicalUrl());
+                    applicationUrl, cmd.canonicalUrl(), !crossSource);
 
-            String incomingKind = sourceKind(cmd.sourceId());
-            boolean authoritative = incomingKind != null && !"TSENTA".equals(incomingKind)
-                    && !"FREEHIRE".equals(incomingKind) && !"ARBEITNOW".equals(incomingKind) && !"ADZUNA".equals(incomingKind);
+            boolean authoritative = provider != null && !isAggregator(provider);
 
             String action;
-            if (crossSource && promoteFromAggregator(existingId, primarySource, cmd, contentHash)) {
+            if (crossSource && authoritative && isAggregator(sourceKind(primarySource))
+                    && promoteFromAggregator(existingId, cmd, contentHash)) {
                 action = "UPDATED";
             } else if (crossSource || contentHash.equals(prevHash)) {
                 // Seen again (or seen through another source): freshness only.
                 // Aggregator cannot resurrect a job closed by an authoritative source.
                 if (postedAtTs == null || crossSource) {
                     jdbcTemplate.update("""
-                            update jobs set last_seen_at = now(),
+                            update jobs set last_seen_at = now(), status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end,
                                 deleted_at = case
                                     when ? then null
                                     when exists (
@@ -232,7 +233,7 @@ public class JobDiscoveryService {
                             """, authoritative, existingId);
                 } else {
                     jdbcTemplate.update("""
-                            update jobs set last_seen_at = now(),
+                            update jobs set last_seen_at = now(), status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end,
                                 posted_at = ?::timestamptz,
                                 posted_date_source = 'EXPLICIT',
                                 deleted_at = case
@@ -255,6 +256,7 @@ public class JobDiscoveryService {
                 jdbcTemplate.update("""
                         update jobs set content_hash = ?, title = ?, description_text = ?,
                             repost_count = repost_count + 1, last_seen_at = now(),
+                            status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end,
                             deleted_at = case
                                 when ? then null
                                 when exists (
@@ -271,6 +273,18 @@ public class JobDiscoveryService {
                         where id = ?
                         """, contentHash, cmd.title(), cmd.descriptionText(), authoritative, postedAtTs, postedAtTs, existingId);
                 action = "UPDATED";
+            }
+            if (!crossSource || "UPDATED".equals(action)) {
+                int revised = jdbcTemplate.update("""
+                        update jobs j set (salary_min,salary_max,salary_currency,salary_period,location_raw,city,country,remote_type) =
+                            (v.lo,v.hi,v.currency,v.period,v.location,v.city,v.country,v.remote)
+                        from (values (?::numeric,?::numeric,?::text,?::text,?::text,?::text,?::text,?::text))
+                            as v(lo,hi,currency,period,location,city,country,remote)
+                        where j.id = ? and (j.salary_min,j.salary_max,j.salary_currency,j.salary_period,j.location_raw,j.city,j.country,j.remote_type)
+                            is distinct from (v.lo,v.hi,v.currency,v.period,v.location,v.city,v.country,v.remote)
+                        """, cmd.salaryMin(), cmd.salaryMax(), cmd.salaryCurrency(), cmd.salaryPeriod(), cmd.locationRaw(),
+                        cmd.city(), cmd.country(), cmd.remoteType(), existingId);
+                if (revised > 0) action = "UPDATED";
             }
             storeKeys(existingId, keys, cmd.sourceId());
             recordObservation(existingId, cmd, contentHash);
@@ -365,13 +379,15 @@ public class JobDiscoveryService {
 
     /** Keeps the best application URL and replaces an aggregator canonical URL with a real one. */
     private void improveUrls(UUID jobId, String currentApplication, String currentCanonical,
-                             String incomingApplication, String incomingCanonical) {
+                             String incomingApplication, String incomingCanonical, boolean primary) {
         if (incomingApplication != null
-                && JobIdentity.applicationUrlRank(incomingApplication) > JobIdentity.applicationUrlRank(currentApplication)) {
+                && !incomingApplication.equals(currentApplication)
+                && (JobIdentity.applicationUrlRank(incomingApplication) > JobIdentity.applicationUrlRank(currentApplication)
+                    || (primary && JobIdentity.applicationUrlRank(incomingApplication) == JobIdentity.applicationUrlRank(currentApplication)))) {
             jdbcTemplate.update("update jobs set application_url = ? where id = ?", incomingApplication, jobId);
         }
-        if (currentCanonical != null && JobIdentity.isAggregatorUrl(currentCanonical)
-                && incomingCanonical != null && !JobIdentity.isAggregatorUrl(incomingCanonical)) {
+        if (currentCanonical != null && JobIdentity.isJobBoardUrl(currentCanonical)
+                && incomingCanonical != null && !JobIdentity.isJobBoardUrl(incomingCanonical)) {
             jdbcTemplate.update("update jobs set canonical_url = ? where id = ?", incomingCanonical, jobId);
         }
     }
@@ -380,13 +396,15 @@ public class JobDiscoveryService {
      * A job first found through an aggregator becomes owned by the employer's
      * own ATS source once that source lists it: the ATS text is authoritative.
      */
-    private boolean promoteFromAggregator(UUID jobId, UUID primarySource, IngestJobCommand cmd, String contentHash) {
-        String primaryKind = sourceKind(primarySource);
-        String incomingKind = sourceKind(cmd.sourceId());
-        if (!"TSENTA".equals(primaryKind) || incomingKind == null || "TSENTA".equals(incomingKind)) return false;
+    private static boolean isAggregator(String kind) {
+        return PlatformKind.lookup(kind)
+                .map(PlatformKind::isAggregator).orElse(false);
+    }
+
+    private boolean promoteFromAggregator(UUID jobId, IngestJobCommand cmd, String contentHash) {
         int updated = jdbcTemplate.update("""
                 update jobs set source_id = ?, external_id = ?, content_hash = ?, title = ?, description_text = ?,
-                    last_seen_at = now(), deleted_at = null
+                    last_seen_at = now(), deleted_at = null, status = case when status = 'ARCHIVED' then 'DISCOVERED' else status end
                 where id = ? and not exists (select 1 from jobs other where other.source_id = ? and other.external_id = ?)
                 """, cmd.sourceId(), cmd.externalId(), contentHash, cmd.title(), cmd.descriptionText(),
                 jobId, cmd.sourceId(), cmd.externalId());
@@ -425,11 +443,19 @@ public class JobDiscoveryService {
     }
 
     private void recordObservation(UUID jobId, IngestJobCommand cmd, String contentHash) {
-        try {
-            jdbcTemplate.update("insert into job_source_observations(id,job_id,source_type,provider,source_url,external_job_id,content_hash,extraction_hash,extraction_confidence,last_seen_at,source_id,source_status,removed_at) values(?,?,?,?,?,?,?,?,?,now(),?,'SEEN',null) on conflict(provider,source_url,external_job_id) do update set job_id=excluded.job_id,last_seen_at=now(),content_hash=excluded.content_hash,source_id=excluded.source_id,source_status='SEEN',removed_at=null", UuidV7.generate(), jobId, "JOB_SOURCE", "job-source:" + cmd.sourceId(), cmd.canonicalUrl(), cmd.externalId() == null ? "" : cmd.externalId(), contentHash, contentHash, 1.0, cmd.sourceId());
-        } catch (RuntimeException ignored) {
-            log.debug("Source observation persistence unavailable during discovery ingest");
-        }
+        String destination = JobIdentity.isThirdPartyJobSite(cmd.applicationUrl()) ? null : cmd.applicationUrl();
+        jdbcTemplate.update("""
+                insert into job_source_observations
+                    (id,job_id,source_type,provider,source_url,external_job_id,content_hash,extraction_hash,
+                     extraction_confidence,last_seen_at,source_id,source_status,removed_at,application_url)
+                values (?,?,'JOB_SOURCE',?,?,?,?,?,1.0,now(),?,'SEEN',null,?)
+                on conflict(provider,source_url,external_job_id) do update
+                    set job_id=excluded.job_id, last_seen_at=now(), content_hash=excluded.content_hash,
+                        last_detail_at=now(), extraction_hash=excluded.extraction_hash, source_id=excluded.source_id,
+                        source_status='SEEN', removed_at=null, application_url=excluded.application_url
+                """, UuidV7.generate(), jobId, "job-source:" + cmd.sourceId(),
+                Normalize.first(cmd.canonicalUrl(), destination), cmd.externalId() == null ? "" : cmd.externalId(),
+                contentHash, contentHash, cmd.sourceId(), destination);
     }
 
     /**
@@ -531,7 +557,8 @@ public class JobDiscoveryService {
                           and o.source_status = 'SEEN'
                           and o.last_seen_at < now() - make_interval(days => ?)
                           and (
-                              o.source_id in (select id from job_sources where kind in ('TSENTA', 'FREEHIRE', 'ARBEITNOW', 'ADZUNA'))
+                              o.source_id in (select id from job_sources where kind in ('TSENTA', 'FREEHIRE', 'ARBEITNOW', 'ADZUNA')
+                                and failure_streak = 0 and enabled and policy <> 'DISABLED')
                               or o.source_type = 'WEB'
                               or o.source_id is null
                           )
@@ -554,7 +581,8 @@ public class JobDiscoveryService {
                     where o.source_status = 'SEEN'
                       and o.last_seen_at < now() - make_interval(days => ?)
                       and (
-                          o.source_id in (select id from job_sources where kind in ('TSENTA', 'FREEHIRE', 'ARBEITNOW', 'ADZUNA'))
+                          o.source_id in (select id from job_sources where kind in ('TSENTA', 'FREEHIRE', 'ARBEITNOW', 'ADZUNA')
+                                and failure_streak = 0 and enabled and policy <> 'DISABLED')
                           or o.source_type = 'WEB'
                           or o.source_id is null
                       )

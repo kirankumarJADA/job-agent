@@ -1,0 +1,168 @@
+{
+  "id": 41992,
+  "job_id": 41992,
+  "hash_id": "plfjqyyia2u1",
+  "title": "Account Executive (K-12 Public Schools)",
+  "description": "<h2>About Knowt</h2><p>Knowt is an AI-powered learning platform used by millions of K-12 students and teachers across the US. Students use Knowt to turn their notes, slides, and videos into flashcards, practice tests, and study guides, and teachers use it to save hours on content creation. Schools and districts are adopting Knowt organically, and we are building the team that turns that bottom-up adoption into district-wide partnerships.</p><h2>The Role</h2><p>We are hiring an Account Executive to own the full sales cycle with K-12 schools and districts. You will work with principals, curriculum leaders, and district administrators to convert strong teacher and student usage into paid site and district licenses. You will report directly to the CEO and help shape how Knowt sells to schools.</p><h2>What You'll Do</h2><ul>\n<li><p>Own the full sales cycle from prospecting and discovery through demo, proposal, negotiation, and close</p></li>\n<li><p>Build and manage a pipeline of K-12 schools and districts, using product usage data to prioritize accounts</p></li>\n<li><p>Run compelling demos for teachers, school leaders, and district decision makers</p></li>\n<li><p>Navigate district procurement, budgets, and funding cycles to get deals signed</p></li>\n<li><p>Displace competing tools by showing clear value in student outcomes and teacher time saved</p></li>\n<li><p>Partner with onboarding and customer success to ensure smooth rollouts and drive renewals and expansion</p></li>\n<li><p>Keep CRM data accurate and forecast reliably</p></li>\n<li><p>Share customer feedback with product and marketing to sharpen positioning and the roadmap</p></li>\n</ul><h2>What We're Looking For</h2><ul>\n<li><p>Minimum 3 to 5 years of experience as an Account Executive or in a higher sales role at an edtech company</p></li>\n<li><p>Proven track record of meeting or exceeding quota selling to K-12 schools or districts</p></li>\n<li><p>Strong understanding of how districts buy, including procurement processes, budget timelines, and funding sources</p></li>\n<li><p>Comfort running a full-cycle sales process with multiple stakeholders</p></li>\n<li><p>Excellent communication, presentation, and relationship-building skills</p></li>\n<li><p>Self-starter who thrives in a fast-moving startup environment</p></li>\n<li><p>Ability to travel approximately 10% of the time for conferences, school and district visits, and in-person meetings with prospects to build relationships and move deals forward</p></li>\n</ul>",
+  "department": null,
+  "country": "US",
+  "state_region": "NY",
+  "city": "New York",
+  "organization_name": "Knowt Inc.",
+  "kind": "full_time",
+  "kind_pretty": "Full-time",
+  "created_at": "2026-12-01T15:15:49.237Z",
+  "published_at": "2026-12-01T21:22:44.091Z",
+  "archived_at": null,
+  "display_location": "New York, NY",
+  "settings": {
+    "name": "required",
+    "email": "required",
+    "phone": "required",
+    "resume": "required",
+    "location": "required",
+    "github_url": "hidden",
+    "twitter_url": "hidden",
+    "website_url": "hidden",
+    "cover_letter": "optional",
+    "dribbble_url": "hidden",
+    "linkedin_url": "required",
+    "social_share_image_type": "default"
+  },
+  "created_at_timestamp": 1796138149,
+  "published_at_timestamp": 1796160164,
+  "job_post_url": "https://jobs.polymer.co/knowt-inc/41992",
+  "job_application_description_url": "https://jobs.polymer.co/knowt-inc/41992",
+  "remoteness_pretty": "Remote",
+  "job_category_name": "Sales & Marketing",
+  "remote_restriction_country_residency_is_required": false,
+  "remote_restriction_country_list": [],
+  "remote_restriction_overlap_hours_is_required": false,
+  "remote_restriction_overlap_hours": null,
+  "remote_restriction_city": null,
+  "remote_restriction_city_google_place_id": null,
+  "remote_restriction_timezone_utc_offset_seconds": null,
+  "questions": [
+    {
+      "id": 28154,
+      "question_id": 28154,
+      "job_id": 41992,
+      "question_text": "How many years of full-cycle, quota-carrying experience do you have as an Account Executive (or a more senior sales role) at an edtech company?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "single_select",
+      "position": 1,
+      "options": {
+        "data": [
+          "Less than 3 years",
+          "3 years or more"
+        ]
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28155,
+      "question_id": 28155,
+      "job_id": 41992,
+      "question_text": "Have you personally closed new-business deals with K-12 schools or school districts as the primary seller?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "yes_no",
+      "position": 2,
+      "options": {
+        "data": [
+          "Yes",
+          "No"
+        ]
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28156,
+      "question_id": 28156,
+      "job_id": 41992,
+      "question_text": "Have you met or exceeded your annual quota in at least two of your last three years in a closing role?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "yes_no",
+      "position": 3,
+      "options": {
+        "data": [
+          "Yes",
+          "No"
+        ]
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28157,
+      "question_id": 28157,
+      "job_id": 41992,
+      "question_text": "Which edtech companies have you sold for, what did you sell, and who was your economic buyer (teachers, principals, or district administrators)?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "text_long",
+      "position": 4,
+      "options": {
+        "data": []
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28158,
+      "question_id": 28158,
+      "job_id": 41992,
+      "question_text": "What was your annual quota in each of your last two roles, and what percentage did you attain each year? Include your average deal size (ACV) and typical sales cycle length.",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "text_long",
+      "position": 5,
+      "options": {
+        "data": []
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28159,
+      "question_id": 28159,
+      "job_id": 41992,
+      "question_text": "Walk us through the largest K-12 deal you personally closed: the district, contract value, stakeholders involved, how long it took, and the moment you knew you would win it.",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "text_long",
+      "position": 6,
+      "options": {
+        "data": []
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28160,
+      "question_id": 28160,
+      "job_id": 41992,
+      "question_text": "Describe your hands-on experience with district procurement: RFPs, cooperative purchasing contracts, board approvals, and funding sources (e.g. Title I, Title IV). Which have you navigated to a signed deal?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "text_long",
+      "position": 7,
+      "options": {
+        "data": []
+      },
+      "visibility_setting": "visibility_public"
+    },
+    {
+      "id": 28161,
+      "question_id": 28161,
+      "job_id": 41992,
+      "question_text": "Knowt already has hundreds of teachers and thousands of students using it for free in many districts. Pick one such district: how would you turn that organic usage into a paid district-wide contract in 90 days?",
+      "placeholder_text": null,
+      "requirement_setting": "required",
+      "kind": "text_long",
+      "position": 8,
+      "options": {
+        "data": []
+      },
+      "visibility_setting": "visibility_public"
+    }
+  ]
+}

@@ -66,12 +66,43 @@ public final class JobIdentity {
             String h = host.toLowerCase(Locale.ROOT);
             if (h.startsWith("www.")) h = h.substring(4);
             return isAggregatorUrl(url)
-                    || h.equals("arbeitnow.com") || h.endsWith(".arbeitnow.com")
+                    || h.startsWith("arbeitnow.") || h.contains(".arbeitnow.")
+                    || h.equals("freehire.me") || h.endsWith(".freehire.me")
                     || h.equals("freehire.co.uk") || h.endsWith(".freehire.co.uk")
                     || h.equals("freehire.org") || h.endsWith(".freehire.org")
                     || h.equals("adzuna.com") || h.startsWith("adzuna.") || h.contains(".adzuna.")
                     || h.equals("seek.com.au") || h.startsWith("seek.") || h.contains(".seek.")
                     || h.equals("indeed.com") || h.startsWith("indeed.") || h.contains(".indeed.");
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
+    /**
+     * Brands of job boards, aggregators and professional networks whose pages are never an employer's own
+     * application destination, matched on any of their country domains and subdomains (e.g. {@code uk.whatjobs.com},
+     * {@code de.linkedin.com}). Used only to decide what an aggregator referral landed on; it does not change how
+     * stored URLs are ranked or how employer email domains are trusted.
+     */
+    private static final List<String> THIRD_PARTY_JOB_SITE_BRANDS = List.of(
+            "linkedin", "whatjobs", "glassdoor", "monster", "ziprecruiter", "simplyhired", "jooble", "careerjet",
+            "jobrapido", "stepstone", "totaljobs", "cv-library", "reed");
+    private static final Set<String> THIRD_PARTY_JOB_SITE_HOSTS = Set.of("lnkd.in", "talent.com", "ca.talent.com");
+
+    /** True for a URL on a job board, aggregator or professional network rather than an employer's own site. */
+    public static boolean isThirdPartyJobSite(String url) {
+        if (url == null) return false;
+        if (isJobBoardUrl(url)) return true;
+        try {
+            String host = URI.create(url.strip()).getHost();
+            if (host == null) return false;
+            String h = host.toLowerCase(Locale.ROOT);
+            if (h.startsWith("www.")) h = h.substring(4);
+            if (THIRD_PARTY_JOB_SITE_HOSTS.contains(h)) return true;
+            for (String brand : THIRD_PARTY_JOB_SITE_BRANDS) {
+                if (h.startsWith(brand + ".") || h.contains("." + brand + ".")) return true;
+            }
+            return false;
         } catch (IllegalArgumentException e) {
             return false;
         }
@@ -243,6 +274,25 @@ public final class JobIdentity {
             if (j >= 0 && n > j + 1) {
                 return "phenom:" + host + ":" + s.get(j + 1).toLowerCase(Locale.ROOT);
             }
+        }
+        if (host.endsWith(".bamboohr.com") && n >= 2 && s.get(0).equals("careers") && s.get(1).matches("\\d+")) {
+            return "bamboohr:" + host.substring(0, host.indexOf('.')).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("jobs.polymer.co") && n >= 2 && s.get(1).matches("\\d+")) {
+            return "polymer:" + s.get(0).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("workforcenow.adp.com")) {
+            Matcher mCid = Pattern.compile("(?:^|&)cid=([^&]+)").matcher(query);
+            Matcher mJob = Pattern.compile("(?:^|&)jobId=([^&]+)").matcher(query);
+            if (mCid.find() && mJob.find()) {
+                return "adp:" + mCid.group(1).toLowerCase(Locale.ROOT) + ":" + mJob.group(1);
+            }
+        }
+        if (host.endsWith(".careerplug.com") && n >= 2 && s.get(0).equals("jobs") && s.get(1).matches("\\d+")) {
+            return "careerplug:" + host.substring(0, host.indexOf('.')).toLowerCase(Locale.ROOT) + ":" + s.get(1);
+        }
+        if (host.equals("careers.hireology.com") && n >= 3 && s.get(2).equals("description") && s.get(1).matches("\\d+")) {
+            return "hireology:" + s.get(0).toLowerCase(Locale.ROOT) + ":" + s.get(1);
         }
         return null;
     }

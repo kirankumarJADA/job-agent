@@ -5,7 +5,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { apiFetch } from '../api/client';
-import { SourcesPage, healthDisplay } from './SourcesPage';
+import { SourcesPage, coverageEvidence, healthDisplay } from './SourcesPage';
 import type { JobSource, PlatformCoverage } from '../types';
 
 afterEach(() => cleanup());
@@ -34,7 +34,8 @@ const source: JobSource = {
 
 const coverageRow = (kind: string, name: string, adapter: boolean, status: PlatformCoverage['status']): PlatformCoverage => ({
   kind, name, group: 'A', aliases: [], readiness: adapter ? 'LIVE_VALIDATED' : 'UNVERIFIED', adapter, status,
-  configuration: 'board format', configured_sources: 0, enabled_sources: 0, failing_sources: 0, last_success_at: null,
+  configuration: 'board format', settings_configured: adapter, configured_sources: 0, enabled_sources: 0,
+  attempted_sources: 0, successful_sources: 0, failing_sources: 0, last_success_at: null,
 });
 
 const coverage = [
@@ -213,6 +214,31 @@ describe('SourcesPage operations view', () => {
     renderPage();
     expect(await screen.findByText('Operator Access Required')).toBeTruthy();
     expect(screen.getByText(/restricted to authorized platform operators/i)).toBeTruthy();
+  });
+});
+
+describe('coverageEvidence', () => {
+  const keyed = { ...coverageRow('ADZUNA', 'Adzuna', true, 'UNVERIFIED'), group: 'AGGREGATOR' as const, readiness: 'FIXTURE_VALIDATED' as const };
+
+  it('never presents a registered adapter as proven for this installation', () => {
+    expect(coverageEvidence({ ...keyed, settings_configured: false, enabled_sources: 1, status: 'NEEDS_BOARD_CONFIGURATION' }))
+      .toBe('Settings missing');
+    expect(coverageEvidence({ ...keyed, enabled_sources: 1 })).toBe('1 enabled · not run yet');
+    expect(coverageEvidence({ ...keyed, enabled_sources: 1, attempted_sources: 1, failing_sources: 1, status: 'TEMPORARILY_UNAVAILABLE' }))
+      .toBe('1 enabled · 0 succeeded · 1 failing');
+    expect(coverageEvidence({ ...keyed, enabled_sources: 2, attempted_sources: 2, successful_sources: 1, failing_sources: 1, status: 'SUPPORTED' }))
+      .toBe('2 enabled · 1 succeeded · 1 failing');
+    expect(coverageEvidence(coverageRow('DOVER', 'Dover', false, 'UNVERIFIED'))).toBe('0 enabled');
+  });
+
+  it('shows the evidence beside each platform status', async () => {
+    mockedApiFetch.mockImplementation(async (path: string) => {
+      if (path === '/sources') return [source];
+      if (path === '/sources/coverage') return [...coverage, { ...keyed, enabled_sources: 1 }];
+      throw new Error('Unexpected API path: ' + path);
+    });
+    renderPage();
+    expect(await screen.findByText('1 enabled · not run yet')).toBeTruthy();
   });
 });
 

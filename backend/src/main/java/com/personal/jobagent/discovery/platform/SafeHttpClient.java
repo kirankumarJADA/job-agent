@@ -121,11 +121,21 @@ public class SafeHttpClient {
         }
     }
 
+    /**
+     * Admits each request, including every retry and redirect hop, just before it is sent. It may wait (for a site's
+     * request allowance, say) or refuse by throwing a {@link FetchException}; a refused request is never sent.
+     */
+    @FunctionalInterface
+    public interface RequestGate {
+        void admit(URI uri, Long deadlineNanos);
+    }
+
     private final Transport transport;
     private final AddressGuard guard;
     private final Settings settings;
     private final Sleeper sleeper;
     private final Long deadlineNanos;
+    private final RequestGate gate;
     private int requestsMade;
     private long lastRequestAt;
 
@@ -134,11 +144,17 @@ public class SafeHttpClient {
     }
 
     public SafeHttpClient(Transport transport, AddressGuard guard, Settings settings, Sleeper sleeper, Long deadlineNanos) {
+        this(transport, guard, settings, sleeper, deadlineNanos, null);
+    }
+
+    private SafeHttpClient(Transport transport, AddressGuard guard, Settings settings, Sleeper sleeper, Long deadlineNanos,
+                           RequestGate gate) {
         this.transport = transport;
         this.guard = guard;
         this.settings = settings;
         this.sleeper = sleeper;
         this.deadlineNanos = deadlineNanos;
+        this.gate = gate;
     }
 
     public static SafeHttpClient live(Settings settings) {
@@ -171,19 +187,30 @@ public class SafeHttpClient {
     }
 
     public SafeHttpClient withTimeout(Duration timeout) {
-        return new SafeHttpClient(this.transport, this.guard, this.settings.withTimeout(timeout), this.sleeper, this.deadlineNanos);
+        return new SafeHttpClient(this.transport, this.guard, this.settings.withTimeout(timeout), this.sleeper,
+                this.deadlineNanos, this.gate);
     }
 
     public SafeHttpClient withDeadline(Long deadlineNanos) {
-        return new SafeHttpClient(this.transport, this.guard, this.settings, this.sleeper, deadlineNanos);
+        return new SafeHttpClient(this.transport, this.guard, this.settings, this.sleeper, deadlineNanos, this.gate);
+    }
+
+    public SafeHttpClient withGate(RequestGate gate) {
+        return new SafeHttpClient(this.transport, this.guard, this.settings, this.sleeper, this.deadlineNanos, gate);
     }
 
     public String get(URI uri, Accept accept) {
+        return getPage(uri, accept).body();
+    }
+
+    public record Page(URI uri, String body) {}
+
+    public Page getPage(URI uri, Accept accept) {
         return exchange("GET", uri, null, accept);
     }
 
     public String postJson(URI uri, String jsonBody, Accept accept) {
-        return exchange("POST", uri, jsonBody, accept);
+        return exchange("POST", uri, jsonBody, accept).body();
     }
 
     private void checkDeadline(String phase) {
@@ -192,9 +219,20 @@ public class SafeHttpClient {
         }
     }
 
-    private String exchange(String method, URI uri, String body, Accept accept) {
-        URI current = uri;
+    private Page exchange(String method, URI uri, String body, Accept accept) {
+        URI[] current = {uri};
+        try {
+            return exchangeHops(method, current, body, accept);
+        } catch (FetchException e) {
+            // Name the hop that failed: after a redirect it is a different host from the one asked for.
+            throw e.uri() == null ? e.at(current[0]) : e;
+        }
+    }
+
+    private Page exchangeHops(String method, URI[] currentRef, String body, Accept accept) {
+        URI current = currentRef[0];
         for (int hop = 0; hop <= 3; hop++) {
+            currentRef[0] = current;
             checkDeadline("before redirect hop " + hop);
             List<InetAddress> pinned;
             try {
@@ -208,7 +246,7 @@ public class SafeHttpClient {
                 throw new FetchException(FailureCategory.UNSAFE_ADDRESS, e.getMessage(), 0);
             }
             RawResponse response = withRetries(method, current, pinned, body, accept);
-            checkDeadline("after request attempt for " + current);
+            checkDeadline("after request to " + current.getHost());
             int status = response.status();
             if (status >= 300 && status < 400 && response.header("Location").isPresent()) {
                 checkDeadline("before redirect resolution");
@@ -226,7 +264,7 @@ public class SafeHttpClient {
                 }
                 continue;
             }
-            return decode(response, accept, status);
+            return new Page(current, decode(response, accept, status));
         }
         throw new FetchException(FailureCategory.RESPONSE_REJECTED, "too many redirects", 0);
     }
@@ -295,6 +333,7 @@ public class SafeHttpClient {
             }
             pace();
             checkDeadline("after pacing before attempt " + attempt);
+            if (gate != null) gate.admit(uri, deadlineNanos);
             requestsMade++;
             RawResponse response;
             Duration attemptTimeout = settings.timeout();
@@ -410,11 +449,17 @@ public class SafeHttpClient {
     public static class FetchException extends RuntimeException {
         private final FailureCategory category;
         private final int status;
+        private final URI uri;
 
         public FetchException(FailureCategory category, String message, int status) {
+            this(category, message, status, null);
+        }
+
+        private FetchException(FailureCategory category, String message, int status, URI uri) {
             super(message);
             this.category = category;
             this.status = status;
+            this.uri = uri;
         }
 
         public FailureCategory category() {
@@ -423,6 +468,27 @@ public class SafeHttpClient {
 
         public int status() {
             return status;
+        }
+
+        /**
+         * Where the failed request went (after any redirects): scheme, host, port and path only, or null when no
+         * request was made. The query is dropped because some providers carry credentials there (Adzuna's app_key).
+         */
+        public URI uri() {
+            return uri;
+        }
+
+        FetchException at(URI failedUri) {
+            URI withoutQuery;
+            try {
+                withoutQuery = new URI(failedUri.getScheme(), null, failedUri.getHost(), failedUri.getPort(),
+                        failedUri.getPath(), null, null);
+            } catch (java.net.URISyntaxException | IllegalArgumentException e) {
+                withoutQuery = null;
+            }
+            FetchException located = new FetchException(category, getMessage(), status, withoutQuery);
+            located.setStackTrace(getStackTrace());
+            return located;
         }
     }
 

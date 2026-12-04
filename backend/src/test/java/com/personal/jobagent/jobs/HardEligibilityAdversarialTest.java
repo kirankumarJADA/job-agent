@@ -94,7 +94,7 @@ class HardEligibilityAdversarialTest {
     @Test
     void onJobIngestedNeverMutatesSharedCatalogueRowWhenOneCandidateIsExcluded() {
         JobRecord job = sampleJob();
-        when(jobRepository.findById(JOB_ID)).thenReturn(Optional.of(job));
+        when(jobRepository.findForDiscoveryMatch(JOB_ID)).thenReturn(Optional.of(job));
         when(profileRepository.findAllIds()).thenReturn(List.of(PROFILE_A, PROFILE_B));
 
         // Candidate A fails hard filter; Candidate B passes hard filter

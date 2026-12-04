@@ -44,6 +44,30 @@ public record SearchPlanRecord(
         }
     }
 
+    /** Relative per-board result budgets. A display name overrides its platform's weight. */
+    public Map<String, Integer> sourceWeights() {
+        Object raw = queryFacets.get("sourceWeights");
+        if (raw == null) return Map.of();
+        if (!(raw instanceof Map<?, ?> weights)) throw new IllegalArgumentException("sourceWeights must be an object");
+        var parsed = new java.util.LinkedHashMap<String, Integer>();
+        for (var entry : weights.entrySet()) {
+            if (!(entry.getKey() instanceof String key) || key.isBlank()
+                    || !(entry.getValue() instanceof Number value)) {
+                throw new IllegalArgumentException("sourceWeights requires named positive integer weights");
+            }
+            int weight;
+            try {
+                weight = new java.math.BigDecimal(value.toString()).intValueExact();
+            } catch (ArithmeticException | NumberFormatException e) {
+                throw new IllegalArgumentException("sourceWeights requires positive integer weights", e);
+            }
+            if (weight <= 0 || parsed.putIfAbsent(key.strip().toUpperCase(java.util.Locale.ROOT), weight) != null) {
+                throw new IllegalArgumentException("sourceWeights requires unique names and positive weights");
+            }
+        }
+        return Map.copyOf(parsed);
+    }
+
     /**
      * Backward-compatible 15-parameter constructor (prior to execution lease tokens).
      */

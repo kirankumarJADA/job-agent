@@ -65,6 +65,17 @@ export function healthDisplay(source: JobSource): { tone: PillTone; label: strin
   return { tone: 'slate', label: 'Not checked yet' };
 }
 
+/** The evidence behind a coverage status: a registered adapter alone proves nothing for this installation. */
+export function coverageEvidence(row: PlatformCoverage): string {
+  if (row.adapter && !row.settings_configured) return 'Settings missing';
+  const parts = [`${row.enabled_sources} enabled`];
+  if (row.enabled_sources > 0) {
+    parts.push(row.attempted_sources === 0 ? 'not run yet' : `${row.successful_sources} succeeded`);
+  }
+  if (row.failing_sources > 0) parts.push(`${row.failing_sources} failing`);
+  return parts.join(' · ');
+}
+
 const STATUS_TONES: Record<PlatformCoverage['status'], PillTone> = {
   SUPPORTED: 'emerald',
   NEEDS_BOARD_CONFIGURATION: 'sky',
@@ -340,7 +351,7 @@ export const SourcesPage: React.FC = () => {
         </SectionCard>
 
         {/* ---------------------------------------------------------------- coverage */}
-        <SectionCard title="Platform coverage" hint="30 ATS platforms + 1 aggregator" bodyClassName="pt-2">
+        <SectionCard title="Platform coverage" hint="30 ATS platforms + 4 aggregators" bodyClassName="pt-2">
           {coverageError && <Alert tone="error">Platform coverage could not be loaded: {coverageError}</Alert>}
           {coverage === null && !coverageError ? (
             <Loading>Loading platform coverage…</Loading>
@@ -351,9 +362,7 @@ export const SourcesPage: React.FC = () => {
                 <span className="font-semibold text-ink">{row.name}</span>,
                 <StatusPill tone={STATUS_TONES[row.status]}>{row.status.replace(/_/g, ' ')}</StatusPill>,
                 <span className="text-xs text-ink-muted">{row.configuration}</span>,
-                <span className="whitespace-nowrap text-xs text-ink-muted">
-                  {row.enabled_sources} enabled{row.failing_sources > 0 ? ` · ${row.failing_sources} failing` : ''}
-                </span>,
+                <span className="whitespace-nowrap text-xs text-ink-muted">{coverageEvidence(row)}</span>,
               ])}
             />
           ) : null}

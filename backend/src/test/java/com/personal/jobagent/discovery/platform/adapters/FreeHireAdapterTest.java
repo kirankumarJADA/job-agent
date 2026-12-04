@@ -171,6 +171,40 @@ class FreeHireAdapterTest {
         assertThat(result.entries().get(0).externalId()).isEqualTo("ok-job");
     }
 
+    /**
+     * FreeHire's live search (2026-12-01) returns {@code "url": ""} with an {@code apply_url} that is FreeHire's own
+     * tracking referral ({@code /api/v1/go/<slug>}). Those postings were all dropped before; they are kept now, with the
+     * referral as provenance only. A posting that also names the employer's ATS keeps that ATS URL as its candidate
+     * destination, which discovery still verifies before it is stored.
+     */
+    @Test
+    void aReferralOnlyRecordIsKeptWithTheReferralAsProvenanceNeverAsTheEmployerDestination() {
+        String page = "{\"data\":["
+                + "{\"public_slug\":\"referral-only\",\"title\":\"Senior Backend Python Developer\",\"company\":\"Infused Solutions\","
+                + "\"url\":\"\",\"apply_url\":\"https://freehire.me/api/v1/go/referral-only?src=web\"},"
+                + "{\"public_slug\":\"ats-and-referral\",\"title\":\"System Engineer\",\"company\":\"Sana Soft\","
+                + "\"url\":\"https://sanasofteg.zohorecruit.com/jobs/Careers/681293000002210024\","
+                + "\"apply_url\":\"https://freehire.me/api/v1/go/ats-and-referral?src=web\"},"
+                + "{\"public_slug\":\"no-destination\",\"title\":\"QA Engineer\",\"url\":\"\",\"apply_url\":\"\"},"
+                + "{\"public_slug\":\"not-a-url\",\"title\":\"Data Engineer\",\"url\":\"javascript:void(0)\",\"apply_url\":\"go/abc\"}"
+                + "],\"meta\":{\"limit\":4,\"offset\":0,\"total\":4}}";
+        FixtureHttp http = new FixtureHttp()
+                .sequence("GET", "api/v1/agent/jobs/search",
+                        FixtureHttp.json(page),
+                        FixtureHttp.json(FixtureHttp.fixture("freehire-search-empty.json")));
+        FreeHireAdapter adapter = new FreeHireAdapter(4);
+        ListingResult result = adapter.list(adapter.parseIdentifier("backend"), http.context());
+
+        assertThat(result.failure()).isNull();
+        assertThat(result.entries()).extracting(e -> e.externalId()).containsExactly("referral-only", "ats-and-referral");
+        NormalizedJob referralOnly = result.entries().get(0).job();
+        assertThat(referralOnly.applicationUrl()).isNull();
+        assertThat(referralOnly.sourceUrl()).isEqualTo("https://freehire.me/api/v1/go/referral-only?src=web");
+        NormalizedJob withAts = result.entries().get(1).job();
+        assertThat(withAts.applicationUrl()).isEqualTo("https://sanasofteg.zohorecruit.com/jobs/Careers/681293000002210024");
+        assertThat(withAts.sourceUrl()).isEqualTo("https://freehire.me/api/v1/go/ats-and-referral?src=web");
+    }
+
     @Test
     void detailIsNeverActuallyCallableBecauseEveryListingEntryIsAlreadyComplete() {
         FreeHireAdapter adapter = new FreeHireAdapter();

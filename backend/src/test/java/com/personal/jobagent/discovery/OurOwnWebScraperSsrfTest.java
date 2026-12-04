@@ -113,9 +113,11 @@ class OurOwnWebScraperSsrfTest {
         var result = new OurOwnWebScraper(env(), GUARD, t).extract(
                 new ScraperProvider.DiscoveryRequest("https://careers.acme-public.example/careers", "CAREERS", "c", null));
 
+        // The public job host is a second site, so its own robots.txt is read before its page (404: no restrictions).
         assertThat(t.exchanged).containsExactly(
                 "https://careers.acme-public.example/robots.txt",
                 "https://careers.acme-public.example/careers",
+                "https://jobs.acme-public.example/robots.txt",
                 "https://jobs.acme-public.example/jobs/2");
         assertThat(t.exchanged).noneMatch(u -> u.contains("169.254") || u.contains("10.0.0") || u.contains("localhost")
                 || u.contains("internal") || u.contains("attacker") || u.contains(":8443") || u.contains("user:"));
@@ -143,6 +145,7 @@ class OurOwnWebScraperSsrfTest {
         assertThat(t.exchanged).containsExactly(
                 "https://careers.acme-public.example/robots.txt",
                 "https://careers.acme-public.example/sitemap.xml",
+                "https://jobs.acme-public.example/robots.txt",
                 "https://jobs.acme-public.example/jobs/3");
         assertThat(result.jobs()).extracting(ScraperProvider.ExtractedJob::title).containsExactly("SRE");
     }

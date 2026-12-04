@@ -44,24 +44,8 @@ import java.util.Optional;
  * therefore {@link ListingEntry#complete}, and {@link #detail} is never
  * actually invoked.
  *
- * <p><b>Arbeitnow's own hosted page IS the genuine application
- * destination — never an employer's own domain, but also never a generic
- * placeholder.</b> Unlike FreeHire (whose {@code url} field is, per
- * FreeHire's own documentation, usually the employer's own ATS page),
- * Arbeitnow's {@code url} field is always an {@code arbeitnow.com}-hosted
- * job page, and that page's own "Apply" action posts back to arbeitnow.com
- * itself (confirmed live: {@code .../apply} under the same path — Arbeitnow
- * runs its own in-house application flow end to end, it does not merely
- * link out to the employer). This is treated the same way Robin already
- * treats every other third-party ATS VENDOR domain that is not the
- * employer's own — {@code apply.workable.com}, {@code *.breezy.hr}, {@code
- * *.pinpointhq.com} and others are not "employer.com" either, yet each is a
- * genuine, job-specific, complete application destination for that one
- * posting, and {@link NormalizedJob#applicationUrl()} is set to it. The
- * same reasoning applies here: this URL is job-specific (one slug, one
- * posting), not a generic cross-employer search page, so it is set as both
- * {@code applicationUrl} and {@code sourceUrl} (identical, like FreeHire's
- * own single-URL case) rather than left null.
+ * <p>The source URL is retained as provenance. Board discovery follows the referral
+ * and validates the employer vacancy during its bounded detail pass.
  * <p>This distinction matters structurally, not just cosmetically:
  * {@code BoardDiscoveryService#ingest} refuses to store ANY aggregator-kind
  * posting whose {@code applicationUrl} is null at all ("without the
@@ -209,10 +193,6 @@ public class ArbeitnowAdapter implements BoardAdapter {
                 .employer(Parsing.text(record, "company_name"))
                 .location(Parsing.text(record, "location"))
                 .description(Normalize.htmlToText(Parsing.text(record, "description")))
-                // Both set to the same job-specific Arbeitnow page — see this
-                // class's own module javadoc for why that is a genuine
-                // application destination here, not a generic aggregator URL.
-                .applicationUrl(url)
                 .sourceUrl(url)
                 .postedAt(Normalize.postedAt(createdAtMillis, now))
                 .employmentType(Normalize.join(Parsing.textList(record.get("job_types"))));

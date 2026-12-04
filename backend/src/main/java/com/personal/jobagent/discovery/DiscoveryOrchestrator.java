@@ -1,5 +1,8 @@
 package com.personal.jobagent.discovery;
 
+import com.personal.jobagent.discovery.platform.EmployerDestination;
+import com.personal.jobagent.discovery.platform.JobIdentity;
+import com.personal.jobagent.discovery.platform.SafeHttpClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
@@ -86,6 +89,15 @@ public class DiscoveryOrchestrator {
 
     /** Generic URL discovery path; structured ATS connectors are intentionally not mixed into it. */
     public DiscoveryRun discover(UUID sourceId, String sourceType, String url) {
+        return discover(sourceId, sourceType, url, verificationClient());
+    }
+
+    static SafeHttpClient verificationClient() {
+        return SafeHttpClient.live(SafeHttpClient.Settings.defaults().withMaxRequests(40))
+                .withDeadline(System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(60));
+    }
+
+    DiscoveryRun discover(UUID sourceId, String sourceType, String url, SafeHttpClient verificationHttp) {
         String correlationId = UUID.randomUUID().toString();
         List<ScraperProvider> primary = available(ScraperProvider.ProviderRole.PRIMARY);
         List<ScraperProvider> secondary = available(ScraperProvider.ProviderRole.SECONDARY);
@@ -93,7 +105,10 @@ public class DiscoveryOrchestrator {
         List<ScraperProvider.ExtractedJob> primaryJobs = successfulJobs(primaryResults);
 
         boolean primaryFailed = primaryJobs.isEmpty();
-        boolean primaryIncomplete = primaryJobs.stream().anyMatch(job -> job.confidence() < primaryConfidenceThreshold);
+        // A job with no employer name can never pass destination verification, so it is as incomplete as a
+        // low-confidence one: the secondary providers are asked, exactly as when the primary found nothing.
+        boolean primaryIncomplete = primaryJobs.stream().anyMatch(job -> job.confidence() < primaryConfidenceThreshold
+                || JobIdentity.employerKey(job.company()) == null);
         ExtractionComparisonService.ComparisonResult primaryComparison = primaryJobs.size() >= 2
                 ? comparison.compare(primaryJobs.get(0), primaryJobs.get(1), conflictThreshold) : null;
         boolean verify = primaryFailed || primaryIncomplete
@@ -107,7 +122,7 @@ public class DiscoveryOrchestrator {
 
         List<ScraperProvider.ExtractionResult> all = new ArrayList<>(primaryResults);
         all.addAll(secondaryResults);
-        return ingestResults(sourceId, correlationId, all, verify && !secondaryResults.isEmpty());
+        return ingestResults(sourceId, correlationId, all, verify && !secondaryResults.isEmpty(), verificationHttp);
     }
 
     /** Dispatch a persisted Greenhouse board through its public board API. */
@@ -139,7 +154,7 @@ public class DiscoveryOrchestrator {
 
     private DiscoveryRun ingestResults(UUID sourceId, String correlationId,
                                        List<ScraperProvider.ExtractionResult> results,
-                                       boolean verificationUsed) {
+                                       boolean verificationUsed, SafeHttpClient verificationHttp) {
         List<JobDiscoveryService.IngestResult> ingested = new ArrayList<>();
         List<String> errors = new ArrayList<>();
         for (ScraperProvider.ExtractionResult extraction : results) {
@@ -148,7 +163,20 @@ public class DiscoveryOrchestrator {
                     .filter(candidate -> candidate.providerId().equals(extraction.provider()))
                     .findFirst().orElse(null);
             if (provider == null) continue;
-            for (ScraperProvider.ExtractedJob job : extraction.jobs()) {
+            for (ScraperProvider.ExtractedJob extracted : extraction.jobs()) {
+                String destination;
+                try {
+                    destination = EmployerDestination.verifyExtracted(extracted.title(), extracted.company(),
+                            extracted.applicationUrl(), extracted.sourceUrl(), verificationHttp);
+                } catch (SafeHttpClient.FetchException e) {
+                    errors.add(provider.providerId() + ":" + e.category());
+                    continue;
+                }
+                if (destination == null) {
+                    errors.add(provider.providerId() + ":UNVERIFIED_EMPLOYER_DESTINATION");
+                    continue;
+                }
+                ScraperProvider.ExtractedJob job = extracted.withApplicationUrl(destination);
                 JobDiscoveryService.IngestResult result = ingestion.ingestJob(toCommand(sourceId, job));
                 ingested.add(result);
                 dedup.recordObservation(result.jobId(), provider, job, job.confidence());

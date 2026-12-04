@@ -367,7 +367,26 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
         List<String> notes = new ArrayList<>();
         Set<UUID> ingestedJobIds = new LinkedHashSet<>();
 
-        for (SourceCandidate source : matchingSources) {
+        Map<String, Integer> weights = plan.sourceWeights();
+        java.util.function.ToIntFunction<SourceCandidate> weightOf = source -> weights.getOrDefault(
+                source.displayName().toUpperCase(Locale.ROOT), weights.getOrDefault(source.kind().toUpperCase(Locale.ROOT), 1));
+        // Seed rounding with the unique execution token. Tiny budgets still give every board
+        // its weighted chance, and the allocation for an execution can be replayed.
+        var random = new SplittableRandom(ownerToken.getMostSignificantBits() ^ ownerToken.getLeastSignificantBits());
+        matchingSources.sort(Comparator.comparingInt(weightOf).reversed());
+        var pending = new ArrayDeque<>(matchingSources);
+        var refill = new ArrayList<SourceCandidate>();
+        var queried = new HashSet<UUID>();
+        var successful = new HashSet<UUID>();
+        long remainingWeight = matchingSources.stream().mapToLong(weightOf::applyAsInt).sum();
+        while (!pending.isEmpty() || !refill.isEmpty()) {
+            if (pending.isEmpty()) {
+                pending.addAll(refill);
+                remainingWeight = refill.stream().mapToLong(weightOf::applyAsInt).sum();
+                refill.clear();
+            }
+            SourceCandidate source = pending.removeFirst();
+            int weight = weightOf.applyAsInt(source);
             if (ownershipLost.get()) {
                 notes.add("Aborted provider queries: lease ownership lost or expired");
                 break;
@@ -379,7 +398,14 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
                 break;
             }
 
-            sourcesQueried++;
+            int sourceBudget = weightedShare(remainingBudget, weight, remainingWeight, random);
+            remainingWeight -= weight;
+            if (sourceBudget == 0) {
+                refill.add(source);
+                continue;
+            }
+            int before = totalIngested;
+            if (queried.add(source.id())) sourcesQueried++;
 
             // Provider Query Routing: Build query params for query-capable providers (Adzuna)
             Map<String, String> queryParams = new LinkedHashMap<>();
@@ -397,28 +423,26 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
             try {
                 BoardDiscoveryService.SourceRunReport report = boardDiscoveryService.run(
                         source.id(), BoardDiscoveryService.Mode.SCHEDULED, queryParams, plan.id(), ownerToken,
-                        remainingBudget, perSourceTimeoutMs);
+                        sourceBudget, perSourceTimeoutMs);
 
                 if (ownershipLost.get()) {
                     notes.add("Discarded provider results for source " + source.displayName() + ": lease lost in-flight");
                     break;
                 }
 
-                if (report != null && report.ok()) {
-                    sourcesSucceeded++;
-                    if (report.ingested() != null) {
-                        for (JobDiscoveryService.IngestResult res : report.ingested()) {
-                            boolean isResult = "INSERTED".equals(res.action()) || "UPDATED".equals(res.action());
-                            if (isResult) {
-                                if (totalIngested < plan.maxResultsPerRun()) {
-                                    totalIngested++;
-                                    if (res.jobId() != null) {
-                                        ingestedJobIds.add(res.jobId());
-                                    }
-                                }
-                            }
+                // A degraded run can already have committed rows before its provider failed.
+                if (report != null && report.ingested() != null) {
+                    for (JobDiscoveryService.IngestResult result : report.ingested()) {
+                        if (("INSERTED".equals(result.action()) || "UPDATED".equals(result.action()))
+                                && totalIngested < plan.maxResultsPerRun()) {
+                            totalIngested++;
+                            if (result.jobId() != null) ingestedJobIds.add(result.jobId());
                         }
                     }
+                }
+                if (report != null && report.ok()) {
+                    if (successful.add(source.id())) sourcesSucceeded++;
+                    if (totalIngested - before >= sourceBudget) refill.add(source);
                 } else if (report != null) {
                     sourcesFailed++;
                     String err = String.format("Source %s (%s) reported failure: %s - %s",
@@ -439,6 +463,11 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
                 errors.add(err);
                 notes.add("Execution lease lost during provider ingestion for source " + source.displayName());
                 break;
+            } catch (BoardDiscoveryService.RunRefused refused) {
+                // Not run at all (its platform is unavailable or it was disabled meanwhile): not a provider failure.
+                // Its share of the budget stays in the pool for the sources after it.
+                if (!successful.contains(source.id()) && queried.remove(source.id())) sourcesQueried--;
+                notes.add("Skipped source " + source.displayName() + " (" + source.kind() + "): " + refused.getMessage());
             } catch (Exception e) {
                 sourcesFailed++;
                 String err = String.format("Source %s (%s) threw exception: %s",
@@ -535,12 +564,17 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
 
     private record SourceCandidate(UUID id, String kind, String displayName, String orgIdentifier) {}
 
+    static int weightedShare(int budget, int weight, long totalWeight, SplittableRandom random) {
+        long product = (long) budget * weight;
+        return (int) (product / totalWeight + (random.nextLong(totalWeight) < product % totalWeight ? 1 : 0));
+    }
+
     private List<SourceCandidate> resolveMatchingSources(List<String> targetSources) {
         List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
                 SELECT id, kind, display_name, org_identifier
                 FROM job_sources
                 WHERE enabled = true AND policy <> 'DISABLED'
-                ORDER BY display_name ASC
+                ORDER BY display_name ASC, id ASC
                 """);
 
         List<SourceCandidate> result = new ArrayList<>();
@@ -574,6 +608,7 @@ public class SearchPlanExecutionCoordinator implements DisposableBean {
         support.put("targetSources", "Adzuna: targeted query sent natively. ATS (Greenhouse, Lever, Ashby, Workday, Rippling): company board harvest with candidate query filtering applied downstream during matching.");
         support.put("keywords", "Adzuna: sent natively via 'what' search parameter. ATS: evaluated downstream during skills overlap & title matching.");
         support.put("locations", "Adzuna: sent natively via 'where' search parameter. ATS: enforced downstream via Stage 1 Hard Eligibility Gate.");
+        support.put("sourceWeights", "Positive relative weights per configured board; a display name overrides its platform. Unused budget passes to remaining boards.");
         support.put("maxResults", "Natively bounded by execution coordinator ingestion ceiling.");
         support.put("titles", "Expanded to synonyms; filtered downstream via MultiStageReranker Stage 1 & Stage 4.");
         support.put("skills", "Canonicalised; scored via SemanticSkillMatcher in MultiStageReranker Stage 2.");

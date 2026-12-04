@@ -46,6 +46,7 @@ interface PlanFormData {
   name: string;
   targetTitles: string;
   targetSources: string[];
+  sourceWeights: Record<string, number>;
   searchFrequency: 'HOURLY' | 'DAILY' | 'WEEKLY' | 'MANUAL';
   maxResultsPerRun: number;
   active: boolean;
@@ -60,6 +61,7 @@ const DEFAULT_FORM: PlanFormData = {
   name: '',
   targetTitles: '',
   targetSources: ['ADZUNA', 'ARBEITNOW', 'GREENHOUSE', 'LEVER', 'ASHBY'],
+  sourceWeights: {},
   searchFrequency: 'DAILY',
   maxResultsPerRun: 50,
   active: true,
@@ -159,6 +161,9 @@ export const SearchPlansPage: React.FC = () => {
       name: plan.name,
       targetTitles: joinList(titles),
       targetSources: sources.length > 0 ? sources : [...SUPPORTED_SOURCES],
+      sourceWeights: Object.fromEntries(Object.entries(facets.sourceWeights || {}).map(
+        ([key, weight]) => [key.toUpperCase(), Number(weight)]
+      )),
       searchFrequency: (plan.searchFrequency || plan.search_frequency || 'DAILY') as any,
       maxResultsPerRun: plan.maxResultsPerRun || plan.max_results_per_run || 50,
       active: plan.active !== false,
@@ -275,6 +280,7 @@ export const SearchPlansPage: React.FC = () => {
       maxResultsPerRun: Number(formData.maxResultsPerRun),
       active: formData.active,
       queryFacets: {
+        sourceWeights: formData.sourceWeights,
         keywords: splitCommaList(formData.primaryKeywords),
         excludeKeywords: splitCommaList(formData.excludeKeywords),
         exclude: splitCommaList(formData.excludeKeywords),
@@ -702,6 +708,27 @@ export const SearchPlansPage: React.FC = () => {
                   </button>
                 </div>
               </div>
+
+              {formData.targetSources.length > 0 && (
+                <fieldset>
+                  <legend className="text-sm font-medium">Source weights</legend>
+                  <p className="mt-1 text-xs text-ink-muted">A board with weight 2 receives twice the result budget of a board with weight 1.</p>
+                  <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                    {formData.targetSources.map((source) => (
+                      <label key={source} className="text-xs text-ink-muted">
+                        {source}
+                        <TextInput type="number" min={1} max={2147483647} step={1} required
+                          aria-label={`${source} weight`}
+                          value={formData.sourceWeights[source.toUpperCase()] ?? 1}
+                          onChange={(event) => setFormData({ ...formData, sourceWeights: {
+                            ...formData.sourceWeights, [source.toUpperCase()]: Number(event.target.value),
+                          } })}
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </fieldset>
+              )}
 
               {/* Frequency & Max Results */}
               <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">

@@ -132,6 +132,28 @@ public class JobRepository {
         return Base64.getEncoder().encodeToString((firstSeenAt + "|" + lastId).getBytes());
     }
 
+    /** Delivery may lag discovery. Check lifecycle and current employer evidence again before MATCH. */
+    public Optional<JobRecord> findForDiscoveryMatch(UUID id) {
+        return jdbcTemplate.query("select " + JOB_COLUMNS + """
+                 from jobs j where j.id = ? and j.deleted_at is null and j.status <> 'ARCHIVED'
+                   and j.last_seen_at >= now() - make_interval(days => ?)
+                   and j.application_url is not null
+                   and (not exists (select 1 from job_source_observations w
+                                    where w.job_id = j.id and w.source_type = 'WEB')
+                        or exists (select 1 from job_source_observations d where d.job_id = j.id
+                                   and d.source_type = 'JOB_SOURCE' and d.source_status = 'SEEN'
+                                   and d.application_url = j.application_url
+                                   and d.last_detail_at >= now() - make_interval(days => ?)))
+                   and (not exists (select 1 from job_sources s where s.id = j.source_id
+                                    and s.kind in ('TSENTA','ADZUNA','ARBEITNOW','FREEHIRE'))
+                        or exists (select 1 from job_source_observations o where o.job_id = j.id
+                                   and o.source_status = 'SEEN' and o.application_url = j.application_url
+                                   and o.last_seen_at >= now() - make_interval(days => ?)))
+                """, ROW_MAPPER, id, STALE_AFTER_DAYS, STALE_AFTER_DAYS, STALE_AFTER_DAYS).stream()
+                .filter(job -> !com.personal.jobagent.discovery.platform.JobIdentity.isThirdPartyJobSite(job.applicationUrl()))
+                .findFirst();
+    }
+
     public Optional<JobRecord> findById(UUID id) {
         return jdbcTemplate.query("select " + JOB_COLUMNS + " from jobs where id = ?", ROW_MAPPER, id)
                 .stream().findFirst();

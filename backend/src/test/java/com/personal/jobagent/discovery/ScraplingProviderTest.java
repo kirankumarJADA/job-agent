@@ -185,11 +185,19 @@ class ScraplingProviderTest {
                 new ExtractionComparisonService(), telemetry, 0.20, 0.60,
                 "firecrawl,apify,browserless,scraperapi,scrapingbee");
 
-        var run = orchestrator.discover(sourceId, "CAREERS", "https://boards.example.org/acme/jobs/42");
+        // The sidecar identifies a candidate. Independently confirm the final public vacancy.
+        var http = new com.personal.jobagent.discovery.platform.FixtureHttp()
+                .on("GET", "boards.example.org/acme/jobs/42", com.personal.jobagent.discovery.platform.FixtureHttp.redirect(
+                        "https://boards.greenhouse.io/acme/jobs/42"))
+                .on("GET", "boards.greenhouse.io/acme/jobs/42", com.personal.jobagent.discovery.platform.FixtureHttp.html(JOB_HTML));
+        var run = orchestrator.discover(sourceId, "CAREERS", "https://boards.example.org/acme/jobs/42", http.client());
 
         assertThat(run.errors()).isEmpty();
         assertThat(run.ingested()).hasSize(1);
-        verify(ingestion).ingestJob(any());
+        // The verified employer vacancy is where to apply; the page the importer was given stays as provenance.
+        verify(ingestion).ingestJob(org.mockito.ArgumentMatchers.argThat(cmd ->
+                "https://boards.greenhouse.io/acme/jobs/42".equals(cmd.applicationUrl())
+                        && "https://boards.example.org/acme/jobs/42".equals(cmd.canonicalUrl())));
         verify(dedup).recordObservation(any(UUID.class), any(ScraperProvider.class),
                 any(ScraperProvider.ExtractedJob.class), anyDouble());
     }

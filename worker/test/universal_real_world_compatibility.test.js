@@ -196,6 +196,55 @@ test('Pattern 2 (spa-conditional): hash-router SPA reveals Apply Now, expands co
     const diag = fixture.diagnostics();
     assert.equal(diag.acceptedSubmissions, 1);
     const sub = diag.submissions[0];
+    assert.equal(sub.fields.staleInteractions, '0', 'no field may be filled on a step whose route has already moved on');
+    assert.equal(sub.fields.fullName, 'Ada Lovelace');
+    assert.equal(sub.fields.email, 'ada.lovelace@example.com');
+    assert.equal(sub.fields.location, 'London, UK');
+    assert.equal(sub.fields.sponsorship, 'Yes');
+    assert.equal(sub.fields.visaStatus, 'Global Talent Visa');
+    assert.equal(sub.fields.startDate, '2027-01-15');
+    assert.equal(sub.fields.portfolio, 'https://adalovelace.dev');
+    assert.equal(sub.files[0]?.sha256, artifacts.cvSha);
+  } finally {
+    await fixture.close();
+    fs.rmSync(artifacts.dir, { recursive: true, force: true });
+  }
+});
+
+// The races behind a flaky CI run of Pattern 2: a hash router changes the address as soon as Continue or Submit
+// is clicked and renders the next view on a later task, and its form mounts some time after "Apply Now". All of
+// them are slowed here, well past the worker's old fixed pauses, so the timing is certain on any machine. The
+// worker must wait for the view actually on screen; filling a step being replaced ended in a 30 s fill timeout,
+// and reading the page before its confirmation rendered ended in an unconfirmed submit.
+test('Pattern 2 (spa-conditional), slow routes: a late form mount and a route rendered after its address changes are waited for, never filled stale', async () => {
+  const artifacts = tempArtifactDir();
+  const fixture = await startDistinctEmployerPattern('spa-conditional', { revealDelayMs: 400, routeRenderDelayMs: 1000 });
+  const fenceCalls = [];
+  const worker = makeWorker(artifacts, fenceCalls);
+
+  try {
+    const plan = makePlan({
+      planId: 'pat2-spa-slow',
+      targetUrl: fixture.targetUrl,
+      artifacts,
+      pass: 2, // prepare and submit in one run
+      confirmedAnswers: [
+        { questionText: 'Will you require visa sponsorship?*', answerText: 'Yes', humanConfirmed: true },
+        { questionText: 'Current immigration or visa status?*', answerText: 'Global Talent Visa', humanConfirmed: true },
+        { questionText: 'Earliest available start date*', answerText: '2027-01-15', humanConfirmed: true },
+      ],
+    });
+    const result = await worker.execute(plan, { approve: true });
+    const outcome = computePlanOutcome(plan, result);
+    assert.equal(outcome.outcome, 'SUBMITTED', `Unexpected outcome: ${JSON.stringify(outcome)}`);
+    assert.equal(fenceCalls.length, 1);
+
+    // Every field on both re-rendered steps was found again and filled, and none on a step being replaced
+    // (the only way a fill can wait out its 30 s timeout here).
+    const diag = fixture.diagnostics();
+    assert.equal(diag.acceptedSubmissions, 1);
+    const sub = diag.submissions[0];
+    assert.equal(sub.fields.staleInteractions, '0', 'no field may be filled on a step whose route has already moved on');
     assert.equal(sub.fields.fullName, 'Ada Lovelace');
     assert.equal(sub.fields.email, 'ada.lovelace@example.com');
     assert.equal(sub.fields.location, 'London, UK');

@@ -1,0 +1,215 @@
+{
+  "itemID": "9206081625003_178",
+  "postingInstructions": [],
+  "links": [],
+  "clientRequisitionID": "3345",
+  "customFieldGroup": {
+    "codeFields": [
+      {
+        "codeValue": "AN",
+        "nameCode": {
+          "codeValue": "SalaryType"
+        },
+        "shortName": "Annually"
+      },
+      {
+        "codeValue": "RANGE",
+        "nameCode": {
+          "codeValue": "SalaryRangeType"
+        },
+        "shortName": "RANGE"
+      }
+    ],
+    "dateFields": [
+      {
+        "dateValue": "2026-12-03T16:47Z",
+        "nameCode": {
+          "codeValue": "PostingDate"
+        }
+      },
+      {
+        "dateValue": "2026-12-03T12:21Z",
+        "nameCode": {
+          "codeValue": "CurrentServerDateTime"
+        }
+      }
+    ],
+    "indicatorFields": [
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "PriortyStatusFlag"
+        }
+      },
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "InternalPostingFlag"
+        }
+      },
+      {
+        "indicatorValue": true,
+        "nameCode": {
+          "codeValue": "MinValue"
+        }
+      },
+      {
+        "indicatorValue": true,
+        "nameCode": {
+          "codeValue": "IsVsidApplicable"
+        }
+      },
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "IsSassDlReqForExtPostFlag"
+        }
+      },
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "IsSassDlReqForIntPostFlag"
+        }
+      },
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "IsMonetaryFlag"
+        }
+      },
+      {
+        "indicatorValue": false,
+        "nameCode": {
+          "codeValue": "IsNonMonetaryFlag"
+        }
+      }
+    ],
+    "numberFields": [
+      {
+        "categoryCode": {
+          "codeValue": "ApplicantCount"
+        },
+        "numberValue": 0.0
+      },
+      {
+        "categoryCode": {
+          "codeValue": "AwardAmount"
+        }
+      }
+    ],
+    "stringFields": [
+      {
+        "nameCode": {
+          "codeValue": "ExternalJobID"
+        },
+        "stringValue": "958200"
+      },
+      {
+        "nameCode": {
+          "codeValue": "CareerCenterRefId"
+        }
+      },
+      {
+        "nameCode": {
+          "codeValue": "GuidelineOid"
+        }
+      },
+      {
+        "nameCode": {
+          "codeValue": "CurrencySymbolOrCode"
+        }
+      },
+      {
+        "nameCode": {
+          "codeValue": "SassStatus"
+        },
+        "stringValue": "null"
+      },
+      {
+        "nameCode": {
+          "codeValue": "JobClass"
+        },
+        "stringValue": "Professional"
+      },
+      {
+        "nameCode": {
+          "codeValue": "SalaryRange"
+        },
+        "stringValue": "54885.00 to 66126.00 (USD) Annually"
+      }
+    ]
+  },
+  "organizationalUnits": [],
+  "payGradeRange": {
+    "minimumRate": {
+      "amountValue": 54885.0,
+      "currencyCode": "USD"
+    },
+    "maximumRate": {
+      "amountValue": 66126.0,
+      "currencyCode": "USD"
+    }
+  },
+  "postDate": "2026-12-04T03:17:00",
+  "requisitionDescription": "<div><div><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;' data-pasted=\"true\">Want to make an impact? I Am Boundless is hiring a Care Coordinator Supervisor! Boundless is a non-profit organization specializing in assisting individuals with I/DD and has been serving Ohio for over 40 years. At I Am Boundless, we&rsquo;re on a mission to build a world that realizes the boundless potential of <em>all</em> people. Join our team, which shares a common passion and purpose in empowering our community.</p><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><strong>Benefits &ndash; Why Join Boundless?</strong></p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Financial &amp; Retirement</span></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">401(k) Retirement Plan&nbsp;</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Annual Increases</span></li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Paid Time Off</span></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">80 Hours of Paid Time Off</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">8 Paid Holidays</span></li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Health &amp; Wellness</span></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Medical Insurance</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Flexible Benefit Options Including Dental, Vision and Wellness Support</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Flexible Spending Account (FSA)</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Dependent Care Account (DCA)</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Life Insurance &amp; Supplemental Life Insurance</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Disability Insurance</span></li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Professional Support</span></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Tuition Discount Opportunities with Schools like Capella University &amp; Franklin University</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">A Qualified Employer for the Federal Public Service Loan Forgiveness (PSLF)</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Paid Training &amp; Development Opportunities</span></li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Perks &amp; Discounts</span></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Employee Assistance Program (EAP) - Counseling, Therapy, Finance, Legal</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Discount Programs (Ex: Pet Insurance, Movie Tickets, Theme Parks, Costco Membership, etc.)</span></li><li style=\"margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:Aptos;\"><span style=\"font-family:Aptos;\">Wellbeing Resources (Up to $50 off Health Insurance Premium Monthly)</span></li></ul></div><p style='margin-top:0in;margin-right:0in;margin-bottom:0in;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><strong><span style=\"font-family:Aptos;\">What You&rsquo;ll Do:</span></strong></p><p style='margin-top:0in;margin-right:0in;margin-bottom:0in;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">As a Care Coordinator Supervisor, you&rsquo;ll play a meaningful role in supervision of needs assessment, service, resource linkage, and care coordination to support youth and families/ caregivers in the OhioRISE plan in achieving their health and outcomes goals. Care Coordinator Supervisors are primarily community-based and may be able to perform some tasks from home. Care Coordinator Supervisors will work with individuals, parents/guardians, Boundless staff, community members, and other service and support providers via face-to-face engagement, telephone, video conferencing, and electronic communication. Day-to-day activities are varied based on the needs of their care coordination team members and individuals and families/ caregivers on the team&rsquo;s caseload. Care Coordination Supervisors are responsible for ensuring their team members are trained and following all required standards, guidelines, policies, and regulations. Care Coordination Supervisors are responsible for ensuring their team members meet all expected timelines and outcomes, including completing assessments, outreach, documentation, and reporting. .</span></p><p style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:0in;margin-right:0in;margin-bottom:0in;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><strong>Minimum Qualifications:</strong></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Bachelor&rsquo;s degree in psychology, social work, or related field.</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Three years of experience in children&rsquo;s behavioral health, child welfare, developmental disabilities, juvenile justice, or a related public sector human services or behavioral healthcare field, providing community-based services to children and youth and their families or caregivers.\u202f</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Experience in one or more of the following areas of expertise:</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Family systems</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Community systems and resources</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Case management</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Child and family counseling or therapy</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Child protection</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Child development</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Training in cultural competency or the ability to complete such within 90 days of hire.</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>One year of supervisory or management experience.</li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><strong>Preferred Qualifications:</strong></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Current Ohio mental health professional license including LSW, LPC, LMFT, LISW, LPCC, LIMFT, PSY, LIMFT-S, LISW-S, or LPCC-S.</li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><strong>Licensure/Certification:&nbsp;</strong></p><div style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><ul style=\"margin-bottom:0in;list-style-type: disc;\"><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Valid Ohio Driver&rsquo;s License with Ohio Bureau of Motor Vehicles - No more than 5 points on driving record.</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Valid car insurance.</li><li style='margin-top:0in;margin-right:0in;margin-bottom:8.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>Current High-Fidelity Wrap-Around and CANS Assessor training or the ability to complete such within 90 days of hire.</li></ul></div><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><br></p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'><span style=\"font-family:Aptos;\">Ready to make a difference? Apply today and join a company where you can realize your Boundless potential!&nbsp;</span></p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>All candidates selected to undergo the pre-employment process will be required to complete a background check, drug screen, and health screen, as applicable for the role.</p><p style='margin-top:12.0pt;margin-right:0in;margin-bottom:12.0pt;margin-left:0in;line-height:115%;font-size:16px;font-family:\"Aptos\",sans-serif;'>We are an equal employment opportunity employer. All qualified applicants will receive consideration for employment without regard to race, color, religion, gender, national origin, disability status, protected veteran status or any other characteristic protected by law</p><p><br></p></div></div>\n",
+  "requisitionLocations": [
+    {
+      "address": {
+        "cityName": "Newark",
+        "countrySubdivisionLevel1": {
+          "codeValue": "OH"
+        },
+        "postalCode": "43058"
+      },
+      "aliasNames": [],
+      "nameCode": {
+        "shortName": " Newark, OH, US"
+      }
+    },
+    {
+      "address": {
+        "cityName": "Delaware",
+        "countrySubdivisionLevel1": {
+          "codeValue": "OH"
+        },
+        "postalCode": "43015"
+      },
+      "aliasNames": [],
+      "nameCode": {
+        "shortName": " Delaware, OH, US"
+      }
+    },
+    {
+      "address": {
+        "cityName": "Mount Gilead",
+        "countrySubdivisionLevel1": {
+          "codeValue": "OH"
+        },
+        "postalCode": "43338"
+      },
+      "aliasNames": [],
+      "nameCode": {
+        "shortName": " Mount Gilead, OH, US"
+      }
+    },
+    {
+      "address": {
+        "cityName": "Mount Vernon",
+        "countrySubdivisionLevel1": {
+          "codeValue": "OH"
+        },
+        "postalCode": "43050"
+      },
+      "aliasNames": [],
+      "nameCode": {
+        "shortName": " Mount Vernon, OH, US"
+      }
+    }
+  ],
+  "requisitionTitle": "Supervisor, Care Coordinator",
+  "screeningRequirements": [],
+  "sponsoredVisaTypeCodes": [],
+  "workLevelCode": {
+    "shortName": "Full-time Regular"
+  }
+}

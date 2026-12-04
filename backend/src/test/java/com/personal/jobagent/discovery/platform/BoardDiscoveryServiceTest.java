@@ -9,6 +9,9 @@ import org.mockito.ArgumentCaptor;
 import org.springframework.jdbc.core.JdbcTemplate;
 
 import java.net.URI;
+import java.time.Duration;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -288,7 +291,8 @@ class BoardDiscoveryServiceTest {
 
     @Test
     void anAggregatorPostingWithoutAnEmployerUrlIsSkippedNotStoredWithAnAggregatorUrl() {
-        BoardAdapter tsenta = registry.adapter(PlatformKind.TSENTA).orElseThrow();
+        // Tsenta is no longer registered (its listing answers 410 Gone); the adapter's ingestion rules still hold.
+        BoardAdapter tsenta = new com.personal.jobagent.discovery.platform.adapters.TsentaJobSource(40);
         http.on("GET", "robots.txt", ok("text/plain", fixture("tsenta-robots.txt")))
                 .on("GET", "page=1", html(fixture("tsenta-list-page2.html")))
                 .on("GET", "page=2", html("<html><body><script>self.__next_f.push([1,\"x\"])</script></body></html>"))
@@ -316,7 +320,9 @@ class BoardDiscoveryServiceTest {
         BoardAdapter freeHire = registry.adapter(PlatformKind.FREEHIRE).orElseThrow();
         http.sequence("GET", "api/v1/agent/jobs/search",
                 json(fixture("freehire-search-page1.json")),
-                json(fixture("freehire-search-empty.json")));
+                json(fixture("freehire-search-empty.json")))
+                .on("GET", "sanasofteg.zohorecruit.com", html("<title>Sana Soft</title><h1>System Engineer</h1>"))
+                .on("GET", "rvs-it.zohorecruit.com", html("<title>RVS iGlobal</title><h1>System Engineer - L2 - Data and Integration</h1>"));
 
         var report = service.run(SOURCE, freeHire, "software_engineering", null, BoardDiscoveryService.Mode.MANUAL);
 
@@ -332,46 +338,115 @@ class BoardDiscoveryServiceTest {
         assertThat(first.applicationUrl())
                 .isEqualTo("https://sanasofteg.zohorecruit.com/jobs/Careers/681293000002210024?utm_source=freehire.me");
         assertThat(first.canonicalUrl()).isEqualTo(first.applicationUrl());
+        assertThat(report.counts().get("samples_checked")).isEqualTo(1);
+        assertThat(report.counts().get("verification_outcome")).isEqualTo("VERIFIED");
     }
 
-    /**
-     * Proves Arbeitnow is genuinely wired into the real discovery pipeline —
-     * not a disconnected adapter nothing ever calls — using the REAL
-     * {@link com.personal.jobagent.discovery.platform.adapters.ArbeitnowAdapter}
-     * (resolved from the real {@link PlatformRegistry}) against REAL captured
-     * responses, all the way to a captured
-     * {@link JobDiscoveryService.IngestJobCommand}.
-     *
-     * <p>This is also the regression guard for a real bug this integration
-     * surfaced and fixed: {@code ingest()} skips ANY aggregator-kind posting
-     * whose {@code applicationUrl} is null (see the line above checking
-     * {@code kind.isAggregator()}) — Arbeitnow's own hosted page must
-     * therefore actually be set as {@code applicationUrl}, or every single
-     * one of its postings would be silently dropped here, every run,
-     * forever (ArbeitnowAdapter's own javadoc explains why that URL is a
-     * genuine application destination, not a placeholder).
-     */
     @Test
-    void arbeitnowResultsReachRealIngestionWithItsOwnGenuineApplicationUrlSet() {
+    void freeHireAdaptiveVerificationSamplesSecondPageOnlyWhenFirstSampleHasZeroVerifiedDestinations() {
+        BoardAdapter freeHire = new com.personal.jobagent.discovery.platform.adapters.FreeHireAdapter(2);
+        String page1Referrals = """
+                {"data":[
+                  {"public_slug":"ref-1","title":"Java Dev","company":"Acme","apply_url":"https://freehire.me/api/v1/go/ref-1","description":"Desc"},
+                  {"public_slug":"ref-2","title":"Go Dev","company":"Beta","url":"https://careers.beta.example/jobs/2","description":"Desc"}
+                ]}
+                """;
+        http.sequence("GET", "api/v1/agent/jobs/search",
+                json(page1Referrals),
+                json(fixture("freehire-search-page1.json")),
+                json(fixture("freehire-search-page1.json")))
+                .on("GET", "freehire.me/api/v1/go/ref-1", redirect("https://uk.whatjobs.com/job/99"))
+                .on("GET", "careers.beta.example/jobs/2", html("<html><body><h1>Go Dev</h1></body></html>"))
+                .on("GET", "sanasofteg.zohorecruit.com", html("<title>Sana Soft</title><h1>System Engineer</h1>"))
+                .on("GET", "rvs-it.zohorecruit.com", html("<title>RVS iGlobal</title><h1>System Engineer - L2 - Data and Integration</h1>"));
+
+        var report = service.run(SOURCE, freeHire, "software_engineering", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.ok()).isTrue();
+        assertThat(report.counts()).containsEntry("samples_checked", 2)
+                .containsEntry("pages", 2)
+                .containsEntry("sample_size", 4)
+                .containsEntry("verified_count", 2)
+                .containsEntry("destination_job_board", 1)
+                .containsEntry("destination_unverified", 1)
+                .containsEntry("verification_outcome", "VERIFIED")
+                .containsEntry("source_health", "HEALTHY");
+        verify(ingestion, times(2)).ingestJob(any());
+    }
+
+    @Test
+    void freeHireReportsNoVerifiableListingsWhenBothBoundedSamplesYieldZeroVerifiedDestinations() {
+        BoardAdapter freeHire = new com.personal.jobagent.discovery.platform.adapters.FreeHireAdapter(2);
+        String pageReferrals1 = """
+                {"data":[
+                  {"public_slug":"ref-1","title":"Java Dev","company":"Acme","apply_url":"https://freehire.me/api/v1/go/ref-1","description":"Desc"},
+                  {"public_slug":"ref-2","title":"Go Dev","company":"Beta","url":"https://careers.beta.example/jobs/2","description":"Desc"}
+                ]}
+                """;
+        String pageReferrals2 = """
+                {"data":[
+                  {"public_slug":"ref-3","title":"Rust Dev","company":"Gamma","apply_url":"https://freehire.me/api/v1/go/ref-3","description":"Desc"},
+                  {"public_slug":"ref-4","title":"Python Dev","company":"Delta","url":"https://careers.delta.example/jobs/4","description":"Desc"}
+                ]}
+                """;
+        String page3ShouldNeverBeFetched = """
+                {"data":[
+                  {"public_slug":"ref-5","title":"Staff Dev","company":"Epsilon","url":"https://sanasofteg.zohorecruit.com/jobs/Careers/9","description":"Desc"}
+                ]}
+                """;
+        http.sequence("GET", "api/v1/agent/jobs/search",
+                json(pageReferrals1),
+                json(pageReferrals2),
+                json(page3ShouldNeverBeFetched))
+                .on("GET", "freehire.me/api/v1/go/ref-1", redirect("https://uk.whatjobs.com/job/1"))
+                .on("GET", "careers.beta.example/jobs/2", html("<html><body><h1>Go Dev</h1></body></html>"))
+                .on("GET", "freehire.me/api/v1/go/ref-3", redirect("https://www.linkedin.com/jobs/view/3"))
+                .on("GET", "careers.delta.example/jobs/4", status(503));
+
+        var report = service.run(SOURCE, freeHire, "backend", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.ok()).isTrue();
+        assertThat(report.complete()).isFalse();
+        assertThat(report.counts()).containsEntry("samples_checked", 2)
+                .containsEntry("pages", 2)
+                .containsEntry("sample_size", 4)
+                .containsEntry("verified_count", 0)
+                .containsEntry("destination_job_board", 2)
+                .containsEntry("destination_unverified", 1)
+                .containsEntry("destination_unreachable", 1)
+                .containsEntry("verification_outcome", "NO_VERIFIABLE_LISTINGS")
+                .containsEntry("source_health", "NO_VERIFIABLE_LISTINGS");
+        assertThat(report.counts().get("checked_at")).isNotNull();
+        assertThat(report.counts().get("rejection_reasons")).isEqualTo(Map.of(
+                "third_party_job_site", 2,
+                "unverified", 1,
+                "unreachable", 1,
+                "closed", 0));
+        verify(ingestion, never()).ingestJob(any());
+        verify(db).update(contains("health_status = 'DEGRADED'"), anyString(), contains("NO_VERIFIABLE_LISTINGS"), eq(SOURCE));
+    }
+
+    @Test
+    void arbeitnowOnlyHandsOffVerifiedEmployerDestinationsAndResumesAtTheDetailBudget() {
+        service.setRateLimiterSleeper(ms -> { }); // Arbeitnow checks are paced; this test need not wait for it
         BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
         http.sequence("GET", "api/job-board-api",
                 json(fixture("arbeitnow-page1.json")),
-                json(fixture("arbeitnow-empty.json")));
+                json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding", html("<a data-apply-button href='https://boards.greenhouse.io/doctolib/jobs/123'>Apply</a>"))
+                .on("GET", "boards.greenhouse.io/doctolib/jobs/123", html("<title>Doctolib</title><h1>Technical Onboarding Specialist - Praxissoftware (x/f/m)</h1>"))
+                .on("GET", "/jobs/companies/", html("<p>More listings</p>"));
 
         var report = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL);
 
         assertThat(report.counts().get("listed")).isEqualTo(3);
         assertThat(report.complete()).isFalse(); // never exhaustive, by design
-        assertThat(report.counts().getOrDefault("skipped_no_employer_url", 0)).isEqualTo(0); // the bug this guards against
-        ArgumentCaptor<JobDiscoveryService.IngestJobCommand> captor =
-                ArgumentCaptor.forClass(JobDiscoveryService.IngestJobCommand.class);
-        verify(ingestion, times(3)).ingestJob(captor.capture());
-        JobDiscoveryService.IngestJobCommand first = captor.getAllValues().get(0);
-        assertThat(first.title()).isEqualTo("Technical Onboarding Specialist - Praxissoftware (x/f/m)");
-        assertThat(first.companyNameRaw()).isEqualTo("Doctolib");
-        assertThat(first.applicationUrl()).isEqualTo(
-                "https://www.arbeitnow.com/jobs/companies/doctolib/technical-onboarding-specialist-praxissoftware-berlin-berlin-335262");
-        assertThat(first.canonicalUrl()).isEqualTo(first.applicationUrl());
+        assertThat(report.counts()).containsEntry("resolved_employer_url", 1)
+                .containsEntry("skipped_no_employer_url", 1).containsEntry("scan_offset", 2);
+        var captor = ArgumentCaptor.forClass(JobDiscoveryService.IngestJobCommand.class);
+        verify(ingestion).ingestJob(captor.capture());
+        assertThat(captor.getValue().applicationUrl()).isEqualTo("https://boards.greenhouse.io/doctolib/jobs/123");
+        assertThat(captor.getValue().canonicalUrl()).startsWith("https://www.arbeitnow.com/jobs/companies/doctolib/");
     }
 
     @Test
@@ -383,6 +458,131 @@ class BoardDiscoveryServiceTest {
         assertThat(report.counts()).containsEntry("closed", 1);
         verify(ingestion, never()).ingestJob(any());
         verify(db).update(contains("source_status = 'CLOSED'"), eq(SOURCE), eq("gone"));
+    }
+
+    /**
+     * One employer refusing Robin's request (HTTP 403 on its own careers site) must not stop the run from
+     * verifying the next aggregator listing. Before the fix the refusal ended every remaining detail check.
+     */
+    @Test
+    void oneEmployerSiteRefusingTheCheckDoesNotStopTheNextListingsVerification() {
+        service.setRateLimiterSleeper(ms -> { }); // Arbeitnow checks are paced; this test need not wait for it
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                        json(fixture("arbeitnow-page1.json")),
+                        json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding",
+                        html("<a data-apply-button href='https://careers.doctolib.example/jobs/1'>Apply</a>"))
+                .on("GET", "careers.doctolib.example/jobs/1", status(403))
+                .on("GET", "trusted-shops-se-de/remote-cloud-engineer",
+                        html("<a data-apply-button href='https://boards.greenhouse.io/trustedshops/jobs/9'>Apply</a>"))
+                .on("GET", "boards.greenhouse.io/trustedshops/jobs/9",
+                        html("<title>Trusted Shops SE (DE)</title><h1>Cloud Engineer (f/m/d)</h1>"));
+
+        var report = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.counts()).containsEntry("destination_unreachable", 1)
+                .containsEntry("resolved_employer_url", 1).containsEntry("detail_failures", 0);
+        var captor = ArgumentCaptor.forClass(JobDiscoveryService.IngestJobCommand.class);
+        verify(ingestion).ingestJob(captor.capture());
+        assertThat(captor.getValue().applicationUrl()).isEqualTo("https://boards.greenhouse.io/trustedshops/jobs/9");
+        assertThat(captor.getValue().canonicalUrl()).contains("arbeitnow.com/jobs/companies/trusted-shops-se-de/");
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("agency-morgentau"));
+    }
+
+    private long requestsTo(String host) {
+        return http.requests.stream().filter(r -> host.equals(r.uri().getHost())).count();
+    }
+
+    /**
+     * Arbeitnow refuses the whole site with HTTP 429 once a client goes too fast (live 2026-12-01). A check its
+     * allowance cannot take before the run's deadline is deferred to the next run, never sent and never a timeout.
+     */
+    @Test
+    void aCheckTheSitesAllowanceCannotTakeBeforeTheDeadlineIsDeferredNotSent() {
+        service.setRateLimiterSleeper(ms -> { });
+        service.getRateLimiter().configureWindow("arbeitnow.com", 4, Duration.ofMinutes(1));
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                        json(fixture("arbeitnow-page1.json")),
+                        json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding",
+                        html("<a data-apply-button href='https://careers.doctolib.example/jobs/1'>Apply</a>"))
+                .on("GET", "careers.doctolib.example/jobs/1", status(403));
+
+        var report = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 30_000L);
+
+        assertThat(report.ok()).as(report.failureCategory() + " " + report.failureDetail()).isTrue();
+        assertThat(report.counts()).containsEntry("listed", 3).containsEntry("destination_unreachable", 1)
+                .containsEntry("deferred", 2).containsEntry("deferred_site_limit", 2)
+                .containsEntry("detail_failures", 0)
+                .as("the next run starts at the first listing left unchecked").containsEntry("scan_offset", 1);
+        assertThat(requestsTo("www.arbeitnow.com")).as("two listing pages and one job page").isEqualTo(3);
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("trusted-shops"));
+        verify(ingestion, never()).ingestJob(any());
+    }
+
+    /** The live failure, replayed: the run right after one that used Arbeitnow's allowance waits instead of being refused. */
+    @Test
+    void theRunAfterOneThatUsedTheSitesAllowanceWaitsForItInsteadOfBeingRefused() {
+        AtomicLong clock = new AtomicLong();
+        List<Integer> requestsSentWhenWaiting = new ArrayList<>();
+        List<Long> waits = new ArrayList<>();
+        service.configureDomainRateLimit("arbeitnow.com", 100.0, 100); // isolate the allowance from the check pace
+        service.getRateLimiter().configureWindow("arbeitnow.com", 2, Duration.ofMinutes(1), clock::get);
+        service.setRateLimiterSleeper(ms -> {
+            waits.add(ms);
+            requestsSentWhenWaiting.add(http.requests.size());
+            clock.addAndGet(TimeUnit.MILLISECONDS.toNanos(ms));
+        });
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api",
+                json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")),
+                json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")));
+
+        var first = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 65_000L);
+        var second = service.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 65_000L);
+
+        assertThat(first.ok()).isTrue();
+        assertThat(first.counts()).containsEntry("deferred_site_limit", 3)
+                .as("listings were found but none was checked: deferred, not an empty listing")
+                .containsEntry("verification_outcome", "DEFERRED").containsEntry("sample_size", 0);
+        assertThat(second.ok()).as(second.failureCategory() + " " + second.failureDetail()).isTrue();
+        assertThat(waits).singleElement().satisfies(ms -> assertThat(ms).isGreaterThanOrEqualTo(60_000L));
+        assertThat(requestsSentWhenWaiting).as("the second listing waited before its first request was sent")
+                .containsExactly(2);
+        assertThat(requestsTo("www.arbeitnow.com")).isEqualTo(4);
+    }
+
+    /**
+     * Each Arbeitnow check waits for its token (one every 2.5 s). When the next one could not finish before the
+     * run's deadline, the rest are deferred and the run still succeeds, so a search plan keeps what it found.
+     */
+    @Test
+    void arbeitnowChecksArePacedAndThoseThatCannotFinishInTimeAreDeferredNotTimedOut() {
+        List<Long> waits = new ArrayList<>();
+        BoardDiscoveryService paced = new BoardDiscoveryService(db, ingestion, registry, kind -> http.client(), 50, 5, 3, 10);
+        paced.setRateLimiterSleeper(waits::add);
+        BoardAdapter arbeitnow = registry.adapter(PlatformKind.ARBEITNOW).orElseThrow();
+        http.sequence("GET", "api/job-board-api", json(fixture("arbeitnow-page1.json")), json(fixture("arbeitnow-empty.json")))
+                .on("GET", "doctolib/technical-onboarding", html("<p>Apply on our partner site</p>"))
+                .on("GET", "trusted-shops-se-de/remote-cloud-engineer", html("<p>Apply on our partner site</p>"));
+
+        // 8 s run: a check may start only while it can finish 2 s (a quarter of the run) before the deadline.
+        var report = paced.run(SOURCE, arbeitnow, "jobs", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, null, 8_000L);
+
+        assertThat(report.ok()).as(report.failureCategory() + " " + report.failureDetail()).isTrue();
+        assertThat(waits).hasSize(2);
+        assertThat(waits.get(0)).as("first check waits for its token").isBetween(2_000L, 2_500L);
+        assertThat(waits.get(1)).as("second check waits one more interval").isBetween(4_500L, 5_000L);
+        assertThat(report.counts()).containsEntry("skipped_no_employer_url", 2).containsEntry("deferred", 1)
+                .containsEntry("deferred_site_limit", 1).containsEntry("detail_failures", 0)
+                .containsEntry("scan_offset", 2);
+        assertThat(http.requests).noneMatch(r -> r.uri().toString().contains("agency-morgentau"));
     }
 
     @Test
@@ -1412,6 +1612,10 @@ class BoardDiscoveryServiceTest {
     void tokenBucketEnforcesDelaysWhenBurstCapacityExhausted() {
         List<Long> sleeps = new ArrayList<>();
         service.setRateLimiterSleeper(sleeps::add);
+        // The recording sleeper does not pass time, so time stands still for the bucket too: each wait is exactly
+        // the deficit, independent of how long the JVM takes between requests under load.
+        long frozen = System.nanoTime();
+        service.setRateLimiterClock(() -> frozen);
         // 5 req/sec = 200ms spacing, burst capacity = 1
         service.configureDomainRateLimit(PlatformKind.GEM, 5.0, 1);
 

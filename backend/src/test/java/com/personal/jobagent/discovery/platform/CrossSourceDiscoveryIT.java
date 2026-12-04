@@ -62,22 +62,25 @@ class CrossSourceDiscoveryIT {
     @Autowired private JdbcTemplate jdbc;
     @Autowired private JobDiscoveryService ingestion;
     @Autowired private BoardDiscoveryService boards;
+    @Autowired private com.personal.jobagent.jobs.JobRepository handoff;
     @Autowired private MockMvc mockMvc;
 
     private UUID ats;
     private UUID ats2;
     private UUID aggregator;
-    private MockHttpSession session;
 
     @BeforeEach
-    void setUp() throws Exception {
+    void setUp() {
         ats = source("GREENHOUSE", "xs-acme-" + UUID.randomUUID().toString().substring(0, 8));
         ats2 = source("LEVER", "xs-acme-" + UUID.randomUUID().toString().substring(0, 8));
         aggregator = source("TSENTA", "jobs-" + UUID.randomUUID().toString().substring(0, 8));
+    }
+
+    private MockHttpSession login() throws Exception {
         MvcResult login = mockMvc.perform(post("/api/v1/auth/login").contentType(MediaType.APPLICATION_JSON)
                         .content("{\"email\":\"dev@example.local\",\"password\":\"DevPassword123!\"}"))
                 .andExpect(status().isOk()).andReturn();
-        session = (MockHttpSession) login.getRequest().getSession(false);
+        return (MockHttpSession) login.getRequest().getSession(false);
     }
 
     private UUID source(String kind, String org) {
@@ -98,6 +101,151 @@ class CrossSourceDiscoveryIT {
         return ingestion.ingestJob(new JobDiscoveryService.IngestJobCommand(source, externalId, null, "Acme Ltd", title,
                 "London", null, null, null, null, null, null, null, null, description, List.of(),
                 applicationUrl, canonicalUrl, null, null, null));
+    }
+
+    @Test
+    void anAggregatorOutageCannotTurnOldEvidenceIntoRemoval() {
+        String id = unique();
+        UUID job = ingest(aggregator, id, "Engineer", "Description", null, "https://tsenta.com/jobs/" + id).jobId();
+        jdbc.update("update job_source_observations set last_seen_at=now()-interval '8 days' where job_id=?", job);
+        jdbc.update("update job_sources set failure_streak=1 where id=?", aggregator);
+        ingestion.scheduledDiscoveryMaintenance();
+        assertThat(jdbc.queryForObject("select source_status from job_source_observations where job_id=?", String.class, job))
+                .isEqualTo("SEEN");
+        assertThat(jdbc.queryForObject("select deleted_at is null from jobs where id=?", Boolean.class, job)).isTrue();
+    }
+
+    @Test
+    void historicalGenericExtractionNeedsFreshDestinationEvidenceForMatch() {
+        String id = unique();
+        String url = "https://boards.greenhouse.io/acme/jobs/" + id;
+        UUID job = ingest(ats, id, "Engineer", "Description", url, url).jobId();
+        jdbc.update("update job_source_observations set last_detail_at = null where job_id = ?", job);
+        jdbc.update("""
+                insert into job_source_observations (id,job_id,source_type,provider,source_url,external_job_id,
+                    extraction_confidence,last_seen_at)
+                values (?,?,'WEB','our-own-scraper',?,?,1,now())
+                """, UUID.randomUUID(), job, url, id);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
+        ingest(ats, id, "Engineer", "Description", url, url);
+        assertThat(handoff.findForDiscoveryMatch(job)).isPresent();
+        jdbc.update("update jobs set application_url='https://www.linkedin.com/jobs/search/' where id=?", job);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
+    }
+
+    @Test
+    void rediscoveryRestoresArchivedVacanciesAndRefreshesEligibilityEvenWhenTextIsUnchanged() {
+        String id = unique();
+        String url = "https://boards.greenhouse.io/acme/jobs/" + id;
+        var first = ingest(ats, id, "Engineer", "Same description", url, url);
+        jdbc.update("update jobs set status='ARCHIVED',last_seen_at=now()-interval '31 days' where id=?", first.jobId());
+        String revisedUrl = url + "?locale=en";
+        var revised = ingestion.ingestJob(new JobDiscoveryService.IngestJobCommand(ats, id, null, "Acme Ltd",
+                "Engineer", "Paris", "Paris", "FR", "HYBRID", null, null, 62000, 69000, "EUR",
+                "Same description", List.of(), revisedUrl, url));
+        assertThat(revised.jobId()).isEqualTo(first.jobId());
+        assertThat(revised.action()).isEqualTo("UPDATED");
+        var job = handoff.findForDiscoveryMatch(first.jobId()).orElseThrow();
+        assertThat(job.status()).isEqualTo("DISCOVERED");
+        assertThat(job.salaryMax()).isEqualByComparingTo("69000");
+        assertThat(job.salaryCurrency()).isEqualTo("EUR");
+        assertThat(job.remoteType()).isEqualTo("HYBRID");
+        assertThat(job.applicationUrl()).isEqualTo(revisedUrl);
+    }
+
+    @Test
+    void discoveryQualityReplayMeasuresDestinationsDuplicatesCoverageAndFreshness() {
+        // Fixed fixture outcomes: one open vacancy, one expired redirect, one generic landing page.
+        // Unique source ids isolate this dataset from other integration tests sharing the database.
+        UUID adzuna = source("ADZUNA", "gb-" + unique());
+        String role = "https://boards.greenhouse.io/acme/jobs/" + unique();
+        String referral = "https://www.adzuna.co.uk/land/ad/" + unique() + "/";
+        var replay = new FixtureHttp()
+                .on("GET", "/search/1?", FixtureHttp.json("""
+                    {"results":[
+                      {"id":"open","title":"Data Engineer","company":{"display_name":"Acme"},"redirect_url":"%1$sopen"},
+                      {"id":"expired","title":"Developer","company":{"display_name":"Acme"},"redirect_url":"%1$sexpired"},
+                      {"id":"generic","title":"QA","company":{"display_name":"Acme"},"redirect_url":"%1$sgeneric"}]}
+                    """.formatted(referral)))
+                .on("GET", "/search/2?", FixtureHttp.json("{\"results\":[]}"))
+                .on("GET", referral + "open", FixtureHttp.redirect(role))
+                .on("GET", role, FixtureHttp.html("<title>Acme Careers</title><h1>Data Engineer</h1>"))
+                .on("GET", referral + "expired", FixtureHttp.status(410))
+                .on("GET", referral + "generic", FixtureHttp.redirect("https://careers.acme.example/"))
+                .on("GET", "https://careers.acme.example/", FixtureHttp.html("<h1>Open positions</h1>"));
+        var registry = new PlatformRegistry(new com.personal.jobagent.discovery.GreenhouseProvider(),
+                new com.personal.jobagent.discovery.AshbyProvider(), 3, "fixture-id", "fixture-key");
+        var runner = new BoardDiscoveryService(jdbc, ingestion, registry, kind -> replay.client(), 2, 3, 1, 10);
+        var adapter = registry.adapter(PlatformKind.ADZUNA).orElseThrow();
+        var first = runner.run(adzuna, adapter, "gb", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(first.counts()).containsEntry("listed", 3).containsEntry("resolved_employer_url", 1)
+                .containsEntry("closed", 1).containsEntry("skipped_no_employer_url", 1).containsEntry("created", 1);
+        UUID job = first.ingested().get(0).jobId();
+        var repeat = runner.run(adzuna, adapter, "gb", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(repeat.counts()).containsEntry("created", 0).containsEntry("unchanged", 1);
+        var employer = ingest(ats, "native-" + unique(), "Data Platform Engineer", "Authoritative description", role, role);
+        assertThat(employer.jobId()).isEqualTo(job);
+        assertThat(employer.crossSource()).isTrue();
+        assertThat(jdbc.queryForObject("select count(distinct source_id) from job_source_observations where job_id = ?",
+                Integer.class, job)).isEqualTo(2);
+        assertThat(jdbc.queryForMap("select source_url, application_url from job_source_observations where job_id = ? and source_id = ?",
+                job, adzuna)).containsEntry("source_url", referral + "open").containsEntry("application_url", role);
+        assertThat(handoff.findForDiscoveryMatch(job)).get().extracting(com.personal.jobagent.jobs.JobRecord::title)
+                .isEqualTo("Data Platform Engineer");
+        jdbc.update("update jobs set last_seen_at = now() - interval '31 days' where id = ?", job);
+        assertThat(handoff.findForDiscoveryMatch(job)).isEmpty();
+        System.out.printf("FIND replay: referrals=%s resolved=%s expired=%s unresolved=%s repeatCreates=%s crossSourceDuplicate=%s canonicalJobs=1 observedSources=2 staleExcluded=true%n",
+                first.counts().get("listed"), first.counts().get("resolved_employer_url"), first.counts().get("closed"),
+                first.counts().get("skipped_no_employer_url"), repeat.counts().get("created"), employer.crossSource());
+    }
+
+    /**
+     * V074 hides aggregator listings whose only URL was the aggregator's own page. Such a listing comes back, with its
+     * verified employer URL, only once a run proves the employer's vacancy; one that cannot be verified stays hidden
+     * and is never handed to MATCH.
+     */
+    @Test
+    void aListingHiddenByV074ReturnsOnlyOnceItsEmployerVacancyIsVerified() {
+        UUID adzuna = source("ADZUNA", "gb-" + unique());
+        String referral = "https://www.adzuna.co.uk/land/ad/" + unique() + "/";
+        String role = "https://boards.greenhouse.io/acme/jobs/" + unique();
+        // The state V074 leaves: ingested earlier, no application URL, hidden, aggregator URL kept as provenance.
+        UUID verifiable = ingest(adzuna, "verifiable", "Data Engineer", "Build pipelines.", null, referral + "verifiable").jobId();
+        UUID unverifiable = ingest(adzuna, "unverifiable", "QA Engineer", "Test things.", null, referral + "unverifiable").jobId();
+        jdbc.update("update jobs set application_url = null, deleted_at = now() - interval '1 day' where id in (?, ?)",
+                verifiable, unverifiable);
+        assertThat(handoff.findForDiscoveryMatch(verifiable)).isEmpty();
+
+        var replay = new FixtureHttp()
+                .on("GET", "/search/1?", FixtureHttp.json("""
+                    {"results":[
+                      {"id":"verifiable","title":"Data Engineer","company":{"display_name":"Acme Ltd"},"redirect_url":"%1$sverifiable"},
+                      {"id":"unverifiable","title":"QA Engineer","company":{"display_name":"Acme Ltd"},"redirect_url":"%1$sunverifiable"}]}
+                    """.formatted(referral)))
+                .on("GET", "/search/2?", FixtureHttp.json("{\"results\":[]}"))
+                .on("GET", referral + "verifiable", FixtureHttp.redirect(role))
+                .on("GET", role, FixtureHttp.html("<title>Acme Ltd careers</title><h1>Data Engineer</h1>"))
+                .on("GET", referral + "unverifiable", FixtureHttp.redirect("https://careers.acme.example/"))
+                .on("GET", "https://careers.acme.example/", FixtureHttp.html("<h1>Open positions</h1>"));
+        var registry = new PlatformRegistry(new com.personal.jobagent.discovery.GreenhouseProvider(),
+                new com.personal.jobagent.discovery.AshbyProvider(), 3, "fixture-id", "fixture-key");
+        var runner = new BoardDiscoveryService(jdbc, ingestion, registry, kind -> replay.client(), 2, 3, 1, 10);
+
+        var report = runner.run(adzuna, registry.adapter(PlatformKind.ADZUNA).orElseThrow(), "gb", null,
+                BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(report.counts()).containsEntry("resolved_employer_url", 1).containsEntry("skipped_no_employer_url", 1)
+                .containsEntry("created", 0);
+        assertThat(jdbc.queryForMap("select application_url, deleted_at from jobs where id = ?", verifiable))
+                .containsEntry("application_url", role).containsEntry("deleted_at", null);
+        assertThat(jdbc.queryForObject("select application_url from job_source_observations where job_id = ? and source_id = ?",
+                String.class, verifiable, adzuna)).isEqualTo(role);
+        assertThat(handoff.findForDiscoveryMatch(verifiable)).isPresent();
+        assertThat(jdbc.queryForMap("select application_url, deleted_at from jobs where id = ?", unverifiable))
+                .containsEntry("application_url", null).extractingByKey("deleted_at").isNotNull();
+        assertThat(handoff.findForDiscoveryMatch(unverifiable)).isEmpty();
+        assertThat(jdbc.queryForObject("select count(*) from jobs where source_id = ?", Integer.class, adzuna))
+                .as("re-ingestion revives the existing job, never a duplicate").isEqualTo(2);
     }
 
     @Test
@@ -288,6 +436,24 @@ class CrossSourceDiscoveryIT {
     }
 
     @Test
+    void staleDetailsAreRetriedAndDetailFailureCannotRemoveTheListedVacancy() {
+        String board = "xs" + unique();
+        UUID source = source("GEM", board);
+        var adapter = new Scripted();
+        var full = posting(board, "1");
+        adapter.listing = BoardAdapter.ListingResult.complete(List.of(full), 1, null);
+        boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        adapter.listing = BoardAdapter.ListingResult.complete(List.of(BoardAdapter.ListingEntry.partial(
+                full.externalId(), full.jobUrl(), full.title(), Map.of())), 1, null);
+        var recent = boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        assertThat(recent.counts()).containsEntry("unchanged", 1);
+        jdbc.update("update job_source_observations set last_detail_at=now()-interval '2 days' where source_id=?", source);
+        var unavailable = boards.run(source, adapter, board, "Acme", BoardDiscoveryService.Mode.MANUAL);
+        assertThat(unavailable.counts()).containsEntry("detail_failures", 1).containsEntry("removed", 0);
+        assertThat(deletedAt(source, "1")).isNull();
+    }
+
+    @Test
     void onlyACompleteListingRemovesAndOnlyWhenNoSourceStillListsTheJob() {
         String board = "xs" + unique();
         UUID gem = source("GEM", board);
@@ -442,14 +608,48 @@ class CrossSourceDiscoveryIT {
         String term = "Quillfeather" + n;
         String employerUrl = "https://acme" + n + ".example.com/careers/" + n;
         ingest(aggregator, "ts-" + n, term + " Engineer", "Body", employerUrl, "https://tsenta.com/jobs/" + n);
-        String body = mockMvc.perform(get("/api/v1/jobs?q=" + term).session(session))
+        String body = mockMvc.perform(get("/api/v1/jobs?q=" + term).session(login()))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString(StandardCharsets.UTF_8);
         assertThat(body).contains(term, "Acme Ltd", employerUrl)
                 .doesNotContainIgnoringCase("tsenta").doesNotContain("source_name", "source_kind", "canonical_url", "external_id");
     }
 
     @Test
+    @org.springframework.transaction.annotation.Transactional
+    void coverageRequiresSuccessfulEnabledAdzunaSource() {
+        jdbc.update("update job_sources set enabled = false where kind = 'ADZUNA'");
+        UUID country = source("ADZUNA", "coverage-" + unique());
+        PlatformCoverageService coverage = new PlatformCoverageService(jdbc, new PlatformRegistry(40, "fixture-id", "fixture-key"));
+        java.util.function.Supplier<Map<String, Object>> row = () -> coverage.coverage().stream()
+                .filter(r -> "ADZUNA".equals(r.get("kind"))).findFirst().orElseThrow();
+
+        // Keys present and a board enabled, but never run: not SUPPORTED, and the row says why.
+        assertThat(row.get()).containsEntry("status", "UNVERIFIED").containsEntry("settings_configured", true)
+                .containsEntry("enabled_sources", 1L).containsEntry("attempted_sources", 0L)
+                .containsEntry("successful_sources", 0L).containsEntry("failing_sources", 0L);
+        // Attempted and failed: still nothing proven.
+        jdbc.update("update job_sources set last_run_at = now(), failure_streak = 1 where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "TEMPORARILY_UNAVAILABLE").containsEntry("attempted_sources", 1L)
+                .containsEntry("successful_sources", 0L).containsEntry("failing_sources", 1L);
+        // A successful, currently healthy run is the only thing that makes it SUPPORTED.
+        jdbc.update("update job_sources set last_success_at = now(), failure_streak = 0 where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "SUPPORTED").containsEntry("attempted_sources", 1L)
+                .containsEntry("successful_sources", 1L).containsEntry("failing_sources", 0L);
+        jdbc.update("update job_sources set failure_streak = 1 where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "TEMPORARILY_UNAVAILABLE").containsEntry("successful_sources", 0L);
+
+        // Without its keys the platform cannot run at all, whatever its sources say.
+        PlatformCoverageService keyless = new PlatformCoverageService(jdbc, new PlatformRegistry(40));
+        assertThat(keyless.coverage().stream().filter(r -> "ADZUNA".equals(r.get("kind"))).findFirst().orElseThrow())
+                .containsEntry("status", "NEEDS_BOARD_CONFIGURATION").containsEntry("settings_configured", false);
+
+        jdbc.update("update job_sources set enabled = false where id = ?", country);
+        assertThat(row.get()).containsEntry("status", "NEEDS_BOARD_CONFIGURATION").containsEntry("enabled_sources", 0L);
+    }
+
+    @Test
     void operatorEndpointsExposeCoverageAndImportIsSsrfSafe() throws Exception {
+        MockHttpSession session = login();
         String coverage = mockMvc.perform(get("/api/v1/sources/coverage").session(session))
                 .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
         assertThat(coverage).contains("\"WORKDAY\"", "\"TSENTA\"", "\"BLOCKED\"", "\"UNVERIFIED\"");

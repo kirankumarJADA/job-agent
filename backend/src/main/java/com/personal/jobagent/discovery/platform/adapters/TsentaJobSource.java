@@ -8,6 +8,7 @@ import com.personal.jobagent.discovery.platform.NormalizedJob;
 import com.personal.jobagent.discovery.platform.Normalize;
 import com.personal.jobagent.discovery.platform.Parsing;
 import com.personal.jobagent.discovery.platform.PlatformKind;
+import com.personal.jobagent.discovery.platform.RobotsTxt;
 import com.personal.jobagent.discovery.platform.SafeHttpClient;
 import org.jsoup.nodes.Document;
 
@@ -100,7 +101,7 @@ public class TsentaJobSource implements BoardAdapter {
         Crawl crawl = new Crawl(context);
         try {
             String robots = context.http().get(Parsing.uri("https://" + HOST + "/robots.txt"), SafeHttpClient.Accept.TEXT);
-            if (!robotsAllow(robots, "/" + board.identifier())) {
+            if (!RobotsTxt.allows(robots, "/" + board.identifier())) {
                 return ListingResult.failed(FailureCategory.ROBOTS_DISALLOWED, "robots.txt disallows /" + board.identifier());
             }
         } catch (SafeHttpClient.FetchException e) {
@@ -137,36 +138,6 @@ public class TsentaJobSource implements BoardAdapter {
         }
         if (seen.isEmpty() && !html.contains("__next_f")) throw new Parsing.MalformedException("not a Tsenta listing page");
         return seen.size();
-    }
-
-    /** Minimal robots.txt evaluation for the "*" group: longest matching Allow/Disallow wins. */
-    static boolean robotsAllow(String robots, String path) {
-        boolean inStar = false, groupHasRules = false;
-        int bestLen = -1;
-        boolean allowed = true;
-        for (String raw : robots.split("\\r?\\n")) {
-            String line = raw.replaceAll("#.*$", "").strip();
-            if (line.isEmpty()) continue;
-            int colon = line.indexOf(':');
-            if (colon < 0) continue;
-            String key = line.substring(0, colon).strip().toLowerCase(Locale.ROOT);
-            String value = line.substring(colon + 1).strip();
-            if (key.equals("user-agent")) {
-                if (groupHasRules) { inStar = false; groupHasRules = false; }
-                if (value.equals("*")) inStar = true;
-                continue;
-            }
-            if (!key.equals("allow") && !key.equals("disallow")) continue;
-            groupHasRules = true;
-            if (!inStar || value.isEmpty()) continue;
-            if (path.startsWith(value) && value.length() > bestLen) {
-                bestLen = value.length();
-                allowed = key.equals("allow");
-            } else if (path.startsWith(value) && value.length() == bestLen && key.equals("allow")) {
-                allowed = true;
-            }
-        }
-        return allowed;
     }
 
     @Override

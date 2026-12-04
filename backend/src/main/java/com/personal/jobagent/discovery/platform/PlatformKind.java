@@ -33,6 +33,8 @@ import java.util.Optional;
  *   <li>{@code LIVE_VALIDATED} — a real adapter exists, its parsers are tested
  *       against fixtures captured from a real public board, and the endpoint
  *       was fetched live during this phase;</li>
+ *   <li>{@code FIXTURE_VALIDATED} — tested against documented schema samples;
+ *       a live run requires operator credentials;</li>
  *   <li>{@code UNVERIFIED} — no adapter is registered: either no public
  *       listing endpoint could be confirmed or no public tenant with live
  *       openings was found to validate the job schema against;</li>
@@ -59,8 +61,8 @@ public enum PlatformKind {
             "board slug, e.g. rippling (from ats.rippling.com/{slug}/jobs)", List.of("rippling ats")),
     ICIMS("iCIMS", Group.A, Readiness.LIVE_VALIDATED,
             "portal host, e.g. us-erac.icims.com", List.of("icims.com")),
-    BAMBOOHR("BambooHR", Group.A, Readiness.UNVERIFIED,
-            "company subdomain, e.g. acme (acme.bamboohr.com)", List.of("bamboo hr")),
+    BAMBOOHR("BambooHR", Group.A, Readiness.LIVE_VALIDATED,
+            "company subdomain, e.g. coople (coople.bamboohr.com)", List.of("bamboo hr")),
     WORKABLE("Workable", Group.A, Readiness.LIVE_VALIDATED,
             "account name, e.g. huggingface (apply.workable.com/{account})", List.of("apply.workable.com")),
     JAZZHR("JazzHR", Group.A, Readiness.LIVE_VALIDATED,
@@ -80,11 +82,12 @@ public enum PlatformKind {
     ULTIPRO("UltiPro", Group.B, Readiness.LIVE_VALIDATED,
             "host/tenant/boardGuid, e.g. recruiting2.ultipro.com/HEL1006HELI/73d20f56-33cd-4859-a6e3-7c858a9a8241",
             List.of("ukg pro", "ukg", "ultimate software")),
-    ADP("ADP", Group.B, Readiness.UNVERIFIED,
-            "Workforce Now career-centre cid (no public tenant validated)",
+    ADP("ADP", Group.B, Readiness.LIVE_VALIDATED,
+            "Workforce Now career-centre cid[/ccId], e.g. 3596e582-3d6f-4ff5-9ad4-e1274c4b619c/19000101_000001",
             List.of("adp workforce now", "adp recruiting management")),
-    DOVER("Dover", Group.B, Readiness.UNVERIFIED,
-            "careers-page slug (no public listing API confirmed)", List.of("dover ats")),
+    DOVER("Dover", Group.B, Readiness.BLOCKED,
+            "careers pages embed Cloudflare Turnstile anti-bot challenge and no public unauthenticated listing API exists",
+            List.of("dover ats")),
     GEM("Gem", Group.B, Readiness.LIVE_VALIDATED,
             "job board name, e.g. gem (jobs.gem.com/{board})", List.of("gem ats")),
     ZOHO_RECRUIT("Zoho Recruit", Group.B, Readiness.LIVE_VALIDATED,
@@ -93,42 +96,48 @@ public enum PlatformKind {
             "partnerid/siteid (search requires a session-bound anti-forgery token)",
             List.of("kenexa", "ibm kenexa brassring", "infinite brassring")),
     // ---- Group C ---------------------------------------------------------------------------
-    CAREERPLUG("CareerPlug", Group.C, Readiness.UNVERIFIED,
-            "company subdomain (no public listing endpoint confirmed)", List.of("career plug")),
-    DAYFORCE("Dayforce", Group.C, Readiness.UNVERIFIED,
-            "client namespace/job board code (public search API answered 403)", List.of("ceridian dayforce", "dayforcehcm")),
-    HIREOLOGY("Hireology", Group.C, Readiness.UNVERIFIED,
-            "careers slug (no public tenant or endpoint confirmed)", List.of()),
+    CAREERPLUG("CareerPlug", Group.C, Readiness.LIVE_VALIDATED,
+            "company subdomain, e.g. comfort-keepers (comfort-keepers.careerplug.com/jobs)", List.of("career plug")),
+    DAYFORCE("Dayforce", Group.C, Readiness.BLOCKED,
+            "client namespace/job board code (listing shell is client-rendered and public search API returns HTTP 403)",
+            List.of("ceridian dayforce", "dayforcehcm")),
+    HIREOLOGY("Hireology", Group.C, Readiness.LIVE_VALIDATED,
+            "careers slug, e.g. seminoletoyota (careers.hireology.com/{slug})", List.of()),
     JOIN("Join", Group.C, Readiness.LIVE_VALIDATED,
             "company slug, e.g. join (join.com/companies/{slug})", List.of("join.com")),
     PHENOM("Phenom", Group.C, Readiness.LIVE_VALIDATED,
             "careers host/country/language, e.g. careers.phenom.com/us/en", List.of("phenom people")),
     PINPOINT("Pinpoint", Group.C, Readiness.LIVE_VALIDATED,
             "company subdomain, e.g. workwithus (workwithus.pinpointhq.com)", List.of("pinpointhq")),
-    POLYMER("Polymer", Group.C, Readiness.UNVERIFIED,
-            "organisation slug (public API rejected tested slugs)", List.of("jobs.polymer.co")),
+    POLYMER("Polymer", Group.C, Readiness.LIVE_VALIDATED,
+            "organisation slug, e.g. knowt-inc (jobs.polymer.co/{org})", List.of("jobs.polymer.co")),
     RECRUITEE("Recruitee", Group.C, Readiness.LIVE_VALIDATED,
             "company subdomain, e.g. vandebron (vandebron.recruitee.com)", List.of("tellent recruitee")),
     SAP_SUCCESSFACTORS("SAP SuccessFactors", Group.C, Readiness.UNVERIFIED,
-            "career-site company id (listing is client-rendered; not validated)", List.of("successfactors", "sap sf")),
+            "career-site company id (classic career*.successfactors.com sites render an opaque SAP UI5 shell)",
+            List.of("successfactors", "sap sf")),
     TEAMTAILOR("Teamtailor", Group.C, Readiness.LIVE_VALIDATED,
             "career-site host, e.g. career.teamtailor.com", List.of("team tailor")),
     // ---- Aggregator ------------------------------------------------------------------------
-    TSENTA("Tsenta", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
-            "listing scope: jobs, jobs/remote, jobs/internships or jobs/entry-level", List.of("tsenta.com")),
+    // Tsenta removed its public job listing: https://tsenta.com/jobs answers "410 Gone" ("This page has been
+    // removed", noindex) since 2026-12-01, and the site documents no replacement listing. The adapter
+    // (TsentaJobSource) is kept but not registered; re-validate it live before marking this LIVE_VALIDATED again.
+    TSENTA("Tsenta", Group.AGGREGATOR, Readiness.BLOCKED,
+            "Tsenta removed its public job listing (https://tsenta.com/jobs answers HTTP 410 Gone since 2026-12-01; "
+                    + "no documented replacement)", List.of("tsenta.com")),
     FREEHIRE("FreeHire", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
             "category facet value, e.g. software_engineering, backend, frontend, fullstack or devops",
             List.of("freehire.me")),
     ARBEITNOW("Arbeitnow", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
             "fixed identifier 'jobs' — one global catalogue, no per-category partition",
             List.of("arbeitnow.com")),
-    ADZUNA("Adzuna", Group.AGGREGATOR, Readiness.LIVE_VALIDATED,
-            "ISO-3166-1 alpha-2 country code Adzuna supports, e.g. gb, us, de — one source row per country",
+    ADZUNA("Adzuna", Group.AGGREGATOR, Readiness.FIXTURE_VALIDATED,
+            "Set app.discovery.adzuna.app-id and app-key and configure one supported country per source, e.g. gb, us, de",
             List.of("adzuna.com"));
 
     public enum Group { A, B, C, AGGREGATOR }
 
-    public enum Readiness { LIVE_VALIDATED, UNVERIFIED, BLOCKED }
+    public enum Readiness { LIVE_VALIDATED, FIXTURE_VALIDATED, UNVERIFIED, BLOCKED }
 
     private final String displayName;
     private final Group group;

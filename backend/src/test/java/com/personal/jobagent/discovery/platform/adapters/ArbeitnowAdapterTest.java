@@ -87,9 +87,9 @@ class ArbeitnowAdapterTest {
         assertThat(first.remoteType()).isNull(); // remote: false — never guessed as ONSITE
         assertThat(first.employmentType()).isNull(); // job_types: [] on this real record
         // job-specific, genuine Arbeitnow application page — never left null.
-        assertThat(first.applicationUrl())
+        assertThat(first.sourceUrl())
                 .isEqualTo("https://www.arbeitnow.com/jobs/companies/doctolib/technical-onboarding-specialist-praxissoftware-berlin-berlin-335262");
-        assertThat(first.sourceUrl()).isEqualTo(first.applicationUrl());
+        assertThat(first.applicationUrl()).isNull();
         assertThat(first.postedAt()).isEqualTo(Instant.parse("2026-10-19T20:55:17Z"));
         // This real record's description is double HTML-entity-encoded
         // (`&lt;p&gt;...`) — Normalize.htmlToText's own two-pass decode must

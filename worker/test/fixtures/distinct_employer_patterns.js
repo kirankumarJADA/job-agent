@@ -82,6 +82,9 @@ function parseCookies(req) {
  * Starts one of 5 structurally distinct synthetic employer applications on 127.0.0.1:0:
  *  1. 'traditional-mpa': Server-rendered HTML <form method="POST"> + 303 PRG across 3 pages (no JS).
  *  2. 'spa-conditional': Client-side hash-router SPA with async "Apply Now" mount & conditional required fields.
+ *     options.revealDelayMs (default 35) delays the form's mount after "Apply Now"; options.routeRenderDelayMs
+ *     (default 0) renders each route (form steps and confirmation) that long after its hashchange, so the address
+ *     changes before the page does.
  *  3. 'react-custom-controls': Custom ARIA radiogroup, checkbox, body-portal combobox, and async typeahead.
  *  4. 'upload-validation-portal': Same-origin iframe + hidden dropzone + cover-letter-first + 422 validation.
  *  5. 'session-stateful-workflow': HttpOnly cookie-backed multi-step workflow with expireSessions() & idempotency.
@@ -232,19 +235,30 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
       // =========================================================================
       if (pattern === 'spa-conditional') {
         if (req.method === 'GET' && url.pathname === '/spa/careers') {
+          const revealDelayMs = Number(options.revealDelayMs ?? 35);
+          const routeRenderDelayMs = Number(options.routeRenderDelayMs ?? 0);
+          const onHashChange = routeRenderDelayMs > 0 ? `() => setTimeout(render, ${routeRenderDelayMs})` : 'render';
           return sendHtml(200, `<!doctype html><html><body>
             <div id="app">Loading...</div>
             <script>
               const state = { step1: {}, step2: {}, cvFile: null, ref: null };
               const root = document.getElementById('app');
+              // Input on the step still on screen after the address has moved to the next route acts on fields
+              // about to be replaced; such stale input is counted and sent with the submission.
+              let shownRoute = null;
+              let staleInteractions = 0;
+              const countStale = () => { if ((location.hash || '#/intro') !== shownRoute) staleInteractions += 1; };
+              root.addEventListener('input', countStale, true);
+              root.addEventListener('change', countStale, true);
 
               function render() {
                 const hash = location.hash || '#/intro';
+                shownRoute = hash;
                 if (hash === '#/intro') {
                   root.innerHTML = '<main><h1>Platform Engineer</h1><p>Join our distributed systems team.</p><button id="apply-now" type="button">Apply Now</button></main>';
                   document.getElementById('apply-now').addEventListener('click', () => {
                     root.innerHTML = '<p>Opening application...</p>';
-                    setTimeout(() => { location.hash = '#/step-1'; }, 35);
+                    setTimeout(() => { location.hash = '#/step-1'; }, ${revealDelayMs});
                   });
                   return;
                 }
@@ -310,6 +324,7 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
                     fd.append('visaStatus', state.step1.visaStatus || '');
                     fd.append('startDate', document.getElementById('s_date').value);
                     fd.append('portfolio', document.getElementById('s_port').value);
+                    fd.append('staleInteractions', String(staleInteractions));
                     const file = document.getElementById('s_cv').files[0];
                     if (file) fd.append('cv', file);
                     const r = await fetch('/spa/api/submit', { method: 'POST', body: fd });
@@ -330,7 +345,7 @@ export async function startDistinctEmployerPattern(pattern, options = {}) {
                   </section>\`;
                 }
               }
-              window.addEventListener('hashchange', render);
+              window.addEventListener('hashchange', ${onHashChange});
               render();
             </script>
           </body></html>`);

@@ -69,25 +69,19 @@ import java.util.Set;
  * exhaustive" convention exactly) — absence from one run's slice is never
  * treated as evidence a posting disappeared.
  *
- * <p><b>Application URL.</b> FreeHire's own {@code url} field is used
- * directly as both {@link NormalizedJob#applicationUrl()} and
- * {@link NormalizedJob#sourceUrl()} — FreeHire's own documentation states
- * every listing "links straight to the company's own careers page," and (for
- * the large majority of records, confirmed live: {@code source=workday} and
- * similar ATS-tagged records) that URL genuinely is the employer's own ATS
- * posting, just carrying a {@code utm_source=freehire.me} tracking parameter.
- * FreeHire's own {@code source} vocabulary is 225 values wide (confirmed
- * live via {@code /jobs/facets}) and includes, alongside direct ATS
- * platforms, secondary job-board aggregators (e.g. {@code whatjobs-ca},
- * {@code adzuna}) whose own {@code url} is one hop short of the employer's
- * own page. Classifying which of those 225 values are "direct" versus
- * "secondary" with any confidence was judged out of scope for this
- * integration — inventing that classification would itself be exactly the
- * kind of unverified guess the task warns against — so this adapter passes
- * FreeHire's own stated URL through unchanged for every record, the same way
- * every other adapter trusts its own source's stated URL. Tracking-parameter
- * stripping for identity purposes already happens centrally in
- * {@code JobIdentity}'s own URL normalization, unchanged by this adapter.
+ * <p><b>Application URL.</b> A record carries up to two URLs. {@code url} is,
+ * for ATS-tagged records, the employer's own ATS posting (with a
+ * {@code utm_source=freehire.me} parameter); it is the candidate
+ * {@link NormalizedJob#applicationUrl()}. {@code apply_url} is FreeHire's own
+ * tracking referral ({@code /api/v1/go/<slug>}); it is provenance
+ * ({@link NormalizedJob#sourceUrl()}) and never an application destination.
+ * Since 2026-12-01 many live records arrive with {@code "url": ""} and only the
+ * referral (confirmed live; often re-listings from secondary aggregators such
+ * as {@code whatjobs-uk}); they are kept with no application URL. FreeHire is
+ * an aggregator, so neither URL is trusted as stated: board discovery follows
+ * it and stores a destination only after {@code EmployerDestination} has
+ * verified the employer's vacancy page. Tracking-parameter stripping for
+ * identity purposes happens centrally in {@code JobIdentity}.
  */
 public class FreeHireAdapter implements BoardAdapter {
 
@@ -158,6 +152,30 @@ public class FreeHireAdapter implements BoardAdapter {
         return new BoardRef(kind(), category, Map.of());
     }
 
+    public int pageSize() {
+        return pageSize;
+    }
+
+    /**
+     * Fetches one bounded FreeHire page starting at {@code offset} (newest-first).
+     * Used by {@code BoardDiscoveryService} for bounded adaptive live verification.
+     */
+    public ListingResult listPage(BoardRef board, CrawlContext context, int offset) {
+        if (offset < 0 || offset + pageSize > MAX_PAGINATION_DEPTH) {
+            return ListingResult.partial(List.of(), 0, null, "aggregator pagination depth limit", null);
+        }
+        Crawl crawl = new Crawl(context);
+        ListingResult result = crawl.run(() -> {
+            crawl.beforePage();
+            String body = context.http().get(buildUri(board.identifier(), offset, pageSize), SafeHttpClient.Accept.JSON);
+            crawl.afterPage();
+            parsePage(body, crawl, context.now());
+        });
+        FailureCategory failure = result.failure();
+        return ListingResult.partial(result.entries(), result.pagesFetched(), failure,
+                failure == null ? "aggregator listing is never exhaustive" : result.failureDetail(), null);
+    }
+
     @Override
     public ListingResult list(BoardRef board, CrawlContext context) {
         Crawl crawl = new Crawl(context);
@@ -219,15 +237,16 @@ public class FreeHireAdapter implements BoardAdapter {
     static NormalizedJob parseJob(JsonNode record, Instant now) {
         String slug = Parsing.text(record, "public_slug");
         String title = Parsing.text(record, "title");
-        String url = Parsing.text(record, "url");
-        if (slug == null || title == null || url == null) return null;
+        String url = Normalize.httpUrlOrNull(Parsing.text(record, "url"));
+        String referral = Normalize.httpUrlOrNull(Parsing.text(record, "apply_url"));
+        if (slug == null || title == null || (url == null && referral == null)) return null;
 
         NormalizedJob.Builder b = NormalizedJob.builder(slug, title)
                 .employer(Parsing.text(record, "company"))
                 .location(Parsing.text(record, "location"))
                 .description(Parsing.text(record, "description"))
                 .applicationUrl(url)
-                .sourceUrl(url)
+                .sourceUrl(Normalize.first(referral, url))
                 .postedAt(Normalize.postedAt(Parsing.text(record, "posted_at"), now))
                 .skills(Parsing.textList(record.get("skills")));
 

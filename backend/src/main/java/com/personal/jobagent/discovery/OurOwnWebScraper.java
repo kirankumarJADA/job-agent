@@ -2,6 +2,7 @@ package com.personal.jobagent.discovery;
 
 import com.personal.jobagent.discovery.platform.AddressGuard;
 import com.personal.jobagent.discovery.platform.FailureCategory;
+import com.personal.jobagent.discovery.platform.RobotsTxt;
 import com.personal.jobagent.discovery.platform.SafeHttpClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.core.env.Environment;
@@ -24,11 +25,16 @@ import java.util.regex.Pattern;
  * Before this phase the scraper used a bare JDK client that followed redirects and links with no address check.
  * A followed link that is refused is skipped (the rest of the site is still read); a refused source URL fails
  * the extraction with {@code UNSAFE_ADDRESS}.
+ *
+ * <p>Every page, the source URL and each followed link alike, is fetched only if its own site's robots.txt allows
+ * Robin to fetch that path ({@link RobotsTxt}, RFC 9309). A followed link that robots.txt refuses, or whose fetch
+ * fails, is skipped and the pages already read are kept; only an exhausted request budget ends the crawl early.
  */
 @Component
 public class OurOwnWebScraper implements ScraperProvider {
     private static final Pattern LOC = Pattern.compile("<loc>\\s*(.*?)\\s*</loc>", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
     private static final Pattern NEXT = Pattern.compile("<link[^>]+rel=[\\\"']next[\\\"'][^>]+href=[\\\"'](.*?)[\\\"']", Pattern.CASE_INSENSITIVE | Pattern.DOTALL);
+    private static final Pattern JOB_WORDS = Pattern.compile("job|career|position|opening|vacanc|responsibilit|qualification|requirement");
     private static final int MAX_BYTES = 8 * 1024 * 1024;
     private final AddressGuard guard;
     /** Test seam only (package-private constructor); production always uses the pinned JDK transport. */
@@ -61,10 +67,13 @@ public class OurOwnWebScraper implements ScraperProvider {
     @Override public boolean enabled() { return true; }
     @Override public ProviderState state() { return ProviderState.AVAILABLE; }
 
-    /** One client per extraction: it carries this run's request budget (robots + pages, each with retries and redirect hops). */
+    /**
+     * One client per extraction: it carries this run's request budget (up to {@code maxPages} pages and the robots.txt
+     * of each site they are on, each with retries and redirect hops).
+     */
     private SafeHttpClient client() {
         int attempts = retries + 1;
-        int budget = (maxPages + 1) * attempts * 4;
+        int budget = 2 * maxPages * attempts * 4;
         SafeHttpClient.Settings settings = new SafeHttpClient.Settings(budget, 0, timeout, MAX_BYTES, attempts, 500, 10_000);
         return transport == null ? SafeHttpClient.forGuard(guard, settings)
                 : new SafeHttpClient(transport, guard, settings, millis -> { });
@@ -73,26 +82,33 @@ public class OurOwnWebScraper implements ScraperProvider {
     @Override public ExtractionResult extract(DiscoveryRequest request) {
         Instant started = Instant.now();
         SafeHttpClient http = client();
-        int robotsRequests = 0;
+        SiteRules robots = new SiteRules(http);
         try {
             URI requested = URI.create(request.sourceUrl());
-            if (!isAllowedByRobots(http, requested)) return failed(request, started, "ROBOTS_DISALLOWED", 0);
-            robotsRequests = http.requestsMade();
+            if (!robots.allow(requested)) return failed(request, started, "ROBOTS_DISALLOWED", 0);
             List<ExtractedJob> jobs = new ArrayList<>(); Set<String> visited = new LinkedHashSet<>();
             List<String> targets = new ArrayList<>();
             targets.add(requested.toString());
             for (int index=0; index<targets.size() && visited.size()<maxPages; index++) {
                 String target=targets.get(index); if(!visited.add(JobDeduplicationService.normalizeUrl(target)))continue;
                 String body;
-                try {
-                    body = http.get(URI.create(target), SafeHttpClient.Accept.XML_LABELLED_HTML);
-                } catch (SafeHttpClient.FetchException e) {
-                    // A link taken from fetched content that the address guard refuses is skipped, never fetched.
-                    if (index > 0 && e.category() == FailureCategory.UNSAFE_ADDRESS) continue;
-                    return failed(request, started, errorCode(e), http.requestsMade()-robotsRequests);
-                } catch (IllegalArgumentException e) {
-                    if (index > 0) continue;
-                    throw e;
+                if (index == 0) {
+                    // The source URL's own failure fails the extraction with its historical error code.
+                    body = http.get(requested, SafeHttpClient.Accept.XML_LABELLED_HTML);
+                } else {
+                    // A link taken from fetched content is fetched only if its own site's robots.txt allows it. One
+                    // that is refused (by robots.txt or the address guard) or fails is skipped, never failing the
+                    // pages already read; an exhausted request budget ends the crawl with what was found.
+                    try {
+                        URI link = URI.create(target);
+                        if (!robots.allow(link)) continue;
+                        body = http.get(link, SafeHttpClient.Accept.XML_LABELLED_HTML);
+                    } catch (SafeHttpClient.FetchException e) {
+                        if (e.category() == FailureCategory.BUDGET_EXHAUSTED) break;
+                        continue;
+                    } catch (IllegalArgumentException e) {
+                        continue;
+                    }
                 }
                 if(target.toLowerCase(Locale.ROOT).endsWith(".xml")||body.trim().startsWith("<?xml")||body.contains("<urlset")){for(String loc:matches(LOC,body))if(targets.size()<maxPages)targets.add(resolve(target,loc));continue;}
                 if(!isJobLike(body, target))continue;
@@ -101,12 +117,12 @@ public class OurOwnWebScraper implements ScraperProvider {
                 Matcher next=NEXT.matcher(body); if(next.find()&&targets.size()<maxPages)targets.add(resolve(target,next.group(1)));
                 for(String link:DiscoveryExtractionParser.links(body)) if(isLikelyJobLink(link)&&targets.size()<maxPages)targets.add(resolve(target,link));
             }
-            if(jobs.isEmpty())return failed(request,started,"INCOMPLETE_JOB_EXTRACTION",http.requestsMade()-robotsRequests);
+            if(jobs.isEmpty())return failed(request,started,"INCOMPLETE_JOB_EXTRACTION",http.requestsMade()-robots.requests());
             return new ExtractionResult(providerId(),request.correlationId(),started,Instant.now(),jobs,
-                    jobs.stream().mapToDouble(ExtractedJob::confidence).average().orElse(0),null,Math.max(0,http.requestsMade()-robotsRequests-1));
+                    jobs.stream().mapToDouble(ExtractedJob::confidence).average().orElse(0),null,Math.max(0,http.requestsMade()-robots.requests()-1));
         } catch (SafeHttpClient.FetchException e) {
-            return failed(request, started, errorCode(e), http.requestsMade()-robotsRequests);
-        } catch(Exception e){return failed(request,started,e.getClass().getSimpleName(),http.requestsMade()-robotsRequests);}
+            return failed(request, started, errorCode(e), http.requestsMade()-robots.requests());
+        } catch(Exception e){return failed(request,started,e.getClass().getSimpleName(),http.requestsMade()-robots.requests());}
     }
 
     /** HTTP failures keep their historical {@code HTTP_<status>} code; refusals and transport failures name their category. */
@@ -115,22 +131,47 @@ public class OurOwnWebScraper implements ScraperProvider {
     }
 
     /**
-     * robots.txt: 404 means no restrictions; any other failure disallows (unchanged). A source whose robots URL the
-     * address guard refuses is reported as UNSAFE_ADDRESS rather than as a robots refusal.
+     * robots.txt for one extraction, read once per site (scheme and authority) and applied to each page of that site
+     * through {@link RobotsTxt}. A 404 means no restrictions and any other failure means no permission (unchanged).
+     * A robots URL the address guard refuses is reported as UNSAFE_ADDRESS rather than as a robots refusal.
      */
-    private boolean isAllowedByRobots(SafeHttpClient http, URI uri){
-        if(!robotsRequired)return true;
-        String body;
-        try{
-            URI robots=new URI(uri.getScheme(),uri.getAuthority(),"/robots.txt",null,null);
-            body=http.get(robots, SafeHttpClient.Accept.ROBOTS_TXT);
-        }catch(SafeHttpClient.FetchException e){
-            if(e.category()==FailureCategory.UNSAFE_ADDRESS)throw e;
-            return e.status()==404;
-        }catch(Exception e){return false;}
-        return !body.lines().anyMatch(line->{String s=line.trim().toLowerCase(Locale.ROOT);return s.startsWith("disallow: /")&&!s.equals("disallow: ");});
+    private final class SiteRules {
+        private final SafeHttpClient http;
+        /** Per site: its rules, "" when it has no robots.txt, or null when robots.txt could not be read. */
+        private final Map<String, String> sites = new HashMap<>();
+        private int requests;
+
+        SiteRules(SafeHttpClient http) { this.http = http; }
+
+        boolean allow(URI uri) {
+            if (!robotsRequired) return true;
+            String site = uri.getScheme() + "://" + uri.getRawAuthority();
+            if (!sites.containsKey(site)) sites.put(site, read(uri));
+            String rules = sites.get(site);
+            return rules != null && RobotsTxt.allows(rules, uri);
+        }
+
+        /** robots.txt requests made so far: an extraction's attempts count its page requests only. */
+        int requests() { return requests; }
+
+        private String read(URI uri) {
+            int before = http.requestsMade();
+            try {
+                return http.get(new URI(uri.getScheme(), uri.getAuthority(), "/robots.txt", null, null),
+                        SafeHttpClient.Accept.ROBOTS_TXT);
+            } catch (SafeHttpClient.FetchException e) {
+                if (e.category() == FailureCategory.UNSAFE_ADDRESS) throw e;
+                return e.status() == 404 ? "" : null;
+            } catch (Exception e) {
+                return null;
+            } finally {
+                requests += http.requestsMade() - before;
+            }
+        }
     }
-    private static boolean isJobLike(String html,String url){String s=(html+" "+url).toLowerCase(Locale.ROOT);return html.contains("JobPosting")||s.matches(".*(job|career|position|opening|vacanc|responsibilit|qualification|requirement).*?");}
+
+    /** A job page has JobPosting markup or a job word anywhere in it or its URL, on any line. */
+    private static boolean isJobLike(String html,String url){return html.contains("JobPosting")||JOB_WORDS.matcher((html+" "+url).toLowerCase(Locale.ROOT)).find();}
     private static boolean hasStructuredJobPosting(String html){return html.toLowerCase(Locale.ROOT).contains("jobposting");}
     private static boolean isLikelyJobLink(String link){String s=link.toLowerCase(Locale.ROOT);return s.contains("job")||s.contains("career")||s.contains("position")||s.contains("opening");}
     private static String resolve(String base,String link){try{return URI.create(base).resolve(link).toString();}catch(Exception e){return link;}}

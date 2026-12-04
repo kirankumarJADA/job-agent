@@ -3045,12 +3045,16 @@ export class BrowserWorker {
     // they have neither, so error text a site writes into a label does not pass for a new step.
     const stepAdvanceTimeoutMs = 8000;
     const stepAdvancePollMs = 150;
-    const stepFingerprint = (state) => JSON.stringify([
-      state.url,
-      state.stepHint ?? '',
-      (state.controls ?? []).map((c) => `${c.frameIndex}|${c.htmlType}|${c.nameAttr || c.idAttr || c.label}`).sort(),
-    ]);
-    const awaitStepAdvance = async (beforeFingerprint) => {
+    const stepFields = (state) => (state.controls ?? [])
+      .map((c) => `${c.frameIndex}|${c.htmlType}|${c.nameAttr || c.idAttr || c.label}`).sort();
+    const stepFingerprint = (state) => JSON.stringify([state.url, state.stepHint ?? '', stepFields(state)]);
+    // The same without the address. A hash-routed page changes its URL as soon as Next is clicked and renders
+    // the next step on a later task, so while the fields and step indicator are unchanged the old step is still
+    // on screen; filling it would act on elements about to be replaced.
+    const stepContent = (state) => JSON.stringify([state.stepHint ?? '', stepFields(state)]);
+    const awaitStepAdvance = async (before) => {
+      const beforeFingerprint = stepFingerprint(before);
+      const beforeContent = stepContent(before);
       const deadline = Date.now() + stepAdvanceTimeoutMs;
       for (;;) {
         await page.waitForLoadState('domcontentloaded').catch(() => {});
@@ -3062,9 +3066,12 @@ export class BrowserWorker {
           return { outcome: 'INTERRUPTED', inspected: after };
         }
         const changed = stepFingerprint(after) !== beforeFingerprint;
+        // Only a new step indicator or field set is the next step; an address alone is accepted at the deadline,
+        // as before, for a site whose next step really has the same fields.
+        const contentChanged = stepContent(after) !== beforeContent;
         // A save in flight can blank the step (no fields and no buttons): that is not the next step yet.
         const actionable = after.controls.length > 0 || Boolean(after.nextButton || after.submitButton || after.applyRevealButton);
-        if (changed && actionable) return { outcome: 'ADVANCED', inspected: after };
+        if (contentChanged && actionable) return { outcome: 'ADVANCED', inspected: after };
         if (!changed && (after.validationErrors ?? []).length > 0) return { outcome: 'REJECTED', inspected: after };
         if (Date.now() >= deadline) return { outcome: changed ? 'ADVANCED' : 'STALLED', inspected: after };
         await page.waitForTimeout(stepAdvancePollMs);
@@ -3086,10 +3093,9 @@ export class BrowserWorker {
           && !inspected.securitySignals?.emailVerificationPresent) {
         const revealLoc = await resolveControlLocator(page, inspected.applyRevealButton.selector, inspected.applyRevealButton.frameIndex);
         await this.#retry(() => revealLoc.click());
-        await page.waitForLoadState('domcontentloaded').catch(() => {});
-        await page.waitForTimeout(150);
-        this.#assertUniversalIdentity(page, plan);
-        inspected = await inspectLiveFormDom(page);
+        // The form may mount on a later task (a client-side route, an async load): wait for the page to show it,
+        // or anything else, rather than looking once after a fixed pause.
+        inspected = (await awaitStepAdvance(inspected)).inspected;
       }
 
       const sec = inspected.securitySignals ?? {};
@@ -3548,10 +3554,10 @@ export class BrowserWorker {
 
       if (inspected.nextButton?.selector) {
         const leavingUrl = sanitizeUrl(page.url());
-        const beforeFingerprint = stepFingerprint(inspected);
+        const beforeStep = inspected;
         const nextLoc = await resolveControlLocator(page, inspected.nextButton.selector, inspected.nextButton.frameIndex);
         await this.#retry(() => nextLoc.click());
-        const advance = await awaitStepAdvance(beforeFingerprint);
+        const advance = await awaitStepAdvance(beforeStep);
         if (advance.outcome === 'ADVANCED') {
           completedPages.add(pageLoop);
           await this.#reportUniversalPhase(plan, pageLoop * 10 + 3, `phase-completed-p${pageLoop}`, 'COMPLETED', {
