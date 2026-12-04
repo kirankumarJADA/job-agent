@@ -144,11 +144,50 @@ class DiscoveryQualityBenchmarkTest {
         assertThat(broken.zeroYieldStreak()).isZero();
         assertThat(broken.classification()).isEqualTo(DiscoveryQualityService.Classification.IMPORTER_DEFECT);
         assertThat(deferred.zeroYieldStreak()).isZero();
-        assertThat(deferred.recommendedAction()).isNotEqualTo("DISABLE");
+        assertThat(deferred.classification()).as("no listing was ever judged")
+                .isEqualTo(DiscoveryQualityService.Classification.INSUFFICIENT_EVIDENCE);
+        assertThat(deferred.recommendedAction()).isEqualTo("KEEP_ENABLED");
 
         Map<String, Object> enforced = service.enforceQualityPolicy(2, true);
         assertThat(enforced.get("disabled_source_ids")).isEqualTo(List.of());
         assertThat(enforced.get("defective_source_ids")).isEqualTo(List.of(brokenParser));
+        assertThat(enforced.get("downgraded_source_ids")).as("a deferred source is not degraded").isEqualTo(List.of());
         verify(db, never()).update(contains("set enabled = false"), any(), any());
+    }
+
+    @Test
+    void anOutageOrRateLimitIsReportedAsTheSourceBeingUnavailableNotAsAnImporterDefect() {
+        JdbcTemplate db = mock(JdbcTemplate.class);
+        UUID throttled = UUID.fromString("00000000-0000-7000-8000-000000000021");
+        UUID timedOut = UUID.fromString("00000000-0000-7000-8000-000000000022");
+        UUID malformed = UUID.fromString("00000000-0000-7000-8000-000000000023");
+        Instant now = Instant.parse("2026-12-04T12:00:00Z");
+        when(db.queryForList(contains("from job_sources"))).thenReturn(List.of(
+                Map.of("id", throttled, "kind", "ARBEITNOW", "org_identifier", "de", "display_name", "Arbeitnow", "enabled", true, "policy", "POLITE"),
+                Map.of("id", timedOut, "kind", "WORKDAY", "org_identifier", "acme", "display_name", "Acme", "enabled", true, "policy", "POLITE"),
+                Map.of("id", malformed, "kind", "JOBVITE", "org_identifier", "acme", "display_name", "Acme", "enabled", true, "policy", "POLITE")));
+        String nothing = "{\"listed\":0,\"created\":0,\"updated\":0,\"unchanged\":0,\"duplicates\":0}";
+        when(db.queryForList(contains("from discovery_runs"), eq(throttled), anyInt())).thenReturn(List.of(
+                Map.of("status", "failed", "failure_category", "RATE_LIMITED", "counters", nothing)));
+        when(db.queryForList(contains("from discovery_runs"), eq(timedOut), anyInt())).thenReturn(List.of(
+                Map.of("status", "failed", "failure_category", "TIMEOUT", "counters", nothing)));
+        when(db.queryForList(contains("from discovery_runs"), eq(malformed), anyInt())).thenReturn(List.of(
+                Map.of("status", "failed", "failure_category", "MALFORMED_RESPONSE", "counters", nothing)));
+        for (UUID id : List.of(throttled, timedOut, malformed)) {
+            when(db.queryForList(contains("from jobs where deleted_at is null and source_id = ?"), eq(id))).thenReturn(List.of());
+        }
+        when(db.queryForList(contains("select posted_at, last_seen_at from jobs where deleted_at is null"))).thenReturn(List.of());
+
+        var report = new DiscoveryQualityService(db, 2).benchmark(10, now);
+        var byId = new java.util.HashMap<UUID, DiscoveryQualityService.SourceQualityReport>();
+        report.sources().forEach(s -> byId.put(s.sourceId(), s));
+
+        for (UUID unavailable : List.of(throttled, timedOut)) {
+            assertThat(byId.get(unavailable).classification()).as("source %s", unavailable)
+                    .isEqualTo(DiscoveryQualityService.Classification.SOURCE_UNAVAILABLE);
+            assertThat(byId.get(unavailable).recommendedAction()).isEqualTo("RETRY_LATER");
+        }
+        assertThat(byId.get(malformed).classification()).as("a response the importer could not read is still a defect")
+                .isEqualTo(DiscoveryQualityService.Classification.IMPORTER_DEFECT);
     }
 }

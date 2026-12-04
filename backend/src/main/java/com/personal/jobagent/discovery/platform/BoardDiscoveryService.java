@@ -945,8 +945,12 @@ public class BoardDiscoveryService {
         counts.put("verified_count", resolvedEmployerUrl);
         counts.put("rejection_reasons", rejectionReasons);
 
+        // Listings found but every check deferred to a later run (budget or the site's allowance): nothing was judged.
+        boolean allDeferred = kind.isAggregator() && intCount(counts, "listed") > 0 && sampleSize == 0
+                && intCount(counts, "deferred") > 0;
         String verificationOutcome = !ok ? failure.name()
                 : noVerifiableListings ? "NO_VERIFIABLE_LISTINGS"
+                : allDeferred ? "DEFERRED"
                 : (kind.isAggregator() && resolvedEmployerUrl == 0 ? "EMPTY_LISTING" : "VERIFIED");
         String sourceHealth = noVerifiableListings ? "NO_VERIFIABLE_LISTINGS" : (ok ? "HEALTHY" : "DEGRADED");
         counts.put("verification_outcome", verificationOutcome);

@@ -45,7 +45,11 @@ public class DiscoveryQualityService {
         HEALTHY,
         SOURCE_QUALITY_DEGRADED,
         IMPORTER_DEFECT,
-        NO_RUNS
+        NO_RUNS,
+        /** The latest run failed for a reason outside the importer (outage, timeout, rate limit) and yielded nothing. */
+        SOURCE_UNAVAILABLE,
+        /** Runs found listings but judged none of them (every check deferred), so they prove nothing either way. */
+        INSUFFICIENT_EVIDENCE
     }
 
     public record FreshnessSummary(
@@ -312,7 +316,8 @@ public class DiscoveryQualityService {
         Classification classification = classify(runs.size(), latestFailure, runsWithParserDefect,
                 detailFailures, listed, usableJobs, verified, zeroYieldStreak);
         String action = switch (classification) {
-            case HEALTHY, NO_RUNS -> "KEEP_ENABLED";
+            case HEALTHY, NO_RUNS, INSUFFICIENT_EVIDENCE -> "KEEP_ENABLED";
+            case SOURCE_UNAVAILABLE -> "RETRY_LATER";
             case IMPORTER_DEFECT -> "INVESTIGATE_IMPORTER";
             case SOURCE_QUALITY_DEGRADED -> zeroYieldStreak >= defaultZeroYieldThreshold ? "DISABLE" : "DOWNGRADE";
         };
@@ -331,11 +336,18 @@ public class DiscoveryQualityService {
                 || (detailFailures > 0 && usableJobs == 0 && listed > 0 && zeroYieldStreak == 0)) {
             return Classification.IMPORTER_DEFECT;
         }
-        if (zeroYieldStreak > 0 || (listed > 0 && usableJobs == 0 && verified == 0 && latestFailure == null)) {
+        // Only runs that judged their listings form the streak, so only they can prove a source low-yield.
+        if (zeroYieldStreak > 0) {
             return Classification.SOURCE_QUALITY_DEGRADED;
         }
+        // Listings were found but none was judged (every check deferred): no evidence either way.
+        if (listed > 0 && usableJobs == 0 && verified == 0 && latestFailure == null) {
+            return Classification.INSUFFICIENT_EVIDENCE;
+        }
+        // Importer-defect categories were classified above; any other failure is the source being unreachable,
+        // slow or rate-limiting, which is not the importer's fault.
         if (latestFailure != null && usableJobs == 0) {
-            return Classification.IMPORTER_DEFECT;
+            return Classification.SOURCE_UNAVAILABLE;
         }
         return Classification.HEALTHY;
     }

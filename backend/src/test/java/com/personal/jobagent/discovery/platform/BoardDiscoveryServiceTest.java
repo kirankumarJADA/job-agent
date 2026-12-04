@@ -547,7 +547,9 @@ class BoardDiscoveryServiceTest {
                 Map.of(), null, null, null, 65_000L);
 
         assertThat(first.ok()).isTrue();
-        assertThat(first.counts()).containsEntry("deferred_site_limit", 3);
+        assertThat(first.counts()).containsEntry("deferred_site_limit", 3)
+                .as("listings were found but none was checked: deferred, not an empty listing")
+                .containsEntry("verification_outcome", "DEFERRED").containsEntry("sample_size", 0);
         assertThat(second.ok()).as(second.failureCategory() + " " + second.failureDetail()).isTrue();
         assertThat(waits).singleElement().satisfies(ms -> assertThat(ms).isGreaterThanOrEqualTo(60_000L));
         assertThat(requestsSentWhenWaiting).as("the second listing waited before its first request was sent")
