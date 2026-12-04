@@ -181,5 +181,32 @@ class V074DiscoveryDestinationMigrationIT {
         assertThat(String.valueOf(tsentaHealth.get("detail"))).contains("410");
         assertThat(jdbc.queryForObject("select health->>'status' from job_sources where id = ?", String.class, greenhouse))
                 .isEqualTo("ok");
+
+        // V075: existing observations are given no invented detail time, so the first run after deploy treats their
+        // postings as needing a fresh detail check (BoardDiscoveryService#knownExternalIds needs a detail time within
+        // a day), while observations written from now on carry one.
+        flyway("75").migrate();
+        assertThat(jdbc.queryForObject("select last_detail_at from job_source_observations where job_id = ?",
+                Timestamp.class, unusedArbeitnow)).isNull();
+        assertThat(jdbc.queryForObject("""
+                select count(*) from job_source_observations
+                where source_id = ? and source_status = 'SEEN' and last_detail_at > now() - interval '1 day'
+                """, Integer.class, arbeitnow)).as("no posting counts as freshly detailed after V075").isZero();
+        UUID fresh = UUID.randomUUID();
+        jdbc.update("""
+                insert into job_source_observations (id, job_id, source_type, provider, source_url, external_job_id,
+                    content_hash, extraction_hash, extraction_confidence, last_seen_at, source_id, source_status)
+                values (?, ?, 'JOB_SOURCE', ?, ?, 'obs-new', 'h', 'h', 1.0, now(), ?, 'SEEN')
+                """, fresh, adzunaEmployer, "job-source:" + adzuna, "https://www.adzuna.co.uk/land/ad/9", adzuna);
+        assertThat(jdbc.queryForObject("select last_detail_at from job_source_observations where id = ?",
+                Timestamp.class, fresh)).isNotNull();
+        before.forEach((id, original) -> assertThat(state(id)).as("job %s after V075", id).isEqualTo(original));
+
+        // Flyway applies each version once: running the chain again changes nothing and the checksums still match.
+        assertThat(flyway("75").migrate().migrationsExecuted).isZero();
+        flyway("75").validate();
+        assertThat(jdbc.queryForList("""
+                select version, success from flyway_schema_history where version in ('074', '075') order by installed_rank
+                """)).extracting(row -> row.get("version") + ":" + row.get("success")).containsExactly("074:true", "075:true");
     }
 }

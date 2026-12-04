@@ -126,4 +126,58 @@ class DomainRateLimiterTest {
         assertThat(checks.getBurstCapacity()).as("no burst of checks").isEqualTo(1);
         assertThat(defaults.window("boards.greenhouse.io")).isEmpty();
     }
+
+    @Test
+    void sustainedRateLimitingHalvesThePaceToItsFloorForThatSiteAloneAndRecoversOnlyGradually() {
+        DomainRateLimiter.TokenBucket throttled = limiter.bucket("throttled.example");
+        DomainRateLimiter.TokenBucket other = limiter.bucket("other.example");
+        double base = throttled.getBaseRequestsPerSec();
+
+        double previous = throttled.getCurrentRequestsPerSec();
+        for (int i = 0; i < 6; i++) {
+            limiter.onRateLimited("throttled.example");
+            double now = throttled.getCurrentRequestsPerSec();
+            assertThat(now).as("each 429 lowers the pace until the floor").isLessThanOrEqualTo(previous);
+            previous = now;
+        }
+        assertThat(throttled.getCurrentRequestsPerSec()).as("the pace never drops to zero").isEqualTo(0.5);
+        assertThat(throttled.isBackingOff()).as("a 429 starts a cooldown").isTrue();
+        assertThat(throttled.tryAcquire()).as("no request during the cooldown").isFalse();
+        assertThat(other.getCurrentRequestsPerSec()).as("another site keeps its own pace").isEqualTo(base);
+        assertThat(other.tryAcquire()).isTrue();
+
+        // Recovery is additive: one step per three consecutive successes, never back above the base pace.
+        for (int i = 0; i < 2; i++) throttled.onSuccess();
+        assertThat(throttled.getCurrentRequestsPerSec()).isEqualTo(0.5);
+        throttled.onSuccess();
+        assertThat(throttled.getCurrentRequestsPerSec()).isEqualTo(1.0);
+        for (int i = 0; i < 100; i++) throttled.onSuccess();
+        assertThat(throttled.getCurrentRequestsPerSec()).isEqualTo(base);
+    }
+
+    @Test
+    void concurrentWorkersSharingASiteNeverTakeMoreThanItsBucketHolds() throws Exception {
+        DomainRateLimiter.TokenBucket shared = limiter.bucket("shared.example");
+        shared.configure(0.0001, 10); // practically no refill during the test: only the burst can be spent
+        java.util.concurrent.atomic.AtomicInteger granted = new java.util.concurrent.atomic.AtomicInteger();
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        List<Thread> workers = new ArrayList<>();
+        for (int w = 0; w < 8; w++) {
+            Thread t = new Thread(() -> {
+                try {
+                    start.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                for (int i = 0; i < 50; i++) if (shared.tryAcquire()) granted.incrementAndGet();
+            });
+            workers.add(t);
+            t.start();
+        }
+        start.countDown();
+        for (Thread t : workers) t.join(10_000);
+
+        assertThat(granted.get()).as("8 workers x 50 attempts against a burst of 10").isEqualTo(10);
+    }
 }

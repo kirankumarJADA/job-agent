@@ -1,0 +1,93 @@
+# Rule tests for alerts.yml: promtool test rules alerts.test.yml
+# They prove when each alert fires and clears on synthetic series; they do not prove delivery.
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  # One run every 15 minutes for 10 hours.
+  - interval: 15m
+    input_series:
+      # Every Workday run fails: alert.
+      - series: 'app_discovery_runs_total{kind="WORKDAY",mode="SCHEDULED",status="failed"}'
+        values: '0+1x40'
+      - series: 'app_discovery_runs_total{kind="WORKDAY",mode="SCHEDULED",status="ok"}'
+        values: '0x40'
+      # Lever fails sometimes but also succeeds: no alert.
+      - series: 'app_discovery_runs_total{kind="LEVER",mode="SCHEDULED",status="failed"}'
+        values: '0+1x40'
+      - series: 'app_discovery_runs_total{kind="LEVER",mode="SCHEDULED",status="ok"}'
+        values: '0+1x40'
+      # Arbeitnow defers most listings to later runs; a deferring run still ends ok: no alert.
+      - series: 'app_discovery_runs_total{kind="ARBEITNOW",mode="SCHEDULED",status="ok"}'
+        values: '0+1x40'
+      # A run that stored some jobs before its provider failed is degraded, not failed: no alert.
+      - series: 'app_discovery_runs_total{kind="FREEHIRE",mode="SCHEDULED",status="degraded"}'
+        values: '0+1x40'
+      - series: 'up{job="job-agent-backend"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 8h
+        alertname: DiscoveryPlatformFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              kind: WORKDAY
+            exp_annotations:
+              summary: "Discovery for WORKDAY has failed every run for 6 hours"
+      - eval_time: 8h
+        alertname: DiscoveryStalled
+        exp_alerts: []
+      - eval_time: 8h
+        alertname: BackendDown
+        exp_alerts: []
+
+  # Workday fails for 7 hours, then recovers: the alert fires, then clears once successful runs return.
+  - interval: 15m
+    input_series:
+      - series: 'app_discovery_runs_total{kind="WORKDAY",mode="SCHEDULED",status="failed"}'
+        values: '0+1x28 28x20'
+      - series: 'app_discovery_runs_total{kind="WORKDAY",mode="SCHEDULED",status="ok"}'
+        values: '0x28 1+1x20'
+    alert_rule_test:
+      - eval_time: 7h
+        alertname: DiscoveryPlatformFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              kind: WORKDAY
+            exp_annotations:
+              summary: "Discovery for WORKDAY has failed every run for 6 hours"
+      - eval_time: 8h
+        alertname: DiscoveryPlatformFailing
+        exp_alerts: []
+
+  # No run completes for 28 hours, and the backend stops answering at the end. Sampled every minute: with
+  # sparser samples the 5-minute lookback would leave gaps that keep resetting the 5-minute "for".
+  - interval: 1m
+    input_series:
+      - series: 'app_discovery_runs_total{kind="WORKDAY",mode="SCHEDULED",status="ok"}'
+        values: '5x1700'
+      - series: 'up{job="job-agent-backend"}'
+        values: '1x1660 0x40'
+    alert_rule_test:
+      - eval_time: 27h
+        alertname: DiscoveryStalled
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "No discovery run has completed in the last 24 hours"
+      # Down since 27h41m: three minutes later it is still within the 5-minute "for".
+      - eval_time: 27h44m
+        alertname: BackendDown
+        exp_alerts: []
+      - eval_time: 28h
+        alertname: BackendDown
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              job: job-agent-backend
+            exp_annotations:
+              summary: "Backend metrics endpoint has not answered for 5 minutes"
