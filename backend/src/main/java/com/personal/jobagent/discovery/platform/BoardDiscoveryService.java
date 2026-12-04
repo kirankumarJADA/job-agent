@@ -253,6 +253,11 @@ public class BoardDiscoveryService {
         rateLimiter.setSleeper(sleeper);
     }
 
+    /** Test seam: the time source of rate-limit buckets created after this call. */
+    void setRateLimiterClock(java.util.function.LongSupplier clock) {
+        rateLimiter.setBucketClock(clock);
+    }
+
     /** Whether this persisted kind is a board platform with a registered adapter. */
     public boolean isRunnable(String kind) {
         return PlatformKind.lookup(kind).flatMap(registry::adapter).isPresent();

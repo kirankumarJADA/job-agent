@@ -43,6 +43,7 @@ public class DomainRateLimiter {
     }
 
     public static final class TokenBucket {
+        private final LongSupplier clock;
         private final String domain;
         private volatile double baseRequestsPerSec;
         private volatile int burstCapacity;
@@ -61,6 +62,12 @@ public class DomainRateLimiter {
         private int consecutiveRateLimits;
 
         public TokenBucket(String domain, RateLimitConfig config) {
+            this(domain, config, System::nanoTime);
+        }
+
+        /** {@code clock} is the bucket's time source in nanoseconds; production uses {@link System#nanoTime()}. */
+        TokenBucket(String domain, RateLimitConfig config, LongSupplier clock) {
+            this.clock = clock;
             this.domain = domain;
             this.baseRequestsPerSec = config.requestsPerSec();
             this.burstCapacity = config.burstCapacity();
@@ -73,7 +80,7 @@ public class DomainRateLimiter {
 
             this.currentRequestsPerSec = this.baseRequestsPerSec;
             this.tokens = this.burstCapacity;
-            this.lastRefillNanos = System.nanoTime();
+            this.lastRefillNanos = clock.getAsLong();
             this.backoffUntilNanos = 0L;
             this.consecutiveSuccesses = 0;
             this.consecutiveRateLimits = 0;
@@ -94,7 +101,7 @@ public class DomainRateLimiter {
          * The lock is held only during calculation; actual sleeping is performed outside the lock.
          */
         public synchronized long reserve(long deadlineNanos) {
-            long now = System.nanoTime();
+            long now = clock.getAsLong();
             long effectiveStart;
 
             if (now < backoffUntilNanos) {
@@ -146,7 +153,7 @@ public class DomainRateLimiter {
         }
 
         public synchronized boolean tryAcquire() {
-            long now = System.nanoTime();
+            long now = clock.getAsLong();
             if (now < backoffUntilNanos) {
                 return false;
             }
@@ -174,7 +181,7 @@ public class DomainRateLimiter {
             currentRequestsPerSec = Math.max(minRequestsPerSec, currentRequestsPerSec * backoffMultiplier);
             // Exponential penalty cooldown backoff
             long backoffMs = Math.min(maxBackoffMs, baseBackoffMs * (1L << Math.min(consecutiveRateLimits - 1, 4)));
-            backoffUntilNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(backoffMs);
+            backoffUntilNanos = clock.getAsLong() + TimeUnit.MILLISECONDS.toNanos(backoffMs);
             lastRefillNanos = backoffUntilNanos;
         }
 
@@ -195,14 +202,14 @@ public class DomainRateLimiter {
         public synchronized void reset() {
             this.currentRequestsPerSec = this.baseRequestsPerSec;
             this.tokens = this.burstCapacity;
-            this.lastRefillNanos = System.nanoTime();
+            this.lastRefillNanos = clock.getAsLong();
             this.backoffUntilNanos = 0L;
             this.consecutiveSuccesses = 0;
             this.consecutiveRateLimits = 0;
         }
 
         public synchronized double getAvailableTokens() {
-            long now = System.nanoTime();
+            long now = clock.getAsLong();
             if (now > lastRefillNanos && now >= backoffUntilNanos) {
                 double elapsedSec = (now - lastRefillNanos) / 1_000_000_000.0;
                 return Math.min(burstCapacity, tokens + (elapsedSec * currentRequestsPerSec));
@@ -223,7 +230,7 @@ public class DomainRateLimiter {
         }
 
         public synchronized boolean isBackingOff() {
-            return System.nanoTime() < backoffUntilNanos;
+            return clock.getAsLong() < backoffUntilNanos;
         }
 
         public String getDomain() {
@@ -350,6 +357,8 @@ public class DomainRateLimiter {
     private final ConcurrentHashMap<String, RequestWindow> windows = new ConcurrentHashMap<>();
     private volatile RateLimitConfig defaultConfig;
     private volatile SafeHttpClient.Sleeper sleeper;
+    /** Time source for buckets created from now on; tests freeze it, production uses {@link System#nanoTime()}. */
+    private volatile LongSupplier bucketClock = System::nanoTime;
 
     public DomainRateLimiter() {
         this(RateLimitConfig.defaults(), Thread::sleep);
@@ -433,7 +442,7 @@ public class DomainRateLimiter {
         String canonical = canonicalDomain(domainOrHost);
         return buckets.computeIfAbsent(canonical, d -> {
             RateLimitConfig cfg = domainConfigs.getOrDefault(d, defaultConfig);
-            return new TokenBucket(d, cfg);
+            return new TokenBucket(d, cfg, bucketClock);
         });
     }
 
@@ -463,6 +472,11 @@ public class DomainRateLimiter {
 
     public void onSuccess(String domainOrHost) {
         bucket(domainOrHost).onSuccess();
+    }
+
+    /** Test seam: the time source of buckets created after this call. */
+    void setBucketClock(LongSupplier clock) {
+        this.bucketClock = clock;
     }
 
     public void setSleeper(SafeHttpClient.Sleeper sleeper) {

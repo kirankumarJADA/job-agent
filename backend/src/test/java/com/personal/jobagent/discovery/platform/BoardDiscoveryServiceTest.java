@@ -1610,6 +1610,10 @@ class BoardDiscoveryServiceTest {
     void tokenBucketEnforcesDelaysWhenBurstCapacityExhausted() {
         List<Long> sleeps = new ArrayList<>();
         service.setRateLimiterSleeper(sleeps::add);
+        // The recording sleeper does not pass time, so time stands still for the bucket too: each wait is exactly
+        // the deficit, independent of how long the JVM takes between requests under load.
+        long frozen = System.nanoTime();
+        service.setRateLimiterClock(() -> frozen);
         // 5 req/sec = 200ms spacing, burst capacity = 1
         service.configureDomainRateLimit(PlatformKind.GEM, 5.0, 1);
 
