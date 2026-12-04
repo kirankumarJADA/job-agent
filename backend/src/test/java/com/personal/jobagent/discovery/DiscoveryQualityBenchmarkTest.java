@@ -107,4 +107,48 @@ class DiscoveryQualityBenchmarkTest {
         verify(db).update(contains("set enabled = false"), eq(2), eq(lowYieldSrc));
         verify(db, never()).update(any(), anyInt(), eq(healthySrc));
     }
+
+    @Test
+    void failedOrDeferredChecksNeverCountAsLowYieldSoTheyCannotDisableASourceOrHideADefect() {
+        JdbcTemplate db = mock(JdbcTemplate.class);
+        UUID brokenParser = UUID.fromString("00000000-0000-7000-8000-000000000011");
+        UUID deferredOnly = UUID.fromString("00000000-0000-7000-8000-000000000012");
+        Instant now = Instant.parse("2026-12-04T12:00:00Z");
+
+        when(db.queryForList(contains("from job_sources"))).thenReturn(List.of(
+                Map.of("id", brokenParser, "kind", "WORKDAY", "org_identifier", "acme", "display_name", "Acme", "enabled", true, "policy", "POLITE"),
+                Map.of("id", deferredOnly, "kind", "ARBEITNOW", "org_identifier", "de", "display_name", "Arbeitnow", "enabled", true, "policy", "POLITE")));
+        // Every detail page failed to parse: the run itself succeeded, but nothing was judged.
+        String parserFailing = """
+                {"listed":20,"created":0,"updated":0,"unchanged":0,"duplicates":0,"detail_failures":20}
+                """;
+        when(db.queryForList(contains("from discovery_runs"), eq(brokenParser), anyInt())).thenReturn(List.of(
+                Map.of("status", "ok", "counters", parserFailing), Map.of("status", "ok", "counters", parserFailing),
+                Map.of("status", "ok", "counters", parserFailing)));
+        // The site's allowance left no room: every listing was deferred to the next run, none was checked.
+        String allDeferred = """
+                {"listed":300,"created":0,"updated":0,"unchanged":0,"duplicates":0,"deferred":300,"deferred_site_limit":300}
+                """;
+        when(db.queryForList(contains("from discovery_runs"), eq(deferredOnly), anyInt())).thenReturn(List.of(
+                Map.of("status", "ok", "counters", allDeferred), Map.of("status", "ok", "counters", allDeferred),
+                Map.of("status", "ok", "counters", allDeferred)));
+        when(db.queryForList(contains("from jobs where deleted_at is null and source_id = ?"), eq(brokenParser))).thenReturn(List.of());
+        when(db.queryForList(contains("from jobs where deleted_at is null and source_id = ?"), eq(deferredOnly))).thenReturn(List.of());
+        when(db.queryForList(contains("select posted_at, last_seen_at from jobs where deleted_at is null"))).thenReturn(List.of());
+
+        DiscoveryQualityService service = new DiscoveryQualityService(db, 2);
+        var report = service.benchmark(10, now);
+        var broken = report.sources().stream().filter(s -> s.sourceId().equals(brokenParser)).findFirst().orElseThrow();
+        var deferred = report.sources().stream().filter(s -> s.sourceId().equals(deferredOnly)).findFirst().orElseThrow();
+
+        assertThat(broken.zeroYieldStreak()).isZero();
+        assertThat(broken.classification()).isEqualTo(DiscoveryQualityService.Classification.IMPORTER_DEFECT);
+        assertThat(deferred.zeroYieldStreak()).isZero();
+        assertThat(deferred.recommendedAction()).isNotEqualTo("DISABLE");
+
+        Map<String, Object> enforced = service.enforceQualityPolicy(2, true);
+        assertThat(enforced.get("disabled_source_ids")).isEqualTo(List.of());
+        assertThat(enforced.get("defective_source_ids")).isEqualTo(List.of(brokenParser));
+        verify(db, never()).update(contains("set enabled = false"), any(), any());
+    }
 }

@@ -286,7 +286,12 @@ public class DiscoveryQualityService {
             }
 
             long usable = runCreated + runUpdated + runUnchanged;
-            boolean cleanZeroYield = failureCat == null && runListed > 0
+            // Only a run that actually judged its listings can prove a source low-yield. A run whose detail checks
+            // failed (a parser defect or an outage) or that deferred its work unchecked proves nothing about the
+            // source, so it ends the streak instead of extending it towards an automatic disable.
+            boolean judged = runDetailFail == 0
+                    && (runSample > 0 || (num(c, "deferred") == 0 && num(c, "deferred_site_limit") == 0));
+            boolean cleanZeroYield = failureCat == null && runListed > 0 && judged
                     && ("NO_VERIFIABLE_LISTINGS".equals(text(c, "verification_outcome")) || (usable == 0 && runResolved == 0));
             if (streakOpen) {
                 if (cleanZeroYield) zeroYieldStreak++;

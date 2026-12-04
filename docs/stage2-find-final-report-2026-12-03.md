@@ -102,3 +102,95 @@ Each of the 8 previously `UNVERIFIED` ATS platforms was probed live on 2026-12-0
 - **Live public-board suite (`PlatformLiveIT`, `-Dlive.discovery=true`):** `30/30` passed (`26` ATS boards including `BambooHR`, `Polymer`, `ADP`, `CareerPlug`, and `Hireology` + `FreeHire` board listing + `FreeHire` bounded adaptive probe + `Greenhouse FREENOW` non-JSON-LD extraction + `Tsenta` HTTP 410 `NOT_FOUND`).
 - **Docker/Testcontainers integration tests (`mvn -B verify`):** Local Docker daemon unavailable on Windows host; full IT suite (including `DiscoveryQualityBenchmarkIT`) verified via GitHub Actions CI on `feat/stage2-find-evidence`.
 
+---
+
+## 7. Review and completion pass (2026-12-04)
+
+`5b92990` was reviewed before any change:
+- **New adapters** (BambooHR, Polymer, ADP, CareerPlug, Hireology) build provider-hosted posting URLs from each platform's own public URL scheme, as the existing ATS adapters do. They are authoritative sources, and no employer URL is guessed.
+- **Greenhouse employer extraction** applies only to hosted Greenhouse postings with an ATS key. The destination is still verified by `EmployerDestination` on the page itself.
+- **Quality endpoints** sit under `/api/v1/sources/**`, which `SecurityConfig` restricts to OPERATOR and ADMIN.
+
+One defect was found and fixed in `DiscoveryQualityService`. A run whose detail checks failed, or that deferred all its listings unchecked, counted as a "clean zero-yield" run. Two harms followed:
+- A source whose parser broke was classified `SOURCE_QUALITY_DEGRADED` instead of `IMPORTER_DEFECT`.
+- `POST /api/v1/sources/quality/enforce?disableDegraded=true` could disable it, along with a source that was merely rate-deferred.
+
+Such a run now ends the zero-yield streak. The regression test `DiscoveryQualityBenchmarkTest#failedOrDeferredChecksNeverCountAsLowYieldSoTheyCannotDisableASourceOrHideADefect` fails against the old rule.
+
+Alert rules were added to the existing observability stack (`infra/grafana/provisioning/alerts.yml`, loaded by `infra/docker-compose.obs.yml`): backend down, a platform failing every run for 6 hours, and no discovery run for 24 hours.
+
+## 8. Stage 2 acceptance matrix
+
+| | Criterion | Status | Evidence |
+|---|---|---|---|
+| A | Discovery coverage | **PASS** (code), live coverage partial | 30 ATS kinds + 4 aggregators registered through `PlatformRegistry`. `PlatformLiveIT` 30/30 live (2026-12-03). Bounded pages, details and requests per run (`max-pages` 50, `max-details-per-run` 150, `max-requests-per-run` 400). Generic URL importer with RFC 9309 robots (`5d3d06d`). Unsupported sites are reported, never guessed: BrassRing, Dover and Dayforce BLOCKED; SAP SuccessFactors UNVERIFIED; Tsenta 410. |
+| B | Normalisation | **PASS** | `NormalizedJob` keeps missing fields null. Adapter fixture tests (`PlatformAdapterFixtureTest`) and live parse checks per board. `job_source_observations` keeps source id, external id, source URL and verified URL. |
+| C | Employer URL verification | **PASS** | `EmployerDestination` for aggregator and generic paths, third-party job sites rejected, SSRF guard, redirect validation, robots and rate limits. MATCH reads only through `findForDiscoveryMatch` (verified, fresh, not third-party). Covered by `EmployerDestinationTest`, `DiscoveryOrchestratorTest`, `OurOwnWebScraperSsrfTest`, `OurOwnWebScraperCrawlTest` and `CrossSourceDiscoveryIT`; mutation-checked. |
+| D | Dedup and identity | **PASS** | `CrossSourceDiscoveryIT`: cross-source merge with both provenances, promotion, distinct roles kept apart, idempotent re-ingest, concurrent ingestion creating one job. Live repeat runs (Arbeitnow, FreeHire) created no duplicates. |
+| E | Freshness and lifecycle | **PASS** (tests), production NOT VERIFIED | Unlisting only after a complete listing with no deferral or detail failure. Aggregator outage cannot remove a job. Re-observed archived jobs revive. Candidate history is kept by V074. `last_detail_at` (V075) bounds re-verification. |
+| F | Scheduling and reliability | **PASS** (tests), multi-instance production run BLOCKED | Atomic claim lease (`scheduled_owner`/`scheduled_until`); search-plan heartbeat and fencing (`SearchPlanConcurrencyAndRecoveryIT` 15/15, including competing schedulers in separate contexts on PostgreSQL 16). Retries with backoff, jitter and `Retry-After` in `SafeHttpClient`; shared `DomainRateLimiter`. |
+| G | Quality and source health | **PASS** after the fix above | `DiscoveryQualityService` (yield, verification rate, duplicates, freshness, rejection reasons, defect vs low quality); `DiscoveryQualityBenchmarkTest` and `DiscoveryQualityBenchmarkIT`; operator-only endpoints. |
+| H | Stage 3 handoff | **PASS**, one limitation | See section 9. |
+
+BLOCKED, needing access outside the code:
+- Adzuna live (operator keys).
+- Production deploy and migration of V074/V075.
+- Multi-instance scheduling against the production database.
+- Production alerting (no production Prometheus exists).
+
+## 9. Stage 3 handoff contract
+
+1. **Event.** Each insert or meaningful update writes `job.discovered` to the outbox in the same transaction as the job row. The payload is `{job_id, action, source_id}`, where `action` is `INSERTED`, `UPDATED` or a rate-limited `TOUCHED`. `OutboxProcessor` retries in order and dead-letters. Tests: `JobDiscoveryServiceTest`, `OutboxDiscoveryExclusionIT`, `DiscoveryToApplicationIT`.
+2. **Read.** MATCH obtains a job only through `JobRepository.findForDiscoveryMatch(id)`, which returns a `JobRecord` only when:
+   - the job is not deleted or archived;
+   - it was seen within 30 days;
+   - its `application_url` is present and is not a third-party job site;
+   - for aggregator and generic-web sources, that URL was verified by a current observation.
+
+   Otherwise it returns empty.
+3. **Fields** (`JobRecord`):
+   - id, source id, external id, company id and raw company name;
+   - title, location, city, country, remote type, employment type, experience level;
+   - salary min, max and currency;
+   - description, extracted skills;
+   - verified `applicationUrl`, provenance `canonicalUrl`;
+   - `postedAt`, status.
+
+   Fields a source does not supply stay null.
+
+   **Limitation:** freshness timestamps (`first_seen_at`, `last_seen_at`, `last_detail_at`), `salary_period` and per-source verification status are enforced by the gate above but not carried in `JobRecord`. A consumer that needs them must read `jobs` and `job_source_observations`. Adding them changes a record that downstream code constructs, so that is left to Stage 3.
+
+## 10. Production rollout and rollback (not executed; each step needs approval)
+
+Facts from the repository:
+- **Backend** is deployed to Render as a Docker image (`backend/Dockerfile`) configured in the Render dashboard, with no `render.yaml`. Whether a merge to `master` auto-deploys is a Render dashboard setting: **check it before merging.**
+- **Frontend** is on Vercel (`frontend/vercel.json`).
+- **CI** (`.github/workflows/ci.yml`) tests only; it does not deploy.
+- **The prod profile sets `spring.flyway.enabled: true`**, so V074 and V075 run automatically when the new image starts. Deploying is migrating.
+
+Steps:
+1. **Gate 1 (approval):** turn off Render auto-deploy for the backend, or confirm it is off, so that merging PR #29 cannot migrate production by itself.
+2. **Backup:** take a Supabase backup or point-in-time recovery mark, and confirm it can be restored to a scratch database.
+3. **Pre-migration counts** (read-only): `select count(*) from jobs where deleted_at is null`, plus the count V074 will hide. That count is the V074 predicate run as a `select`: aggregator source, aggregator-host `application_url`, no applications, CV versions, cover letters, answers, ATS analyses, bookmarks or auto-apply items. Also record each table holding candidate history.
+4. **Gate 2 (approval):** merge PR #29, then deploy that commit manually.
+5. **After migration:**
+   - `flyway_schema_history` shows 74 and 75 successful.
+   - Hidden jobs equal the pre-count.
+   - No job referenced by `applications`, `cv_versions`, `cover_letters`, `application_answers`, `resume_ats_analyses`, `job_bookmarks` or `auto_apply_run_items` gained `deleted_at`.
+   - Every hidden job has `application_url is null` and kept its old URL in `canonical_url`.
+   - Tsenta sources show `health.status = 'unavailable'`.
+6. **V075 first pass:** existing observations have NULL `last_detail_at`, so each source re-checks its known postings, at most 150 details and 400 requests per run, through the shared per-site rate limiter. Watch `discovery_runs` for `detail_failures`, `deferred` and HTTP 429 for the first day; a long pass resumes on the next run.
+7. **Scheduler:** run two backend instances against a production-equivalent database. Confirm that each source occurrence is claimed once (`job_sources.scheduled_owner`) and that killing one instance lets its lease expire (`scheduled_until`) and the other take over.
+8. **Monitoring:** decide where production metrics go. `/actuator/prometheus` is currently reachable **without authentication** in every profile (`/actuator/**` is `permitAll`); restrict it or protect it before relying on it.
+9. **Rollback:** Flyway has no down migrations here. Rolling back means redeploying the previous image **and** restoring the backup from step 2. The previous image alone cannot read past V075 safely: its Hibernate `ddl-auto: validate` tolerates extra columns, but V074's hidden rows would stay hidden.
+
+## 11. Verification on the final commit
+
+Local, Windows, Docker Desktop, Testcontainers PostgreSQL 16, on the code of this commit:
+- **Backend `mvn -B verify`** (23 min 16 s): 2,281 unit tests (0 failures, 6 skipped) and 563 integration tests (0 failures, 12 skipped).
+  - The 6 unit skips are Redis diagnostics that need a local Redis.
+  - The 12 integration skips are 3 external-database tests and 9 live tests that run only with `-Dlive.discovery=true`.
+  - This includes `DiscoveryQualityBenchmarkIT` 1/1, the first local run of the PostgreSQL tests added in `5b92990`.
+- **Mutation check:** the old zero-yield rule fails the new `DiscoveryQualityBenchmarkTest` case.
+- **promtool** (Prometheus v2.54.1) accepts `alerts.yml` (3 rules) and the config that loads it.
+- **Frontend, worker and email worker** are unchanged since `5b92990`, whose CI run 47166307633 passed them. The PR #29 description records the CI run on this commit.
