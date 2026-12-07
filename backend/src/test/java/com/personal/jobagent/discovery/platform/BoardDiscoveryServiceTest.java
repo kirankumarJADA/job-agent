@@ -1765,4 +1765,117 @@ class BoardDiscoveryServiceTest {
         assertThat(report.counts().get("scan_offset")).isEqualTo(33);
         verify(db).update(contains("failure_streak = failure_streak + 1"), contains("\"scan_offset\":33"), anyString(), any(), eq(SOURCE));
     }
+
+    // ---------------------------------------------------------------- bounded health check (Stage 2)
+
+    /** A whole-board listing, as Greenhouse returns it: every posting complete, one response. */
+    private static Scripted wholeBoard(int postings) {
+        Scripted a = new Scripted();
+        a.kind = PlatformKind.GREENHOUSE;
+        List<ListingEntry> entries = new ArrayList<>();
+        for (int i = 1; i <= postings; i++) entries.add(full(String.valueOf(i)));
+        a.listing = ListingResult.complete(entries, 1, null);
+        return a;
+    }
+
+    private List<String> ingestedExternalIds(int expectedCalls) {
+        ArgumentCaptor<JobDiscoveryService.IngestJobCommand> commands =
+                ArgumentCaptor.forClass(JobDiscoveryService.IngestJobCommand.class);
+        verify(ingestion, times(expectedCalls)).ingestJob(commands.capture());
+        return commands.getAllValues().stream().map(JobDiscoveryService.IngestJobCommand::externalId).toList();
+    }
+
+    private void persistedScanOffset(int offset) {
+        Map<String, Object> row = new java.util.HashMap<>();
+        row.put("default_offset", String.valueOf(offset));
+        when(db.queryForList(contains("select last_run->>'scan_offset'"), eq(SOURCE))).thenReturn(List.of(row));
+    }
+
+    @Test
+    void healthCheckProcessesAtMostFiveEntriesOfAWholeBoardListing() {
+        var report = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+
+        assertThat(ingestedExternalIds(5)).containsExactly("1", "2", "3", "4", "5");
+        assertThat(report.ingested()).hasSize(5);
+        assertThat(report.counts()).containsEntry("listed", 12).containsEntry("created", 5)
+                .containsEntry("sample_cap", 5).containsEntry("reconciliation", "SKIPPED_SAMPLE");
+        assertThat(report.complete()).as("a sample is never a complete run").isFalse();
+        assertThat(report.ok()).isTrue();
+    }
+
+    @Test
+    void healthCheckCapCountsInsertedUpdatedAndTouchedOutcomesAlike() {
+        // maxResults counts only INSERTED and UPDATED; the sample cap must also stop TOUCHED postings, which emit
+        // job.discovered too (JobDiscoveryService self-heal), so events stay bounded.
+        when(ingestion.ingestJob(any())).thenReturn(
+                new JobDiscoveryService.IngestResult(UUID.randomUUID(), "INSERTED", "d", "h"),
+                new JobDiscoveryService.IngestResult(UUID.randomUUID(), "UPDATED", "d", "h"),
+                new JobDiscoveryService.IngestResult(UUID.randomUUID(), "TOUCHED", "d", "h"));
+
+        var report = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+
+        assertThat(ingestedExternalIds(5)).hasSize(5);
+        assertThat(report.counts()).containsEntry("created", 1).containsEntry("updated", 1).containsEntry("unchanged", 3);
+    }
+
+    @Test
+    void healthCheckNeverReconcilesEvenWhenTheWholeListingFitsTheSample() {
+        var report = service.run(SOURCE, wholeBoard(3), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+
+        assertThat(ingestedExternalIds(3)).containsExactly("1", "2", "3");
+        assertThat(report.complete()).isTrue();
+        assertThat(report.counts()).containsEntry("removed", 0).containsEntry("reconciliation", "SKIPPED_SAMPLE");
+        verify(db, never()).update(contains("source_status = 'MISSING'"), any(Object[].class));
+        verify(db, never()).update(contains("set deleted_at = now()"), any(Object[].class));
+    }
+
+    @Test
+    void aConfiguredSampleCapIsHonoured() {
+        service.setHealthCheckMaxEntries(2);
+
+        service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+
+        assertThat(ingestedExternalIds(2)).containsExactly("1", "2");
+    }
+
+    @Test
+    void repeatedHealthChecksSampleTheWindowAtTheCursorAndNeverMoveIt() {
+        persistedScanOffset(7);
+
+        var first = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+        var second = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+
+        // Both samples are entries 8..12 (cursor 7): nothing is skipped and the cursor is written back unchanged.
+        assertThat(ingestedExternalIds(10)).containsExactly("8", "9", "10", "11", "12", "8", "9", "10", "11", "12");
+        assertThat(first.counts()).containsEntry("scan_offset", 7);
+        assertThat(second.counts()).containsEntry("scan_offset", 7);
+        verify(db, times(2)).update(contains("last_success_at = now()"), contains("\"scan_offset\":7"), anyString(), eq(SOURCE));
+    }
+
+    @Test
+    void aScheduledRunAfterAHealthCheckStillCoversTheWholeBoardAndReconciles() {
+        persistedScanOffset(7);
+        service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+        org.mockito.Mockito.clearInvocations(ingestion, db);
+
+        var report = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.SCHEDULED);
+
+        // Every posting, starting at the cursor the health check left untouched, then full reconciliation.
+        assertThat(ingestedExternalIds(12)).containsExactly("8", "9", "10", "11", "12", "1", "2", "3", "4", "5", "6", "7");
+        assertThat(report.complete()).isTrue();
+        assertThat(report.counts()).containsEntry("scan_offset", 7).doesNotContainKey("reconciliation");
+        verify(db).update(contains("source_status = 'MISSING'"), eq(SOURCE), any(java.sql.Timestamp.class));
+        verify(db).update(contains("update jobs j set deleted_at = now()"), eq(SOURCE));
+    }
+
+    @Test
+    void aManualRunIsNotSampledAndStillReconciles() {
+        var report = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.MANUAL);
+
+        assertThat(ingestedExternalIds(12)).hasSize(12);
+        assertThat(report.complete()).isTrue();
+        assertThat(report.counts()).doesNotContainKey("sample_cap");
+        verify(db).update(contains("source_status = 'MISSING'"), eq(SOURCE), any(java.sql.Timestamp.class));
+        verify(db).update(contains("update jobs j set deleted_at = now()"), eq(SOURCE));
+    }
 }
