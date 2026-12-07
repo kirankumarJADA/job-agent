@@ -43,6 +43,10 @@ import java.util.function.Function;
  *       are deferred to the next run;</li>
  *   <li>a job is marked removed ({@code deleted_at}) only when NO source still
  *       lists it; it is restored automatically if any source lists it again;</li>
+ *   <li>a HEALTH_CHECK run is a bounded sample: it processes at most
+ *       {@code app.discovery.health-check.max-entries} entries (default 5)
+ *       starting at the source's scan cursor, never reconciles missing
+ *       postings, and leaves the cursor where it found it;</li>
  *   <li>the run's counters, duration and failure category are written to
  *       {@code job_sources.last_run}/{@code health}; nothing secret is stored.</li>
  * </ol>
@@ -61,6 +65,15 @@ public class BoardDiscoveryService {
 
     public enum Mode { SCHEDULED, MANUAL, HEALTH_CHECK, IMPORT }
 
+    /**
+     * One run's outcome.
+     *
+     * <p>{@code complete} means the source returned its whole listing and this run handled every entry in it (it was
+     * not truncated by a budget, a timeout or a deadline). It does NOT mean missing postings were reconciled: a
+     * complete run can still skip reconciliation (a health-check sample, deferred entries, detail failures, an empty
+     * listing). Whether reconciliation ran is {@code counts.reconciliation} ({@code DONE} or a {@code SKIPPED_*}
+     * reason), and how many entries were handled is {@code counts.processed}.
+     */
     public record SourceRunReport(String correlationId, UUID sourceId, String kind, String status, boolean complete,
                                   Map<String, Object> counts, String failureCategory, String failureDetail,
                                   List<JobDiscoveryService.IngestResult> ingested, List<String> errors) {
@@ -92,6 +105,14 @@ public class BoardDiscoveryService {
     private final int tsentaMaxPages;
     /** Arbeitnow checks are paced (see DomainRateLimiter), so a manual run, which a request waits on, stays short. */
     private int arbeitnowMaxDetails = 30;
+    /**
+     * The most listing entries one health check processes, whatever their outcome (inserted, updated, touched,
+     * closed or deferred). Each processed entry is ingested at most once and each ingestion emits at most one
+     * {@code job.discovered} event, so this also caps the events one health check writes. Whole-board platforms
+     * (Greenhouse, Ashby) list every posting in one response, so the page and detail budgets alone never bound them.
+     */
+    @Value("${app.discovery.health-check.max-entries:5}")
+    private int healthCheckMaxEntries = 5;
     private final int circuitOpenAfter;
     private final DomainRateLimiter rateLimiter;
     @org.springframework.beans.factory.annotation.Autowired(required = false)
@@ -253,6 +274,11 @@ public class BoardDiscoveryService {
         rateLimiter.setSleeper(sleeper);
     }
 
+    /** Test seam: the health-check sample cap ({@code app.discovery.health-check.max-entries}). */
+    void setHealthCheckMaxEntries(int maxEntries) {
+        this.healthCheckMaxEntries = maxEntries;
+    }
+
     /** Test seam: the time source of rate-limit buckets created after this call. */
     void setRateLimiterClock(java.util.function.LongSupplier clock) {
         rateLimiter.setBucketClock(clock);
@@ -411,7 +437,8 @@ public class BoardDiscoveryService {
 
         boolean authoritative = !kind.isAggregator();
         Set<String> known = knownExternalIds(sourceId);
-        int maxEntriesToProcess = (maxResults != null && maxResults > 0) ? Math.max(maxResults * 20, 2000) : 5000;
+        int maxEntriesToProcess = healthCheck ? Math.max(1, healthCheckMaxEntries)
+                : (maxResults != null && maxResults > 0) ? Math.max(maxResults * 20, 2000) : 5000;
         int sample1DetailBudget = adaptiveFreeHire && detailBudget >= FREEHIRE_SAMPLE_LIMIT
                 ? FREEHIRE_SAMPLE_LIMIT : detailBudget;
 
@@ -486,6 +513,10 @@ public class BoardDiscoveryService {
         int nextOffset;
         if (adaptiveFreeHire) {
             nextOffset = 0; // Always re-verify the newest listings first on FreeHire.
+        } else if (healthCheck) {
+            // A health check samples the entries at the cursor; it never moves the cursor that scheduled and manual
+            // runs resume from. The value read is written back unchanged, because finish() replaces last_run whole.
+            nextOffset = startOffset;
         } else if (listing.failure() != null && totalEntries == 0) {
             // Upstream listing failure with zero entries (e.g. HTTP 500, 429, or network error):
             // preserve the previously persisted scan offset rather than resetting pagination cursor to 0.
@@ -497,21 +528,36 @@ public class BoardDiscoveryService {
         if (searchPlanId != null) {
             counts.put("scan_offset_" + searchPlanId, nextOffset);
         }
+        // Entries this run handled, whatever the outcome (inserted, updated, touched, closed, deferred or skipped).
+        // Entries an aggregator left for the next run because the site's allowance ran out are deferred, not handled.
+        counts.put("processed", progress.entriesProcessed);
 
         // Safe deletion guard:
         // A listing truncated by maxResults or timeout must NEVER remove or unlist active jobs.
         // Removal requires a complete, non-failed listing that was NOT truncated and actually returned entries.
         boolean isDeadlineExceeded = System.nanoTime() >= deadlineNanos;
-        if (!progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded
+        if (healthCheck) {
+            // A health check is a sample: a posting it did not process is not evidence of removal, so it never marks
+            // this source's postings missing and never soft-deletes a job for being absent. Only MANUAL, SCHEDULED
+            // and IMPORT runs reconcile, and only after a complete, untruncated listing.
+            counts.put("sample_cap", maxEntriesToProcess);
+            counts.put("reconciliation", "SKIPPED_SAMPLE");
+        } else if (!progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded
                 && Integer.valueOf(0).equals(counts.get("deferred")) && Integer.valueOf(0).equals(counts.get("detail_failures"))
                 && listing.complete() && listing.failure() == null && !listing.entries().isEmpty()) {
             counts.put("removed", markUnlisted(sourceId, runStart, authoritative, searchPlanId, executionOwnerToken));
+            counts.put("reconciliation", "DONE");
         } else if (progress.truncatedByBudget || progress.truncatedByTimeout || isDeadlineExceeded) {
             log.info("Listing was truncated (budget={}, timeout={}, deadlineExceeded={}); skipping markUnlisted to protect active jobs for source {}",
                     progress.truncatedByBudget, progress.truncatedByTimeout, isDeadlineExceeded, sourceId);
+            counts.put("reconciliation", "SKIPPED_TRUNCATED");
         } else if (listing.complete() && listing.failure() == null && listing.entries().isEmpty()) {
             log.warn("Safe deletion guard activated: listing completed with 0 jobs for source {} in {} mode; skipping markUnlisted",
                     sourceId, mode);
+            counts.put("reconciliation", "SKIPPED_EMPTY");
+        } else {
+            // A partial or failed listing, or entries deferred or whose detail check failed: nothing proves removal.
+            counts.put("reconciliation", "SKIPPED_INCOMPLETE");
         }
 
         boolean isComplete = listing.complete() && !progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded;
@@ -925,6 +971,8 @@ public class BoardDiscoveryService {
         counts.put("duration_ms", durationMs);
         counts.put("checked_at", checkedAt);
         counts.put("complete", complete);
+        // A run that stopped before processing its listing (configuration error, timeout, rate limit) never reconciled.
+        counts.putIfAbsent("reconciliation", failure == FailureCategory.TIMEOUT ? "SKIPPED_TRUNCATED" : "SKIPPED_INCOMPLETE");
         int resolvedEmployerUrl = intCount(counts, "resolved_employer_url");
         int destJobBoard = intCount(counts, "destination_job_board");
         int destUnverified = intCount(counts, "destination_unverified");
@@ -1063,7 +1111,7 @@ public class BoardDiscoveryService {
                 "removed", "resolved_employer_url", "destination_job_board", "destination_unverified",
                 "destination_unreachable", "destination_closed",
                 "skipped_no_employer_url", "skipped_invalid",
-                "detail_failures", "pages", "requests", "samples_checked")) {
+                "detail_failures", "pages", "requests", "samples_checked", "processed")) {
             counts.put(key, 0);
         }
         return counts;
@@ -1089,7 +1137,9 @@ public class BoardDiscoveryService {
     private static String summary(Map<String, Object> c) {
         return c.get("listed") + " listed, " + c.get("created") + " new, " + c.get("updated") + " updated, "
                 + c.get("unchanged") + " unchanged, " + c.get("duplicates") + " cross-source duplicates"
-                + (Integer.valueOf(0).equals(c.get("deferred")) ? "" : ", " + c.get("deferred") + " deferred");
+                + (Integer.valueOf(0).equals(c.get("deferred")) ? "" : ", " + c.get("deferred") + " deferred")
+                + ("SKIPPED_SAMPLE".equals(c.get("reconciliation"))
+                        ? "; sampled " + c.get("processed") + " of " + c.get("listed") + "; nothing removed" : "");
     }
 
     private static String truncate(String value) {

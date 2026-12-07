@@ -70,6 +70,28 @@ describe('SourcesPage operations view', () => {
     expect(screen.getByText('Disabled')).toBeTruthy();
   });
 
+  it('labels a health-check sample as a sample that removed nothing, not as a partial listing', async () => {
+    const sampled = { ...source, last_run: JSON.stringify({
+      listed: 745, created: 2, updated: 0, processed: 5, complete: false, reconciliation: 'SKIPPED_SAMPLE' }) };
+    const small = { ...source, id: 'source-small', display_name: 'Small Board', last_run: JSON.stringify({
+      listed: 3, created: 3, updated: 0, processed: 3, complete: true, reconciliation: 'SKIPPED_SAMPLE' }) };
+    const partial = { ...source, id: 'source-partial', display_name: 'Partial Board', last_run: JSON.stringify({
+      listed: 40, created: 1, updated: 0, processed: 40, complete: false, reconciliation: 'SKIPPED_INCOMPLETE' }) };
+    mockedApiFetch.mockImplementation(async (path: string) => {
+      if (path === '/sources') return [sampled, small, partial];
+      if (path === '/sources/coverage') return coverage;
+      throw new Error('Unexpected API path: ' + path);
+    });
+
+    renderPage();
+
+    expect(await screen.findByText('745 listed · 2 new · 0 updated · sample, nothing removed')).toBeTruthy();
+    // A board that fits in the sample is complete, but still did not reconcile: it must not read as a full run.
+    expect(screen.getByText('3 listed · 3 new · 0 updated · sample, nothing removed')).toBeTruthy();
+    expect(screen.getByText('40 listed · 1 new · 0 updated · partial listing')).toBeTruthy();
+    expect(screen.queryByText(/745 listed .*partial listing/)).toBeNull();
+  });
+
   it('runs real discovery through the health check and reports the recorded outcome', async () => {
     renderPage();
     await screen.findByText('Acme Careers');
