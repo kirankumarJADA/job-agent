@@ -324,7 +324,9 @@ export const SourcesPage: React.FC = () => {
                   <span className="text-[11px] text-ink-muted">
                     {typeof lastRun.listed === 'number'
                       ? `${lastRun.listed} listed · ${lastRun.created ?? 0} new · ${lastRun.updated ?? 0} updated` +
-                        (lastRun.complete === false ? ' · partial listing' : '')
+                        (lastRun.reconciliation === 'SKIPPED_SAMPLE'
+                          ? ' · sample, nothing removed'
+                          : lastRun.complete === false ? ' · partial listing' : '')
                       : 'No run recorded'}
                   </span>,
                   <div className="flex items-center gap-1.5">

@@ -1863,9 +1863,59 @@ class BoardDiscoveryServiceTest {
         // Every posting, starting at the cursor the health check left untouched, then full reconciliation.
         assertThat(ingestedExternalIds(12)).containsExactly("8", "9", "10", "11", "12", "1", "2", "3", "4", "5", "6", "7");
         assertThat(report.complete()).isTrue();
-        assertThat(report.counts()).containsEntry("scan_offset", 7).doesNotContainKey("reconciliation");
+        assertThat(report.counts()).containsEntry("scan_offset", 7).containsEntry("reconciliation", "DONE")
+                .containsEntry("processed", 12);
         verify(db).update(contains("source_status = 'MISSING'"), eq(SOURCE), any(java.sql.Timestamp.class));
         verify(db).update(contains("update jobs j set deleted_at = now()"), eq(SOURCE));
+    }
+
+    @Test
+    void everyRunRecordsWhetherItReconciled() {
+        // A complete manual run: every entry handled, then reconciled.
+        Scripted full = new Scripted();
+        full.listing = ListingResult.complete(List.of(full("1"), full("2")), 1, null);
+        var manual = service.run(SOURCE, full, "acme", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(manual.complete()).isTrue();
+        assertThat(manual.counts()).containsEntry("processed", 2).containsEntry("reconciliation", "DONE");
+
+        // A manual run with a deferred entry (detail budget 2 of 3): the listing is complete, but nothing proves removal.
+        Scripted deferring = new Scripted();
+        deferring.listing = ListingResult.complete(List.of(partial("a"), partial("b"), partial("c")), 1, null);
+        var deferred = service.run(SOURCE, deferring, "acme", null, BoardDiscoveryService.Mode.MANUAL);
+        assertThat(deferred.complete()).isTrue();
+        assertThat(deferred.counts()).containsEntry("deferred", 1).containsEntry("processed", 3)
+                .containsEntry("reconciliation", "SKIPPED_INCOMPLETE");
+
+        // A health check of a board that fits in the sample: complete, yet a sample that removed nothing.
+        org.mockito.Mockito.clearInvocations(db);
+        var smallSample = service.run(SOURCE, wholeBoard(3), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+        assertThat(smallSample.complete()).isTrue();
+        assertThat(smallSample.counts()).containsEntry("processed", 3).containsEntry("reconciliation", "SKIPPED_SAMPLE");
+        verify(db).update(contains("last_success_at = now()"), anyString(),
+                contains("sampled 3 of 3; nothing removed"), eq(SOURCE));
+
+        // A health check of a larger board: five handled of twelve listed.
+        org.mockito.Mockito.clearInvocations(db);
+        var bigSample = service.run(SOURCE, wholeBoard(12), "stripe", null, BoardDiscoveryService.Mode.HEALTH_CHECK);
+        assertThat(bigSample.complete()).isFalse();
+        assertThat(bigSample.counts()).containsEntry("processed", 5).containsEntry("listed", 12)
+                .containsEntry("reconciliation", "SKIPPED_SAMPLE");
+        verify(db).update(contains("last_success_at = now()"), anyString(),
+                contains("sampled 5 of 12; nothing removed"), eq(SOURCE));
+
+        // A run truncated by its results budget, and an empty complete listing.
+        Scripted budgeted = new Scripted();
+        budgeted.listing = ListingResult.complete(List.of(full("1"), full("2"), full("3"), full("4")), 1, null);
+        var truncated = service.run(SOURCE, budgeted, "acme", null, BoardDiscoveryService.Mode.MANUAL,
+                Map.of(), null, null, 2, 45000L);
+        assertThat(truncated.counts()).containsEntry("processed", 2).containsEntry("reconciliation", "SKIPPED_TRUNCATED");
+        Scripted empty = new Scripted();
+        empty.listing = ListingResult.complete(List.of(), 1, null);
+        var none = service.run(SOURCE, empty, "acme", null, BoardDiscoveryService.Mode.SCHEDULED);
+        assertThat(none.counts()).containsEntry("processed", 0).containsEntry("reconciliation", "SKIPPED_EMPTY");
+
+        // Only the health checks' detail mentions a sample.
+        assertThat(manual.counts()).doesNotContainKey("sample_cap");
     }
 
     @Test

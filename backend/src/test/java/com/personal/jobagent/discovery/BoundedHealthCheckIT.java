@@ -254,7 +254,8 @@ class BoundedHealthCheckIT {
         // The run record: one sampled, unreconciled HEALTH_CHECK run; the cursor written back unchanged.
         var run = jdbc.queryForMap("""
                 select mode, complete, counters->>'listed' as listed, counters->>'sample_cap' as sample_cap,
-                       counters->>'reconciliation' as reconciliation, counters->>'removed' as removed
+                       counters->>'reconciliation' as reconciliation, counters->>'removed' as removed,
+                       counters->>'processed' as processed
                 from discovery_runs where source_id = ? order by finished_at desc limit 1
                 """, SOURCE_ID);
         assertThat(run.get("mode")).isEqualTo("HEALTH_CHECK");
@@ -263,6 +264,9 @@ class BoundedHealthCheckIT {
         assertThat(run.get("sample_cap")).isEqualTo(String.valueOf(SAMPLE));
         assertThat(run.get("reconciliation")).isEqualTo("SKIPPED_SAMPLE");
         assertThat(run.get("removed")).isEqualTo("0");
+        assertThat(run.get("processed")).isEqualTo(String.valueOf(SAMPLE));
+        assertThat(jdbc.queryForObject("select health->>'detail' from job_sources where id = ?", String.class, SOURCE_ID))
+                .endsWith("; sampled " + SAMPLE + " of " + BOARD_SIZE + "; nothing removed");
         assertThat(jdbc.queryForObject("select last_run->>'scan_offset' from job_sources where id = ?", String.class,
                 SOURCE_ID)).isEqualTo("0");
 
@@ -310,6 +314,11 @@ class BoundedHealthCheckIT {
                 select count(*) from jobs where source_id = ? and external_id in ('old-1', 'old-2', 'old-3')
                   and deleted_at is not null
                 """, SOURCE_ID)).isEqualTo(OLD.size());
+        assertThat(jdbc.queryForMap("""
+                select mode, counters->>'reconciliation' as reconciliation, counters->>'processed' as processed
+                from discovery_runs where source_id = ? order by finished_at desc limit 1
+                """, SOURCE_ID)).containsEntry("mode", "MANUAL").containsEntry("reconciliation", "DONE")
+                .containsEntry("processed", String.valueOf(BOARD_SIZE));
         assertPipelineStillPaused();
     }
 }

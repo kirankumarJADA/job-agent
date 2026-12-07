@@ -65,6 +65,15 @@ public class BoardDiscoveryService {
 
     public enum Mode { SCHEDULED, MANUAL, HEALTH_CHECK, IMPORT }
 
+    /**
+     * One run's outcome.
+     *
+     * <p>{@code complete} means the source returned its whole listing and this run handled every entry in it (it was
+     * not truncated by a budget, a timeout or a deadline). It does NOT mean missing postings were reconciled: a
+     * complete run can still skip reconciliation (a health-check sample, deferred entries, detail failures, an empty
+     * listing). Whether reconciliation ran is {@code counts.reconciliation} ({@code DONE} or a {@code SKIPPED_*}
+     * reason), and how many entries were handled is {@code counts.processed}.
+     */
     public record SourceRunReport(String correlationId, UUID sourceId, String kind, String status, boolean complete,
                                   Map<String, Object> counts, String failureCategory, String failureDetail,
                                   List<JobDiscoveryService.IngestResult> ingested, List<String> errors) {
@@ -519,6 +528,9 @@ public class BoardDiscoveryService {
         if (searchPlanId != null) {
             counts.put("scan_offset_" + searchPlanId, nextOffset);
         }
+        // Entries this run handled, whatever the outcome (inserted, updated, touched, closed, deferred or skipped).
+        // Entries an aggregator left for the next run because the site's allowance ran out are deferred, not handled.
+        counts.put("processed", progress.entriesProcessed);
 
         // Safe deletion guard:
         // A listing truncated by maxResults or timeout must NEVER remove or unlist active jobs.
@@ -534,12 +546,18 @@ public class BoardDiscoveryService {
                 && Integer.valueOf(0).equals(counts.get("deferred")) && Integer.valueOf(0).equals(counts.get("detail_failures"))
                 && listing.complete() && listing.failure() == null && !listing.entries().isEmpty()) {
             counts.put("removed", markUnlisted(sourceId, runStart, authoritative, searchPlanId, executionOwnerToken));
+            counts.put("reconciliation", "DONE");
         } else if (progress.truncatedByBudget || progress.truncatedByTimeout || isDeadlineExceeded) {
             log.info("Listing was truncated (budget={}, timeout={}, deadlineExceeded={}); skipping markUnlisted to protect active jobs for source {}",
                     progress.truncatedByBudget, progress.truncatedByTimeout, isDeadlineExceeded, sourceId);
+            counts.put("reconciliation", "SKIPPED_TRUNCATED");
         } else if (listing.complete() && listing.failure() == null && listing.entries().isEmpty()) {
             log.warn("Safe deletion guard activated: listing completed with 0 jobs for source {} in {} mode; skipping markUnlisted",
                     sourceId, mode);
+            counts.put("reconciliation", "SKIPPED_EMPTY");
+        } else {
+            // A partial or failed listing, or entries deferred or whose detail check failed: nothing proves removal.
+            counts.put("reconciliation", "SKIPPED_INCOMPLETE");
         }
 
         boolean isComplete = listing.complete() && !progress.truncatedByBudget && !progress.truncatedByTimeout && !isDeadlineExceeded;
@@ -953,6 +971,8 @@ public class BoardDiscoveryService {
         counts.put("duration_ms", durationMs);
         counts.put("checked_at", checkedAt);
         counts.put("complete", complete);
+        // A run that stopped before processing its listing (configuration error, timeout, rate limit) never reconciled.
+        counts.putIfAbsent("reconciliation", failure == FailureCategory.TIMEOUT ? "SKIPPED_TRUNCATED" : "SKIPPED_INCOMPLETE");
         int resolvedEmployerUrl = intCount(counts, "resolved_employer_url");
         int destJobBoard = intCount(counts, "destination_job_board");
         int destUnverified = intCount(counts, "destination_unverified");
@@ -1091,7 +1111,7 @@ public class BoardDiscoveryService {
                 "removed", "resolved_employer_url", "destination_job_board", "destination_unverified",
                 "destination_unreachable", "destination_closed",
                 "skipped_no_employer_url", "skipped_invalid",
-                "detail_failures", "pages", "requests", "samples_checked")) {
+                "detail_failures", "pages", "requests", "samples_checked", "processed")) {
             counts.put(key, 0);
         }
         return counts;
@@ -1117,7 +1137,9 @@ public class BoardDiscoveryService {
     private static String summary(Map<String, Object> c) {
         return c.get("listed") + " listed, " + c.get("created") + " new, " + c.get("updated") + " updated, "
                 + c.get("unchanged") + " unchanged, " + c.get("duplicates") + " cross-source duplicates"
-                + (Integer.valueOf(0).equals(c.get("deferred")) ? "" : ", " + c.get("deferred") + " deferred");
+                + (Integer.valueOf(0).equals(c.get("deferred")) ? "" : ", " + c.get("deferred") + " deferred")
+                + ("SKIPPED_SAMPLE".equals(c.get("reconciliation"))
+                        ? "; sampled " + c.get("processed") + " of " + c.get("listed") + "; nothing removed" : "");
     }
 
     private static String truncate(String value) {
