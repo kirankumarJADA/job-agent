@@ -578,6 +578,20 @@ class JobMatchServiceTest {
     }
 
     @Test
+    void preferencesTheCandidateNeverRestrictedNeverFilterOutAJobOnThePlanPath() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of(), List.of(), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "ENTRY")));
+        profileSkills("Java");
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null);
+
+        assertThat(result.recommendation()).isEqualTo("APPLY");
+        assertThat(jdbcWritesMentioning("'FILTERED_OUT'")).isZero();
+    }
+
+    @Test
     void thePreferencePathAppliesTheSameGateAsThePlanPath() {
         MultiStageReranker reranker = applyEverythingReranker();
         JobMatchService gated = gatedService(reranker, null);

@@ -20,6 +20,14 @@ import {
  * Presentation-only redesign: identical fields, validation rules and PUT
  * /preferences payload. The scoring-weight sliders keep the live sum-to-100
  * check; the application-mode selector is now a card group.
+ *
+ * Only what the candidate actually chose is saved. MATCH treats every saved
+ * location, employment type, salary floor and country as a hard eligibility
+ * restriction, and an empty value as "no restriction", so this page never
+ * fills an unset preference with a default. Fields it has no control for
+ * (locations, employment types, experience levels, company size, industry)
+ * are sent back exactly as loaded, because PUT /preferences is a full
+ * replacement and would otherwise erase them.
  */
 export const PreferencesPage: React.FC = () => {
   const [prefs, setPrefs] = useState<PreferenceSet | null>(null);
@@ -30,15 +38,18 @@ export const PreferencesPage: React.FC = () => {
   // Form inputs
   const [titlesStr, setTitlesStr] = useState('');
   const [skillsStr, setSkillsStr] = useState('');
-  const [salaryMin, setSalaryMin] = useState<number>(60000);
+  // null = no salary floor. Never defaulted: a floor here excludes every job paying less.
+  const [salaryMin, setSalaryMin] = useState<number | null>(null);
   const [sponsorshipPolicy, setSponsorshipPolicy] = useState<PreferenceSet['sponsorshipPolicy']>('SHOW_ALL');
   const [appMode, setAppMode] = useState<PreferenceSet['applicationMode']>('ASSISTED');
-  const [remoteTypes, setRemoteTypes] = useState<string[]>(['REMOTE', 'HYBRID']);
+  const [remoteTypes, setRemoteTypes] = useState<string[]>([]);
   // Phase 9: which region-scoped discovery sources `POST /discovery/run-for-me`
   // selects (see PreferredSourcesDiscoveryService's own doc comment) — a
   // different concern from locationsAllowed, which only filters jobs already
-  // discovered.
-  const [countries, setCountries] = useState<string[]>(['GB']);
+  // discovered. Empty = never chosen: discovery then searches the United Kingdom
+  // on the server (PreferredSourcesDiscoveryService.regionsFor), and no country
+  // restriction is saved, because strict auto-apply reads these as allowed countries.
+  const [countries, setCountries] = useState<string[]>([]);
 
   const [weights, setWeights] = useState<ScoringWeights>({
     skill: 30,
@@ -72,11 +83,11 @@ export const PreferencesPage: React.FC = () => {
       setPrefs(p);
       setTitlesStr((p.titles || []).join(', '));
       setSkillsStr((p.requiredSkills || []).join(', '));
-      setSalaryMin(p.salaryMinGbp || 60000);
+      setSalaryMin(p.salaryMinGbp ?? null);
       setSponsorshipPolicy(p.sponsorshipPolicy || 'SHOW_ALL');
       setAppMode(p.applicationMode || 'ASSISTED');
-      setRemoteTypes(p.remoteTypes || ['REMOTE', 'HYBRID']);
-      setCountries(p.extraFilters?.countries && p.extraFilters.countries.length > 0 ? p.extraFilters.countries : ['GB']);
+      setRemoteTypes(p.remoteTypes ?? []);
+      setCountries(p.extraFilters?.countries ?? []);
       if (p.scoringWeights) {
         setWeights(p.scoringWeights);
       }
@@ -121,22 +132,32 @@ export const PreferencesPage: React.FC = () => {
       .map((s) => s.trim())
       .filter(Boolean);
 
+    // Countries are saved only when the candidate selected some; otherwise the key is left out.
+    const otherExtraFilters = Object.fromEntries(
+      Object.entries(prefs?.extraFilters ?? {}).filter(([key]) => key !== 'countries'),
+    );
+    const extraFilters = countries.length > 0 ? { ...otherExtraFilters, countries } : otherExtraFilters;
+
     try {
       await apiFetch('/preferences', {
         method: 'PUT',
         body: JSON.stringify({
           titles,
-          keywordsInclude: prefs?.keywordsInclude || [],
-          keywordsExclude: prefs?.keywordsExclude || [],
+          keywordsInclude: prefs?.keywordsInclude ?? [],
+          keywordsExclude: prefs?.keywordsExclude ?? [],
           requiredSkills,
-          locationsAllowed: ['UK'],
+          // No control on this page: sent back exactly as loaded, never replaced with a default.
+          locationsAllowed: prefs?.locationsAllowed ?? [],
           remoteTypes,
-          employmentTypes: ['FULL_TIME'],
+          employmentTypes: prefs?.employmentTypes ?? [],
+          experienceLevels: prefs?.experienceLevels ?? [],
+          companySizePref: prefs?.companySizePref ?? [],
+          industryPref: prefs?.industryPref ?? [],
           salaryMinGbp: salaryMin,
           sponsorshipPolicy,
           applicationMode: appMode,
           scoringWeights: weights,
-          extraFilters: { ...(prefs?.extraFilters || {}), countries },
+          extraFilters,
         }),
       });
       setMessage({ type: 'success', text: 'Preferences updated successfully! Audit log recorded.' });
@@ -195,8 +216,14 @@ export const PreferencesPage: React.FC = () => {
                   id="pref-salary"
                   type="number"
                   step="5000"
-                  value={salaryMin}
-                  onChange={(e) => setSalaryMin(Number(e.target.value))}
+                  min="0"
+                  value={salaryMin ?? ''}
+                  placeholder="No minimum"
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    const parsed = Number(raw);
+                    setSalaryMin(raw === '' || !Number.isFinite(parsed) || parsed <= 0 ? null : parsed);
+                  }}
                 />
               </div>
 
@@ -251,8 +278,8 @@ export const PreferencesPage: React.FC = () => {
                 })}
               </div>
               {countries.length === 0 && (
-                <p className="mt-2 text-[11px] text-amber-700">
-                  Select at least one country, or Robin will default to the United Kingdom.
+                <p className="mt-2 text-[11px] text-ink-faint">
+                  No country selected: Robin searches the United Kingdom by default and saves no country restriction.
                 </p>
               )}
             </fieldset>
