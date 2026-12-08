@@ -15,6 +15,10 @@ import java.util.*;
  *   are strictly preserved from global preferences and can NEVER be bypassed by search plan parameters.
  * - When candidate has no active global preference set (null), documented defaults apply while
  *   honoring plan-specific targeting criteria.
+ * <p>
+ * These criteria shape the reranker's score only. Eligibility is decided first, by
+ * {@link HardFilterService} against the candidate's own active preference set, inside
+ * {@link JobMatchService}. So plan targeting can narrow what the preferences allow, never widen it.
  */
 public record EffectiveMatchingCriteria(
         UUID profileId,

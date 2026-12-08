@@ -12,6 +12,7 @@ import com.personal.jobagent.notifications.NotificationEvents;
 import com.personal.jobagent.notifications.NotificationService;
 import org.springframework.beans.factory.annotation.Autowired;
 import com.personal.jobagent.preferences.PreferenceSetRecord;
+import com.personal.jobagent.preferences.PreferenceSetRepository;
 import com.personal.jobagent.preferences.ScoringWeights;
 import com.personal.jobagent.profile.ProfileRepository;
 import org.slf4j.Logger;
@@ -55,6 +56,17 @@ import java.util.UUID;
  * Scoring is deterministic on purpose: the match decision is a
  * reproducible business rule, not an LLM opinion, so notifications and
  * their dedup keys stay stable across replays.
+ *
+ * <p><b>One eligibility gate.</b> Every evaluation, whichever path calls it
+ * (the {@code job.discovered} pipeline or a search-plan run), first runs
+ * {@link HardFilterService#evaluate} against the owner's active preference
+ * set. A job those preferences exclude is recorded as {@code FILTERED_OUT}
+ * with its reasons, is never scored, and emits no {@code JOB_MATCHED}. The
+ * search plan's own targeting still shapes the reranker's score afterwards,
+ * so a plan can narrow what the candidate's preferences allow but never widen
+ * it. Before this gate, a search-plan run relied on the reranker's narrower
+ * Stage 1 alone and could store APPLY for a job the preferences excluded
+ * (employment type, experience level, company size or industry).
  */
 @Service
 public class JobMatchService {
@@ -74,6 +86,9 @@ public class JobMatchService {
     private final SemanticSkillMatcher semanticSkillMatcher;
     private final ObjectMapper objectMapper;
     private final MultiStageReranker multiStageReranker;
+    private final HardFilterService hardFilterService;
+    /** Loads the owner's active preferences for the criteria-based (search-plan) entry point. */
+    private final PreferenceSetRepository preferenceSetRepository;
 
     public JobMatchService(JobRepository jobRepository,
                            SemanticSkillMatcher semanticSkillMatcher,
@@ -87,7 +102,6 @@ public class JobMatchService {
                 notificationService, transactionManager, metrics, objectMapper, null);
     }
 
-    @Autowired
     public JobMatchService(JobRepository jobRepository,
                            SemanticSkillMatcher semanticSkillMatcher,
                            ProfileRepository profileRepository,
@@ -97,6 +111,25 @@ public class JobMatchService {
                            AutomationMetrics metrics,
                            ObjectMapper objectMapper,
                            MultiStageReranker multiStageReranker) {
+        // The hard-filter gate is never optional: these shorter constructors still build one.
+        // Without a preference repository the criteria-based entry point fails closed.
+        this(jobRepository, semanticSkillMatcher, profileRepository, jdbcTemplate, notificationService,
+                transactionManager, metrics, objectMapper, multiStageReranker,
+                new HardFilterService(jdbcTemplate), null);
+    }
+
+    @Autowired
+    public JobMatchService(JobRepository jobRepository,
+                           SemanticSkillMatcher semanticSkillMatcher,
+                           ProfileRepository profileRepository,
+                           JdbcTemplate jdbcTemplate,
+                           NotificationService notificationService,
+                           PlatformTransactionManager transactionManager,
+                           AutomationMetrics metrics,
+                           ObjectMapper objectMapper,
+                           MultiStageReranker multiStageReranker,
+                           HardFilterService hardFilterService,
+                           PreferenceSetRepository preferenceSetRepository) {
         this.jobRepository = jobRepository;
         this.profileRepository = profileRepository;
         this.jdbcTemplate = jdbcTemplate;
@@ -106,6 +139,8 @@ public class JobMatchService {
         this.semanticSkillMatcher = semanticSkillMatcher;
         this.objectMapper = objectMapper;
         this.multiStageReranker = multiStageReranker;
+        this.hardFilterService = java.util.Objects.requireNonNull(hardFilterService, "hardFilterService");
+        this.preferenceSetRepository = preferenceSetRepository;
     }
 
     @Autowired(required = false)
@@ -169,15 +204,29 @@ public class JobMatchService {
      */
     public MatchResult evaluateMatch(UUID jobId, UUID profileId, PreferenceSetRecord preferences,
                                      UUID searchPlanId, UUID executionOwnerToken) {
+        if (preferences != null && preferences.profileId() != null && !preferences.profileId().equals(profileId)) {
+            throw new IllegalArgumentException("preference set does not belong to profile " + profileId);
+        }
         EffectiveMatchingCriteria criteria = EffectiveMatchingCriteria.fromPreferences(profileId, preferences);
-        return evaluateMatch(jobId, profileId, criteria, searchPlanId, executionOwnerToken);
+        return evaluate(jobId, profileId, preferences, criteria, searchPlanId, executionOwnerToken);
     }
 
     /**
      * Evaluates a job match under effective criteria and optional search plan execution lease fencing.
+     * The criteria shape the score; eligibility is always gated by the owner's own active preference set,
+     * loaded here, so plan targeting can narrow what the preferences allow but never widen it.
      */
     public MatchResult evaluateMatch(UUID jobId, UUID profileId, EffectiveMatchingCriteria criteria,
                                      UUID searchPlanId, UUID executionOwnerToken) {
+        if (preferenceSetRepository == null) {
+            throw new IllegalStateException("PreferenceSetRepository is required to gate a criteria-based match");
+        }
+        PreferenceSetRecord active = preferenceSetRepository.findActiveByProfileId(profileId).orElse(null);
+        return evaluate(jobId, profileId, active, criteria, searchPlanId, executionOwnerToken);
+    }
+
+    private MatchResult evaluate(UUID jobId, UUID profileId, PreferenceSetRecord gatePreferences,
+                                 EffectiveMatchingCriteria criteria, UUID searchPlanId, UUID executionOwnerToken) {
         if ((searchPlanId == null) != (executionOwnerToken == null)) {
             throw new IllegalArgumentException("searchPlanId and executionOwnerToken must both be provided or both be null");
         }
@@ -190,6 +239,13 @@ public class JobMatchService {
 
         JobRecord job = (searchPlanId == null ? jobRepository.findById(jobId) : jobRepository.findForDiscoveryMatch(jobId))
                 .orElseThrow(() -> new IllegalArgumentException("Job not found: " + jobId));
+
+        // The single eligibility gate (see the class javadoc): the same HardFilterService check the
+        // job.discovered pipeline runs, applied here so no entry point can score past it.
+        HardFilterResult gate = hardFilterService.evaluate(job, gatePreferences);
+        if (!gate.passed()) {
+            return recordFilteredOut(jobId, profileId, gate, searchPlanId, executionOwnerToken);
+        }
 
         List<String> allowedRemoteTypes = criteria.remoteTypes();
         List<String> allowedExperienceLevels = criteria.experienceLevels();
@@ -320,6 +376,46 @@ public class JobMatchService {
                 visa.score() == null ? 0.5 : visa.score(),
                 location.score() == null ? 0.5 : location.score(),
                 notified);
+    }
+
+    /**
+     * Stores a hard-filter exclusion for this owner: score 0, {@code FILTERED_OUT}, and the reasons, in the
+     * same shape {@code ApplicationPipelineService} writes. Lease-fenced like any other match write; the shared
+     * {@code jobs} row is left untouched and no event is emitted.
+     */
+    private MatchResult recordFilteredOut(UUID jobId, UUID profileId, HardFilterResult gate,
+                                          UUID searchPlanId, UUID executionOwnerToken) {
+        List<Map<String, Object>> reasons = gate.reasons().stream().map(r -> {
+            Map<String, Object> reason = new LinkedHashMap<>();
+            reason.put("criterion", r.criterion());
+            reason.put("expected", r.expected());
+            reason.put("actual", r.actual());
+            reason.put("message", r.message());
+            return reason;
+        }).toList();
+        Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("filtered_out", true);
+        breakdown.put("reasons", reasons);
+        String breakdownJson = JdbcConversions.toJson(breakdown, objectMapper);
+
+        transactionTemplate.executeWithoutResult(tx -> {
+            if (searchPlanId != null && executionOwnerToken != null) {
+                searchPlanRepository.assertLeaseOwnership(searchPlanId, executionOwnerToken);
+            }
+            jdbcTemplate.update("""
+                    insert into job_matches (profile_id, job_id, score, recommendation, breakdown, scored_at)
+                    values (?, ?, 0, 'FILTERED_OUT', ?::jsonb, now())
+                    on conflict (profile_id, job_id) do update set
+                        score = 0,
+                        recommendation = 'FILTERED_OUT',
+                        breakdown = excluded.breakdown,
+                        scored_at = now()
+                    """, profileId, jobId, breakdownJson);
+        });
+
+        metrics.matchRecorded("FILTERED_OUT");
+        log.info("Job {} filtered out for profile {} by {} hard preference(s)", jobId, profileId, reasons.size());
+        return new MatchResult(jobId, 0, "FILTERED_OUT", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
     }
 
     /**

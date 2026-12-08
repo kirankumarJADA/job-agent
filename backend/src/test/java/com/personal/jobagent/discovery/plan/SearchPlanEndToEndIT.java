@@ -285,6 +285,150 @@ public class SearchPlanEndToEndIT {
         assertThat(recordedPlan.lastExecutionError()).contains("RATE_LIMITED");
     }
 
+    // ── Stage 3 MATCH: one eligibility gate for the plan path and the ingestion path ─────────
+
+    @Autowired
+    private com.personal.jobagent.application.ApplicationPipelineService pipeline;
+
+    private void insertFullTimeOnlyPreferences(UUID profileId) {
+        jdbcTemplate.update("""
+                INSERT INTO preference_sets (
+                    id, profile_id, titles, locations_allowed, remote_types, employment_types,
+                    experience_levels, salary_min_gbp, application_mode, scoring_weights, is_active
+                ) VALUES (
+                    ?, ?, '{Senior Backend Engineer}', '{London}', '{HYBRID}', '{FULL_TIME}',
+                    '{SENIOR}', 75000, 'ASSISTED',
+                    '{"skill":35,"experience":20,"visa":10,"location":10,"salary":15,"career":5,"difficulty":5}'::jsonb,
+                    true
+                )
+                """, UuidV7.generate(), profileId);
+        jdbcTemplate.update("""
+                INSERT INTO skills (id, profile_id, name, mastery)
+                VALUES (?, ?, 'Java', 4), (?, ?, 'Spring Boot', 4)
+                """, UuidV7.generate(), profileId, UuidV7.generate(), profileId);
+    }
+
+    private UUID gateSource(String org) {
+        jdbcTemplate.update("""
+                INSERT INTO job_sources (id, kind, org_identifier, display_name, capabilities, policy, enabled)
+                VALUES (?, 'GREENHOUSE', ?, ?, '{}'::jsonb, 'DISCOVERY_ONLY', true)
+                ON CONFLICT (kind, org_identifier) DO UPDATE SET enabled = true
+                """, UuidV7.generate(), org, "Gate " + org);
+        return jdbcTemplate.queryForObject(
+                "SELECT id FROM job_sources WHERE kind = 'GREENHOUSE' AND org_identifier = ?", UUID.class, org);
+    }
+
+    /** A strong match on everything except the field under test. */
+    private JobDiscoveryService.IngestResult ingestGateJob(UUID sourceId, String externalId, String title,
+                                                           String employmentType) {
+        return jobDiscoveryService.ingestJob(new JobDiscoveryService.IngestJobCommand(
+                sourceId, externalId, null, "Gate Payments Ltd", title,
+                "London, UK", "London", "GB", "HYBRID", employmentType, "SENIOR",
+                BigDecimal.valueOf(85000), BigDecimal.valueOf(95000), "GBP",
+                "Build payment services in Java and Spring Boot.", List.of("Java", "Spring Boot"),
+                "https://gate.example.com/apply/" + externalId, "https://gate.example.com/jobs/" + externalId,
+                Instant.now()));
+    }
+
+    private SearchPlanRecord gatePlan(UUID profileId, List<String> titles, String sourceName) {
+        return searchPlanRepository.create(new SearchPlanRecord(
+                UuidV7.generate(), profileId, "Gate plan " + sourceName + " " + UuidV7.generate(), titles,
+                Map.of("locations", List.of("London"), "remoteTypes", List.of("HYBRID"), "seniority", List.of("SENIOR")),
+                List.of(sourceName), "DAILY", 25, true, null, Instant.now(), Instant.now()));
+    }
+
+    private void planReturns(UUID sourceId, JobDiscoveryService.IngestResult ingest) {
+        when(boardDiscoveryService.run(any(UUID.class), any(BoardDiscoveryService.Mode.class), anyMap(), any(), any(), anyInt(), anyLong()))
+                .thenReturn(new BoardDiscoveryService.SourceRunReport(
+                        "gate-run", sourceId, "GREENHOUSE", "OK", true, Map.of("count", 1), null, null,
+                        List.of(ingest), List.of()));
+    }
+
+    private Map<String, Object> matchRow(UUID profileId, UUID jobId) {
+        return jdbcTemplate.queryForMap(
+                "SELECT score, recommendation, breakdown::text AS breakdown FROM job_matches WHERE profile_id = ? AND job_id = ?",
+                profileId, jobId);
+    }
+
+    /** Nothing downstream of MATCH may exist for an excluded job: no event, decision, review item or application. */
+    private void assertNothingEnteredThePipeline(UUID profileId, UUID jobId) {
+        assertThat(jdbcTemplate.queryForObject("""
+                SELECT count(*) FROM outbox_events
+                WHERE event_type = 'job.matched' AND payload->>'profile_id' = ? AND payload->>'job_id' = ?
+                """, Integer.class, profileId.toString(), jobId.toString())).isZero();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM application_decisions WHERE profile_id = ? AND job_id = ?",
+                Integer.class, profileId, jobId)).isZero();
+        assertThat(jdbcTemplate.queryForObject(
+                "SELECT count(*) FROM applications WHERE profile_id = ? AND job_id = ?",
+                Integer.class, profileId, jobId)).isZero();
+    }
+
+    @Test
+    @DisplayName("Plan path: a CONTRACT job for a FULL_TIME-only candidate is FILTERED_OUT, never APPLY, and nothing enters the pipeline")
+    void planPathFiltersOutAnEmploymentTypeTheCandidateExcludes() {
+        UUID profileId = createTestProfile("gate-plan-contract@example.com");
+        insertFullTimeOnlyPreferences(profileId);
+        UUID sourceId = gateSource("gate-contract");
+        JobDiscoveryService.IngestResult ingest = ingestGateJob(sourceId, "gate-contract-1",
+                "Senior Backend Engineer", "CONTRACT");
+        planReturns(sourceId, ingest);
+
+        SearchPlanExecutionCoordinator.ExecutionSummary summary = coordinator.executePlan(
+                gatePlan(profileId, List.of("Senior Backend Engineer"), "Gate gate-contract").id(), profileId, true);
+
+        assertThat(summary.status()).isEqualTo("SUCCESS");
+        Map<String, Object> row = matchRow(profileId, ingest.jobId());
+        assertThat(row.get("recommendation")).isEqualTo("FILTERED_OUT");
+        assertThat(((Number) row.get("score")).intValue()).isZero();
+        assertThat(String.valueOf(row.get("breakdown"))).contains("EMPLOYMENT_TYPE");
+        assertNothingEnteredThePipeline(profileId, ingest.jobId());
+    }
+
+    @Test
+    @DisplayName("Plan path: a search plan can narrow but never widen the candidate's titles")
+    void aSearchPlanCannotWidenTheCandidatesTitles() {
+        UUID profileId = createTestProfile("gate-plan-title@example.com");
+        insertFullTimeOnlyPreferences(profileId);
+        UUID sourceId = gateSource("gate-title");
+        JobDiscoveryService.IngestResult ingest = ingestGateJob(sourceId, "gate-title-1", "Data Analyst", "FULL_TIME");
+        planReturns(sourceId, ingest);
+
+        coordinator.executePlan(gatePlan(profileId, List.of("Data Analyst"), "Gate gate-title").id(), profileId, true);
+
+        Map<String, Object> row = matchRow(profileId, ingest.jobId());
+        assertThat(row.get("recommendation")).isEqualTo("FILTERED_OUT");
+        assertThat(String.valueOf(row.get("breakdown"))).contains("\"criterion\": \"TITLE\"");
+        assertNothingEnteredThePipeline(profileId, ingest.jobId());
+    }
+
+    @Test
+    @DisplayName("Both match paths agree on an excluded job, in either order")
+    void thePlanPathAndTheIngestionPathAgreeInEitherOrder() {
+        UUID profileId = createTestProfile("gate-two-paths@example.com");
+        insertFullTimeOnlyPreferences(profileId);
+        UUID sourceId = gateSource("gate-two-paths");
+
+        // Order 1: plan path, then ingestion path.
+        JobDiscoveryService.IngestResult first = ingestGateJob(sourceId, "gate-order-1", "Senior Backend Engineer", "CONTRACT");
+        planReturns(sourceId, first);
+        coordinator.executePlan(gatePlan(profileId, List.of("Senior Backend Engineer"), "Gate gate-two-paths").id(), profileId, true);
+        pipeline.onJobIngested(first.jobId(), "UPDATED");
+
+        // Order 2: ingestion path, then plan path.
+        JobDiscoveryService.IngestResult second = ingestGateJob(sourceId, "gate-order-2", "Senior Backend Engineer", "CONTRACT");
+        pipeline.onJobIngested(second.jobId(), "INSERTED");
+        planReturns(sourceId, second);
+        coordinator.executePlan(gatePlan(profileId, List.of("Senior Backend Engineer"), "Gate gate-two-paths").id(), profileId, true);
+
+        for (UUID jobId : List.of(first.jobId(), second.jobId())) {
+            Map<String, Object> row = matchRow(profileId, jobId);
+            assertThat(row.get("recommendation")).as("job %s", jobId).isEqualTo("FILTERED_OUT");
+            assertThat(((Number) row.get("score")).intValue()).isZero();
+            assertNothingEnteredThePipeline(profileId, jobId);
+        }
+    }
+
     private UUID createTestProfile(String email) {
         UUID userId = UuidV7.generate();
         UUID profileId = UuidV7.generate();
