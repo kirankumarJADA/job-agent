@@ -19,6 +19,10 @@ import java.util.*;
  * These criteria shape the reranker's score only. Eligibility is decided first, by
  * {@link HardFilterService} against the candidate's own active preference set, inside
  * {@link JobMatchService}. So plan targeting can narrow what the preferences allow, never widen it.
+ * <p>
+ * {@code primaryKeywords} are search terms (plan skills and keywords plus the preference
+ * {@code keywordsInclude}). They are never treated as skills the candidate has: skill credit comes
+ * only from confirmed Master Profile skills ({@code ProfileRepository#findConfirmedSkills}).
  */
 public record EffectiveMatchingCriteria(
         UUID profileId,

@@ -284,6 +284,16 @@ public class ProfileRepository {
         return jdbcTemplate.query("select * from skills where profile_id = ?", skillRowMapper(), profileId);
     }
 
+    /**
+     * The skills the candidate has confirmed on their Master Profile: entered by hand or accepted from a
+     * résumé import ({@code evidence_status = 'USER_VERIFIED'}, V013). Only these may earn skill-match credit
+     * in MATCH; a pending or rejected skill, a search keyword or a role title never does.
+     */
+    public List<SkillRecord> findConfirmedSkills(UUID profileId) {
+        return jdbcTemplate.query("select * from skills where profile_id = ? and evidence_status = 'USER_VERIFIED'",
+                skillRowMapper(), profileId);
+    }
+
     public static final class DuplicateSkillException extends RuntimeException {
         public DuplicateSkillException(String name) {
             super("A skill named '" + name + "' already exists for this profile");

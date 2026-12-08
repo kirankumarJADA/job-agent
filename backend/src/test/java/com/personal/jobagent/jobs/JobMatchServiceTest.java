@@ -75,7 +75,7 @@ class JobMatchServiceTest {
     }
 
     private void profileSkills(String... names) {
-        when(profileRepository.findSkills(PROFILE)).thenReturn(java.util.Arrays.stream(names)
+        when(profileRepository.findConfirmedSkills(PROFILE)).thenReturn(java.util.Arrays.stream(names)
                 .map(n -> new com.personal.jobagent.profile.SkillRecord(UUID.randomUUID(), PROFILE, n, "Test", 4, null, null))
                 .toList());
     }
