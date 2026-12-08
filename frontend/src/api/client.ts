@@ -26,6 +26,35 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The request never reached the server, or its response was blocked before the page could read it: the browser
+ * reports both as a bare `TypeError("Failed to fetch")`. The usual causes are no connection, the server being
+ * unreachable, or this page's address not being one the server accepts (CORS). Status 0 marks it, so callers that
+ * branch on status still work, and the message tells the person what to do instead of "Failed to fetch".
+ */
+export class ApiNetworkError extends ApiError {
+  constructor() {
+    super(0, NETWORK_ERROR_MESSAGE);
+    this.name = 'ApiNetworkError';
+  }
+}
+
+export const NETWORK_ERROR_MESSAGE =
+  "Robin's server could not be reached. Check your internet connection and try again. " +
+  "If this keeps happening, open Robin from its main web address rather than a bookmarked or preview link.";
+
+/** `fetch`, with a transport failure turned into an ApiNetworkError. An aborted request is rethrown unchanged. */
+async function sendRequest(url: string, init: RequestInit): Promise<Response> {
+  try {
+    return await fetch(url, init);
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw error;
+    }
+    throw new ApiNetworkError();
+  }
+}
+
 function getCookie(name: string): string | null {
   const match = document.cookie.match(new RegExp('(^|;\\s*)(' + name + ')=([^;]*)'));
   return match ? decodeURIComponent(match[3]) : null;
@@ -93,7 +122,7 @@ export async function apiFetch<T>(endpoint: string, options: RequestInit = {}): 
     }
   }
 
-  const res = await fetch(url, {
+  const res = await sendRequest(url, {
     ...options,
     headers,
     credentials: 'include',
@@ -156,7 +185,7 @@ export async function apiDownload(endpoint: string, fallbackName: string): Promi
       // Fall back to the session cookie, exactly like apiFetch.
     }
   }
-  const res = await fetch(url, { method: 'GET', headers, credentials: 'include' });
+  const res = await sendRequest(url, { method: 'GET', headers, credentials: 'include' });
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {

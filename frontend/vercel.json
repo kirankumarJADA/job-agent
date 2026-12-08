@@ -18,5 +18,13 @@
     { "source": "/auto-apply", "destination": "/index.html" },
     { "source": "/auto-apply-activity", "destination": "/index.html" },
     { "source": "/sandbox-registrations", "destination": "/index.html" }
+  ],
+  "redirects": [
+    {
+      "source": "/:path*",
+      "has": [{ "type": "host", "value": "job-agent-beige.vercel.app" }],
+      "destination": "https://www.aplivenosi.com/:path*",
+      "permanent": false
+    }
   ]
 }

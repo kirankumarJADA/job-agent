@@ -226,6 +226,18 @@ public class SecurityConfig {
                         // (local profile only). Never a candidate operation; the
                         // seeder also refuses when app.seed.uk-jobs.enabled=false.
                         .requestMatchers("/api/v1/jobs/seed-uk").hasAnyRole("OPERATOR", "ADMIN")
+                        // System administration acts for every account, not the caller's own data: the model
+                        // catalogue and task routing (LlmAdminController), LLM call statistics, model benchmarks,
+                        // the live LLM ping, and the CLI bridge (which drafts against a fixed seed profile). With
+                        // public registration these must never be reachable by an ordinary candidate account.
+                        .requestMatchers(
+                                "/api/v1/models", "/api/v1/models/**",
+                                "/api/v1/routing", "/api/v1/routing/**",
+                                "/api/v1/llm-calls/**",
+                                "/api/v1/benchmarks/**",
+                                "/api/v1/system/llm/**",
+                                "/cli/**"
+                        ).hasAnyRole("OPERATOR", "ADMIN")
                         .anyRequest().authenticated()
                 );
         return http.build();

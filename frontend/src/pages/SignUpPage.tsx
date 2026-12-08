@@ -29,10 +29,12 @@ import {
  * neither reach the application nor be refused into it; the verification
  * screen owns that waiting period.
  *
- * The invite-code field's requiredness comes from the server
- * (`/auth/registration-policy`) rather than being guessed. When the policy
- * cannot be read, the field is treated as required — the safe direction: the
- * backend refuses a missing code, and an unnecessary one is ignored.
+ * Whether the invite-code field exists comes from the server
+ * (`/auth/registration-policy`) rather than being guessed. When registration is
+ * open (`inviteCodeRequired: false`) the field is not shown and no code is
+ * sent. When the policy cannot be read, the field is shown as required — the
+ * safe direction: the backend refuses a missing code, and an unnecessary one
+ * is ignored.
  */
 export const SignUpPage: React.FC = () => {
   const { signUp, signInWithGoogle, firebaseConfigured, missingFirebaseKeys } = useAuth();
@@ -108,7 +110,7 @@ export const SignUpPage: React.FC = () => {
 
     setSubmitting(true);
     try {
-      await signUp({ fullName, email, password, inviteCode });
+      await signUp({ fullName, email, password, inviteCode: showInviteCodeRequired ? inviteCode : '' });
       // The Firebase account exists; the route guards take the visitor to
       // the verification screen from here. That screen reports whether the
       // verification-email request succeeded.
@@ -124,7 +126,7 @@ export const SignUpPage: React.FC = () => {
     setFormError(null);
     setGoogleSubmitting(true);
     try {
-      await signInWithGoogle({ inviteCode: inviteCode || undefined });
+      await signInWithGoogle({ inviteCode: showInviteCodeRequired && inviteCode ? inviteCode : undefined });
       navigate('/', { replace: true });
     } catch (error) {
       setFormError(describeSignUpFailure(error));
@@ -226,20 +228,22 @@ export const SignUpPage: React.FC = () => {
           error={errors.confirmPassword}
         />
 
-        <FormField
-          label={showInviteCodeRequired ? 'Invite Code' : 'Invite Code (optional)'}
-          value={inviteCode}
-          onChange={(value) => setField('inviteCode', value, setInviteCode)}
-          placeholder="Provided by whoever invited you"
-          autoComplete="off"
-          disabled={busy}
-          error={errors.inviteCode}
-          hint={
-            inviteCodeRequired === true
-              ? 'Registration is limited to invited users.'
-              : undefined
-          }
-        />
+        {showInviteCodeRequired && (
+          <FormField
+            label="Invite Code"
+            value={inviteCode}
+            onChange={(value) => setField('inviteCode', value, setInviteCode)}
+            placeholder="Provided by whoever invited you"
+            autoComplete="off"
+            disabled={busy}
+            error={errors.inviteCode}
+            hint={
+              inviteCodeRequired === true
+                ? 'Registration is limited to invited users.'
+                : undefined
+            }
+          />
+        )}
 
         <button
           type="submit"
@@ -278,6 +282,10 @@ export function describeSignUpFailure(error: unknown): string {
     return error.message;
   }
   if (error instanceof ApiError) {
+    if (error.status === 0) {
+      // The server was never reached (ApiNetworkError): its message says what to do.
+      return error.message;
+    }
     if (error.status === 403) {
       // The registration gate refused: a missing or wrong invite code — or an
       // address that was never verified, which the verification screen handles.

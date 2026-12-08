@@ -56,6 +56,21 @@ describe('Vercel SPA routing', () => {
     expect(sources.every((source) => !source.startsWith('/assets/'))).toBe(true);
   });
 
+  it('sends the Vercel production alias to the canonical domain the API accepts', () => {
+    // The backend's CORS allowlist trusts only the canonical domain. Sign-in from the
+    // job-agent-beige.vercel.app alias was refused by CORS and surfaced as "Failed to fetch".
+    const redirects = (config as unknown as {
+      redirects?: Array<{ source: string; has?: Array<{ type: string; value: string }>; destination: string; permanent: boolean }>;
+    }).redirects ?? [];
+    const alias = redirects.find((r) => r.has?.some((h) => h.type === 'host' && h.value === 'job-agent-beige.vercel.app'));
+
+    expect(alias).toBeDefined();
+    expect(alias?.source).toBe('/:path*');
+    expect(alias?.destination).toBe('https://www.aplivenosi.com/:path*');
+    // Only that one host is redirected: no unconditional redirect may take over every request.
+    expect(redirects.every((r) => (r.has ?? []).some((h) => h.type === 'host'))).toBe(true);
+  });
+
   it('keeps the Vercel configuration alongside the SPA entrypoint in frontend root', () => {
     expect(config.$schema).toBe('https://openapi.vercel.sh/vercel.json');
     expect(existsSync(resolve(frontendRoot, 'index.html'))).toBe(true);

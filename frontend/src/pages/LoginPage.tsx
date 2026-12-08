@@ -171,6 +171,10 @@ export function describeSignInFailure(error: unknown): string {
     return error.message;
   }
   if (error instanceof ApiError) {
+    if (error.status === 0) {
+      // The server was never reached (ApiNetworkError): its message says what to do.
+      return error.message;
+    }
     if (error.status === 403 && error.message.includes('invite')) {
       return 'There is no account for this Google identity yet, and registration needs an invite code. Use Create account below.';
     }

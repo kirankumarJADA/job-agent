@@ -54,11 +54,24 @@ public class ProductionConfiguration {
         log.info("Production invariant verified: worker event token is configured ({} chars)", workerToken.length());
     }
 
-    private void requireInviteGate() {
+    /**
+     * Reports the registration policy. Public registration is a deliberate production choice: the prod profile still
+     * defaults to requiring an invite code (fail closed), so registration opens only when APP_REQUIRE_INVITE_CODE is
+     * explicitly set to false. Candidate data is owner-scoped (OwnerContext) and system administration endpoints are
+     * operator-only (SecurityConfig), so an open sign-up form no longer exposes other accounts' data.
+     */
+    void requireInviteGate() {
         if (!requireInviteCode) {
-            throw new IllegalStateException("APP_REQUIRE_INVITE_CODE must not be disabled in the prod profile — "
-                    + "signups would be open to anyone with the deployment URL");
+            log.warn("Production registration is PUBLIC (APP_REQUIRE_INVITE_CODE=false): anyone can create an "
+                    + "account. Firebase email verification, password rules, duplicate-account prevention and rate "
+                    + "limits still apply; existing accounts are unaffected.");
+            return;
         }
         log.info("Production invariant verified: registration invite gate is enforced");
+    }
+
+    /** Visible for testing: whether this deployment admits sign-ups without an invite code. */
+    public boolean publicRegistration() {
+        return !requireInviteCode;
     }
 }
