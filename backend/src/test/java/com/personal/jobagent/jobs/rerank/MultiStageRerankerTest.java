@@ -1,5 +1,6 @@
 package com.personal.jobagent.jobs.rerank;
 
+import com.personal.jobagent.jobs.EffectiveMatchingCriteria;
 import com.personal.jobagent.jobs.JobRecord;
 import com.personal.jobagent.jobs.SemanticSkillMatcher;
 import com.personal.jobagent.jobs.SeniorityClassifier;
@@ -121,7 +122,7 @@ class MultiStageRerankerTest {
     @DisplayName("Stage 2: Skill matching semantically captures synonyms (ReactJS -> React)")
     void stage2_semanticSkillMatching() {
         JobRecord job = job("Frontend Developer", "MID", 60000, List.of("React"));
-        when(profileRepo.findSkills(profileId)).thenReturn(List.of(
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
                 new SkillRecord(UUID.randomUUID(), profileId, "ReactJS", "CORE", 4, null, null)
         ));
         PreferenceSetRecord prefs = prefs(List.of("Frontend Developer"), List.of("MID"), 50000L);
@@ -131,6 +132,79 @@ class MultiStageRerankerTest {
         assertThat(result.eligible()).isTrue();
         assertThat(result.matchedSkills()).contains("ReactJS");
         assertThat(result.stageScores().get("skills_overlap")).isEqualTo(1.0);
+    }
+
+    // ── Only confirmed Master Profile skills earn skill credit ────────────────────────────────
+
+    /** Search-plan criteria whose keywords name exactly the job's skills. */
+    private EffectiveMatchingCriteria planKeywords(List<String> keywords) {
+        return new EffectiveMatchingCriteria(profileId, List.of("Backend Engineer"), keywords, List.of(),
+                List.of(), List.of(), List.of(), null, "NONE", List.of(), List.of(), Map.of());
+    }
+
+    @Test
+    @DisplayName("Stage 2: a candidate without Java gets no Java credit when the search plan names Java")
+    void stage2_searchKeywordsAreNeverCountedAsCandidateSkills() {
+        JobRecord job = job("Backend Engineer", null, 60000, List.of("Java", "Kafka"));
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of());
+
+        RerankResult result = reranker.rerank(job, profileId, planKeywords(List.of("Java", "Kafka")));
+
+        assertThat(result.eligible()).isTrue();
+        assertThat(result.stageScores().get("skills_overlap")).isEqualTo(0.0);
+        assertThat(result.matchedSkills()).isEmpty();
+        assertThat(result.missingSkills()).containsExactlyInAnyOrder("Java", "Kafka");
+    }
+
+    @Test
+    @DisplayName("Stage 2: a confirmed Java skill earns Java credit")
+    void stage2_confirmedSkillEarnsCredit() {
+        JobRecord job = job("Backend Engineer", null, 60000, List.of("Java", "Kafka"));
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
+                new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 4, null, null)));
+
+        RerankResult result = reranker.rerank(job, profileId, planKeywords(List.of("Java", "Kafka")));
+
+        assertThat(result.matchedSkills()).containsExactly("Java");
+        assertThat(result.stageScores().get("skills_overlap")).isEqualTo(0.5);
+    }
+
+    @Test
+    @DisplayName("Stage 2: a skill the candidate has not confirmed never earns credit, even if it is on the profile")
+    void stage2_unconfirmedSkillNeverEarnsCredit() {
+        JobRecord job = job("Backend Engineer", null, 60000, List.of("Java"));
+        // On the profile, but not confirmed: only findConfirmedSkills feeds scoring.
+        when(profileRepo.findSkills(profileId)).thenReturn(List.of(
+                new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 4, null, null)));
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of());
+
+        RerankResult result = reranker.rerank(job, profileId, planKeywords(List.of()));
+
+        assertThat(result.stageScores().get("skills_overlap")).isEqualTo(0.0);
+        assertThat(result.matchedSkills()).isEmpty();
+        verify(profileRepo, never()).findSkills(profileId);
+    }
+
+    @Test
+    @DisplayName("Search keywords cannot lift a job over the APPLY or the assisted auto-apply (85) threshold")
+    void searchKeywordsCannotInflateTheAutoApplyThreshold() {
+        JobRecord job = job("Backend Engineer", null, 60000, List.of("Java", "Kafka"));
+
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of());
+        RerankResult keywordsOnly = reranker.rerank(job, profileId, planKeywords(List.of("Java", "Kafka")));
+
+        // Title fit 1.0 (weight 25) and skill 0.0 (weight 35): 25/60 -> 42. The keywords used to make it 100.
+        assertThat(keywordsOnly.overallScore()).isEqualTo(42);
+        assertThat(keywordsOnly.recommendation()).isEqualTo("SKIP");
+        assertThat(keywordsOnly.overallScore()).isLessThan(MultiStageReranker.APPLY_THRESHOLD);
+
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
+                new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 4, null, null),
+                new SkillRecord(UUID.randomUUID(), profileId, "Kafka", "CORE", 4, null, null)));
+        RerankResult confirmed = reranker.rerank(job, profileId, planKeywords(List.of("Java", "Kafka")));
+
+        assertThat(confirmed.overallScore()).isEqualTo(100);
+        assertThat(confirmed.recommendation()).isEqualTo("APPLY");
     }
 
     @Test
@@ -151,7 +225,7 @@ class MultiStageRerankerTest {
     @DisplayName("Stage 5: Holistic synthesis produces rich stage breakdown and narrative")
     void stage5_holisticBreakdown() {
         JobRecord job = job("Senior Backend Engineer", "SENIOR", 85000, List.of("Java", "Spring Boot", "PostgreSQL"));
-        when(profileRepo.findSkills(profileId)).thenReturn(List.of(
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
                 new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 5, null, null),
                 new SkillRecord(UUID.randomUUID(), profileId, "Spring Boot", "CORE", 4, null, null)
         ));
@@ -172,7 +246,7 @@ class MultiStageRerankerTest {
     void stage5_visaScoreIntegratedIntoHolisticScore() {
         UUID companyId = UUID.randomUUID();
         JobRecord job = jobWithCompany(companyId, "Software Engineer", "MID", 60000, List.of("Java"));
-        when(profileRepo.findSkills(profileId)).thenReturn(List.of(
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
                 new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 5, null, null)
         ));
         PreferenceSetRecord prefs = new PreferenceSetRecord(

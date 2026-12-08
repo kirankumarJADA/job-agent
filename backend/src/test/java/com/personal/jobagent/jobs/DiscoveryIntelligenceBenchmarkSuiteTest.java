@@ -136,7 +136,7 @@ public class DiscoveryIntelligenceBenchmarkSuiteTest {
             List<SkillRecord> skillRecords = candidate.skills().stream()
                     .map(s -> new SkillRecord(UUID.randomUUID(), profileId, s, "CORE", 4, null, null))
                     .toList();
-            when(profileRepo.findSkills(profileId)).thenReturn(skillRecords);
+            when(profileRepo.findConfirmedSkills(profileId)).thenReturn(skillRecords);
 
             PreferenceSetRecord prefs = new PreferenceSetRecord(
                     UUID.randomUUID(),
@@ -370,7 +370,7 @@ public class DiscoveryIntelligenceBenchmarkSuiteTest {
 
         UUID profileId = UUID.randomUUID();
         // Candidate has perfect skills for Java
-        when(profileRepo.findSkills(profileId)).thenReturn(List.of(
+        when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of(
                 new SkillRecord(UUID.randomUUID(), profileId, "Java", "CORE", 5, null, null),
                 new SkillRecord(UUID.randomUUID(), profileId, "Spring Boot", "CORE", 5, null, null),
                 new SkillRecord(UUID.randomUUID(), profileId, "Postgres", "CORE", 5, null, null)

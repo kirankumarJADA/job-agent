@@ -174,22 +174,15 @@ public class MultiStageReranker {
         // ─────────────────────────────────────────────────────────────
         // STAGE 2: Semantic Skills Overlap
         // ─────────────────────────────────────────────────────────────
+        // Only the candidate's confirmed Master Profile skills earn skill credit. Search-plan skills and
+        // keywords and the preference keywordsInclude list describe what to search for, not what the
+        // candidate can do, so they are never added here (they still drive discovery queries).
         Set<String> candidateSkills = profileId != null
-                ? profileRepository.findSkills(profileId).stream()
+                ? profileRepository.findConfirmedSkills(profileId).stream()
                 .map(s -> s.name() == null ? "" : s.name().trim())
                 .filter(s -> !s.isEmpty())
                 .collect(java.util.stream.Collectors.toSet())
                 : Set.of();
-
-        if (criteria.primaryKeywords() != null && !criteria.primaryKeywords().isEmpty()) {
-            Set<String> augmentedSkills = new HashSet<>(candidateSkills);
-            for (String pk : criteria.primaryKeywords()) {
-                if (pk != null && !pk.isBlank()) {
-                    augmentedSkills.add(pk.trim());
-                }
-            }
-            candidateSkills = augmentedSkills;
-        }
 
         List<String> jobSkills = job.skillsExtracted() != null ? job.skillsExtracted() : List.of();
         SemanticSkillMatcher.SemanticOverlap overlap = semanticSkillMatcher.computeOverlap(jobSkills, candidateSkills);

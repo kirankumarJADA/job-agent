@@ -177,6 +177,48 @@ public class JobMatchServiceRankingPersistenceIT {
         }));
     }
 
+    @Test
+    @DisplayName("Only confirmed profile skills earn credit: a PENDING skill and an 'include' keyword never do")
+    void onlyConfirmedProfileSkillsEarnSkillCredit() {
+        UUID profileId = createTestProfile("candidate-confirmed-skills@example.com");
+
+        // Java is confirmed (the default USER_VERIFIED); Kafka is on the profile but still PENDING.
+        jdbcTemplate.update("INSERT INTO skills (id, profile_id, name, mastery) VALUES (?, ?, 'Java', 4)",
+                UuidV7.generate(), profileId);
+        jdbcTemplate.update("""
+                INSERT INTO skills (id, profile_id, name, mastery, evidence_status)
+                VALUES (?, ?, 'Kafka', 4, 'PENDING')
+                """, UuidV7.generate(), profileId);
+        assertThat(profileRepository.findConfirmedSkills(profileId)).extracting(SkillRecord::name).containsExactly("Java");
+        assertThat(profileRepository.findSkills(profileId)).hasSize(2);
+
+        // "Go" is only a search keyword the candidate wants to include, never a skill they have.
+        PreferenceSetRecord prefs = new PreferenceSetRecord(
+                UuidV7.generate(), profileId,
+                List.of("Payments Engineer"), List.of("Go"), List.of(),
+                List.of(), List.of(), List.of(), List.of(), List.of(), null, "NONE", List.of(), List.of(), "MANUAL",
+                Map.of("skill", 35, "experience", 20, "visa", 10, "location", 10, "salary", 15, "career", 5, "difficulty", 5),
+                Map.of(), true);
+
+        JobDiscoveryService.IngestResult ingest = jobDiscoveryService.ingestJob(new JobDiscoveryService.IngestJobCommand(
+                getOrCreateSource(), "confirmed-skills-1", null, "Ledger Ltd", "Payments Engineer",
+                "London", "London", "GB", "HYBRID", "FULL_TIME", "SENIOR",
+                BigDecimal.valueOf(80000), BigDecimal.valueOf(90000), "GBP",
+                "Payments services in Java, Kafka and Go.", List.of("Java", "Kafka", "Go"),
+                "https://example.com/apply/confirmed-1", "https://example.com/jobs/confirmed-1", Instant.now()));
+
+        jobMatchService.evaluateMatch(ingest.jobId(), profileId, prefs);
+
+        Map<String, Object> row = jdbcTemplate.queryForMap("""
+                SELECT breakdown->'matched_skills' AS matched,
+                       (breakdown->'stage_scores'->>'skills_overlap')::numeric AS stage_overlap
+                FROM job_matches WHERE job_id = ? AND profile_id = ?
+                """, ingest.jobId(), profileId);
+        assertThat(String.valueOf(row.get("matched"))).isEqualTo("[\"Java\"]");
+        // 1 of the 3 listed skills: neither the PENDING Kafka nor the keyword Go counted.
+        assertThat(((BigDecimal) row.get("stage_overlap")).doubleValue()).isCloseTo(1.0 / 3.0, org.assertj.core.data.Offset.offset(0.001));
+    }
+
     private UUID getOrCreateSource() {
         UUID sourceId = UuidV7.generate();
         jdbcTemplate.update("""

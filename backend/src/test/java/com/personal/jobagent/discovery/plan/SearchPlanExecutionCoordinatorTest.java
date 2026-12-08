@@ -105,8 +105,11 @@ class SearchPlanExecutionCoordinatorTest {
         assertThat(summary.errors()).isEmpty();
 
         // Verify Adzuna received query parameters
+        // The plan's skills still drive the search query, even though MATCH never counts them as candidate skills.
         verify(boardDiscoveryService).run(eq(sourceId1), eq(BoardDiscoveryService.Mode.SCHEDULED), argThat(params ->
                 params.containsKey("what") && params.containsKey("where") && params.get("where").equals("London")
+                        && String.valueOf(params.get("what")).toLowerCase(java.util.Locale.ROOT).contains("java")
+                        && String.valueOf(params.get("what")).toLowerCase(java.util.Locale.ROOT).contains("spring")
         ), eq(planId), any(UUID.class), anyInt(), anyLong());
 
         // Verify match evaluation was called for both jobs

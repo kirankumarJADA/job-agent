@@ -471,7 +471,8 @@ public class JobMatchService {
         }
         // Collect candidate skills as their original names (not lower-cased)
         // so the semantic matcher can report them meaningfully.
-        Set<String> candidateSkills = profileRepository.findSkills(profileId).stream()
+        // Confirmed Master Profile skills only, the same source the reranker scores from.
+        Set<String> candidateSkills = profileRepository.findConfirmedSkills(profileId).stream()
                 .map(s -> s.name() == null ? "" : s.name().trim())
                 .filter(s -> !s.isEmpty())
                 .collect(java.util.stream.Collectors.toSet());
