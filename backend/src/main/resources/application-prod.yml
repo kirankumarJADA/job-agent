@@ -77,10 +77,13 @@ app:
     client-email: ${FIREBASE_CLIENT_EMAIL:}
     private-key: ${FIREBASE_PRIVATE_KEY:}
   auth:
-    # Production MUST gate new registrations. The critical case is the one
-    # where APP_REGISTRATION_INVITE_CODE was never set: registration is then
-    # refused outright, never opened. Signing in to an existing account is
-    # unaffected. See RegistrationGate.
+    # Fail closed by default: unless APP_REQUIRE_INVITE_CODE is explicitly
+    # false, new registrations need APP_REGISTRATION_INVITE_CODE, and a deploy
+    # that never set that code refuses registration outright. Set
+    # APP_REQUIRE_INVITE_CODE=false for public registration (Firebase email
+    # verification, password rules, duplicate-account prevention and rate
+    # limits still apply). Signing in to an existing account is unaffected
+    # either way. See RegistrationGate and ProductionConfiguration.
     require-invite-code: ${APP_REQUIRE_INVITE_CODE:true}
     registration-invite-code: ${APP_REGISTRATION_INVITE_CODE:}
   # Comma-separated explicit origins (never "*"; credentials are allowed).

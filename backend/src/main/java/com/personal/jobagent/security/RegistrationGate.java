@@ -11,11 +11,13 @@ import java.security.MessageDigest;
 /**
  * Decides whether a *brand-new* account may be created.
  *
- * <p>This exists because creating the authentication layer alone would not
- * have been enough: this application's job, application, notification and
- * audit data is global rather than user-scoped, so on a public production URL
- * anyone who could reach the sign-up form could create an account and read
- * that data. Registration is therefore gated, and the gate fails closed.
+ * <p>It was introduced while job, application, notification and audit data were
+ * global rather than user-scoped, so any account could read them. Candidate
+ * data is now owner-scoped ({@code OwnerContext}) and system administration is
+ * operator-only ({@code SecurityConfig}), so production may run with open
+ * registration ({@code APP_REQUIRE_INVITE_CODE=false}). The gate still fails
+ * closed by default: the prod profile requires an invite code unless that
+ * variable explicitly says otherwise.
  *
  * <p>Two properties drive it:
  *
@@ -28,8 +30,8 @@ import java.security.MessageDigest;
  * by default. The outcomes are then:
  *
  * <ul>
- *   <li>{@code require-invite-code=false} — allowed. Local development only;
- *       that is the base profile's default.</li>
+ *   <li>{@code require-invite-code=false} — allowed (public registration). The
+ *       base profile's default, and production's when it is set explicitly.</li>
  *   <li>{@code require-invite-code=true}, code configured, caller's code
  *       matches — allowed.</li>
  *   <li>{@code require-invite-code=true}, code configured, caller's code

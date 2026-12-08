@@ -44,11 +44,26 @@ class ProductionConfigurationTest {
     }
 
     @Test
-    void aDisabledInviteGateRefusesStartup() {
+    void anExplicitlyDisabledInviteGateStartsWithPublicRegistration() {
+        // APP_REQUIRE_INVITE_CODE=false is a deliberate production choice: startup succeeds and reports it.
         ProductionConfiguration configuration = new ProductionConfiguration("0123456789abcdef0123456789abcdef", false);
+        configuration.verifyProductionInvariants(); // no exception
+        assertThat(configuration.publicRegistration()).isTrue();
+    }
+
+    @Test
+    void theInviteGateStaysEnforcedByDefault() {
+        ProductionConfiguration configuration = new ProductionConfiguration("0123456789abcdef0123456789abcdef", true);
+        configuration.verifyProductionInvariants();
+        assertThat(configuration.publicRegistration()).isFalse();
+    }
+
+    @Test
+    void publicRegistrationNeverRelaxesTheWorkerTokenInvariant() {
+        ProductionConfiguration configuration = new ProductionConfiguration("too-short", false);
         assertThatThrownBy(configuration::verifyProductionInvariants)
                 .isInstanceOf(IllegalStateException.class)
-                .hasMessageContaining("APP_REQUIRE_INVITE_CODE");
+                .hasMessageContaining("WORKER_EVENT_TOKEN");
     }
 
     @Test
