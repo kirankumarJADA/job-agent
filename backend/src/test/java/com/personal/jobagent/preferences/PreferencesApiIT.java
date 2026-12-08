@@ -240,6 +240,105 @@ class PreferencesApiIT {
         SecurityContextHolder.clearContext();
     }
 
+    /** What PreferencesPage now sends when the candidate never chose a restriction. */
+    private static final String UNTOUCHED_SAVE = """
+            {
+              "titles": [],
+              "keywordsInclude": [],
+              "keywordsExclude": [],
+              "requiredSkills": [],
+              "locationsAllowed": [],
+              "remoteTypes": [],
+              "employmentTypes": [],
+              "experienceLevels": [],
+              "companySizePref": [],
+              "industryPref": [],
+              "salaryMinGbp": null,
+              "sponsorshipPolicy": "SHOW_ALL",
+              "applicationMode": "ASSISTED",
+              "scoringWeights": {
+                "skill": 30, "experience": 15, "visa": 20, "location": 10,
+                "salary": 10, "career": 10, "difficulty": 5
+              },
+              "extraFilters": {}
+            }
+            """;
+
+    @Test
+    void anUntouchedSaveStoresNoRestrictionTheCandidateDidNotChoose() throws Exception {
+        MockHttpSession session = loginAndGetSession();
+
+        mockMvc.perform(put("/api/v1/preferences").session(session).with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(UNTOUCHED_SAVE))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/v1/preferences").session(session))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.locationsAllowed").isEmpty())
+                .andExpect(jsonPath("$.employmentTypes").isEmpty())
+                .andExpect(jsonPath("$.remoteTypes").isEmpty())
+                .andExpect(jsonPath("$.salaryMinGbp").value(org.hamcrest.Matchers.nullValue()))
+                .andExpect(jsonPath("$.extraFilters.countries").doesNotExist());
+
+        var row = jdbc.queryForMap("""
+                select ps.salary_min_gbp, cardinality(ps.locations_allowed) as locations,
+                       cardinality(ps.employment_types) as employment, ps.extra_filters::text as extra
+                from preference_sets ps
+                join profiles p on p.id = ps.profile_id
+                join users u on u.id = p.user_id
+                where u.email = 'dev@example.local' and ps.is_active = true
+                """);
+        assertThat(row.get("salary_min_gbp")).isNull();
+        assertThat(((Number) row.get("locations")).intValue()).isZero();
+        assertThat(((Number) row.get("employment")).intValue()).isZero();
+        assertThat(String.valueOf(row.get("extra"))).doesNotContain("countries");
+    }
+
+    @Test
+    void aSaveNamingAnotherCandidatesIdsStillOnlyChangesTheCallersOwnRow() throws Exception {
+        // The dev account's own row and ids, which the stranger will put in the body.
+        var devRow = jdbc.queryForMap("""
+                select ps.id as pref_id, ps.profile_id
+                from preference_sets ps
+                join profiles p on p.id = ps.profile_id
+                join users u on u.id = p.user_id
+                where u.email = 'dev@example.local' and ps.is_active = true
+                """);
+
+        UUID userC = UUID.randomUUID();
+        String emailC = "intruder-" + userC + "@preferences.test";
+        jdbc.update("""
+                insert into users (id, email, password_hash, display_name, auth_provider)
+                values (?, ?, null, 'Intruder', 'FIREBASE') on conflict (email) do nothing
+                """, userC, emailC);
+        UUID userCResolved = jdbc.queryForObject("select id from users where email = ?", UUID.class, emailC);
+        UUID profileC = profileRepository.createProfile(userCResolved, null, null, null, null, null, null, null);
+        jdbc.update("""
+                insert into preference_sets (id, profile_id, titles, scoring_weights)
+                values (?, ?, array['Intruder Only'], ?::jsonb)
+                """, UUID.randomUUID(), profileC,
+                "{\"skill\":30,\"experience\":15,\"visa\":20,\"location\":10,\"salary\":10,\"career\":10,\"difficulty\":5}");
+
+        asUser(userCResolved);
+        String hostile = COMPACT_SAVE
+                .replace("[\"Backend Engineer\", \"Platform Engineer\"]", "[\"Intruder Write\"]")
+                .replaceFirst("\\{", "{\"id\": \"" + devRow.get("pref_id") + "\", \"profileId\": \""
+                        + devRow.get("profile_id") + "\",");
+        mockMvc.perform(put("/api/v1/preferences").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(hostile))
+                .andExpect(status().isOk());
+        SecurityContextHolder.clearContext();
+
+        assertThat(jdbc.queryForObject(
+                "select count(*) from preference_sets where profile_id = ? and titles @> array['Intruder Write']",
+                Integer.class, profileC)).isEqualTo(1);
+        assertThat(jdbc.queryForObject(
+                "select count(*) from preference_sets where id = ? and titles @> array['Intruder Write']",
+                Integer.class, devRow.get("pref_id"))).isZero();
+    }
+
     /** The principal the controller resolves ownership from (session-free). */
     private void asUser(UUID userId) {
         String email = jdbc.queryForObject(

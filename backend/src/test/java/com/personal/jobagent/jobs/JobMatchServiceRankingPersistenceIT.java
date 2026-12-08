@@ -72,7 +72,7 @@ public class JobMatchServiceRankingPersistenceIT {
     private NotificationService notificationService;
 
     @Test
-    @DisplayName("Ineligible job: Disqualified by MultiStageReranker Stage 1 persists score 0, recommendation SKIP, and no notification")
+    @DisplayName("Ineligible job: the hard-preference gate persists score 0, recommendation FILTERED_OUT with its reason, and no notification")
     void testIneligibleJobPersistsZeroScoreAndSkip() {
         UUID profileId = createTestProfile("candidate-ineligible@example.com");
 
@@ -107,17 +107,19 @@ public class JobMatchServiceRankingPersistenceIT {
         // Evaluate match
         JobMatchService.MatchResult result = jobMatchService.evaluateMatch(ingest.jobId(), profileId, prefs);
 
-        // VERIFICATION: Multi-Stage Reranker Hard Eligibility Gate strictly enforces SKIP and 0 score
+        // VERIFICATION: the hard-preference gate (HardFilterService, now inside evaluateMatch for every
+        // entry point) excludes the job before scoring: 0 score and FILTERED_OUT, as the ingestion path records it.
         assertThat(result.overall()).isEqualTo(0);
-        assertThat(result.recommendation()).isEqualTo("SKIP");
+        assertThat(result.recommendation()).isEqualTo("FILTERED_OUT");
         assertThat(result.notified()).isFalse();
 
         // Database row verification
         Map<String, Object> matchRow = jdbcTemplate.queryForMap(
-                "SELECT score, recommendation FROM job_matches WHERE job_id = ? AND profile_id = ?",
+                "SELECT score, recommendation, breakdown::text AS breakdown FROM job_matches WHERE job_id = ? AND profile_id = ?",
                 ingest.jobId(), profileId);
         assertThat(((Number) matchRow.get("score")).intValue()).isEqualTo(0);
-        assertThat(matchRow.get("recommendation")).isEqualTo("SKIP");
+        assertThat(matchRow.get("recommendation")).isEqualTo("FILTERED_OUT");
+        assertThat(String.valueOf(matchRow.get("breakdown"))).contains("TITLE");
 
         // Verify NO notification emitted for disqualified job
         verify(notificationService, never()).emit(any());

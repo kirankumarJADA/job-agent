@@ -272,17 +272,19 @@ class JobMatchServiceTest {
     }
 
     @Test
-    void anExperienceLevelMismatchLowersTheScoreRatherThanRejectingOutright() {
+    void anExperienceLevelTheCandidateExcludedIsFilteredOutBeforeScoring() {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(jobWithLevelAndLocation("JUNIOR", "London", List.of("Java"))));
         profileSkills("Java");
 
         var result = service.evaluateMatch(JOB, PROFILE, preferences(List.of("SENIOR"), null, null, 50000L, null));
 
-        // skill=1.0 (w30), experience=0.0 (w15), salary=1.0 (w10).
-        // (30+0+10)/55*100 = 72.7 -> 73. Still scored (not a hard reject) —
-        // hard rejection is HardFilterService's job, not the scorer's.
-        assertThat(result.overall()).isEqualTo(73);
-        assertThat(result.experienceFit()).isEqualTo(0.0);
+        // A declared level outside the candidate's levels is a HardFilterService exclusion. That gate now
+        // runs inside evaluateMatch for every entry point, so the job is never scored (it used to score 73
+        // here, which only the search-plan path could ever persist).
+        assertThat(result.recommendation()).isEqualTo("FILTERED_OUT");
+        assertThat(result.overall()).isZero();
+        verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB), contains("EXPERIENCE_LEVEL"));
+        verify(notifications, never()).emit(any());
     }
 
     @Test
@@ -300,19 +302,21 @@ class JobMatchServiceTest {
     }
 
     @Test
-    void aLocationMatchAndMismatchAreWeighedInOnlyWhenConfigured() {
+    void aMatchingLocationIsWeighedInAndAnExcludedLocationIsFilteredOut() {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(jobWithLevelAndLocation(null, "London", List.of("Java"))));
         profileSkills("Java");
 
         var matched = service.evaluateMatch(JOB, PROFILE, preferences(null, List.of("London"), null, 50000L, null));
         var mismatched = service.evaluateMatch(JOB, PROFILE, preferences(null, List.of("Manchester"), null, 50000L, null));
 
-        assertThat(matched.locationFit()).isEqualTo(1.0);
-        assertThat(mismatched.locationFit()).isEqualTo(0.0);
         // matched: skill=1.0(30)+location=1.0(10)+salary=1.0(10) -> 100.
-        // mismatched: skill=1.0(30)+location=0.0(10)+salary=1.0(10) -> 80.
+        assertThat(matched.locationFit()).isEqualTo(1.0);
         assertThat(matched.overall()).isEqualTo(100);
-        assertThat(mismatched.overall()).isEqualTo(80);
+        // A location outside the candidate's allowed locations is a HardFilterService exclusion, now
+        // applied before scoring on every entry point (it used to score 80 here).
+        assertThat(mismatched.recommendation()).isEqualTo("FILTERED_OUT");
+        assertThat(mismatched.overall()).isZero();
+        verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB), contains("LOCATION"));
     }
 
     @Test
@@ -432,6 +436,215 @@ class JobMatchServiceTest {
         assertThat(result.notified()).isFalse();
         verify(notifications, never()).emit(any());
         verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), eq(0), eq("SKIP"), anyString());
+    }
+
+    // ── One eligibility gate for every entry point ───────────────────────────────────────────
+
+    private static final UUID COMPANY = UUID.randomUUID();
+
+    private static PreferenceSetRecord hardPreferences(List<String> titles, List<String> employmentTypes,
+                                                       List<String> experienceLevels, List<String> companySizes) {
+        return new PreferenceSetRecord(UUID.randomUUID(), PROFILE, titles, List.of(), List.of(), List.of(),
+                List.of(), List.of(), employmentTypes, experienceLevels, null, "NONE", companySizes, List.of(),
+                "ASSISTED", Map.of(), Map.of(), true);
+    }
+
+    private static JobRecord gatedJob(String title, String employmentType, String experienceLevel) {
+        return new JobRecord(JOB, UUID.randomUUID(), "ext-gate", COMPANY, "Acme", title,
+                "London", "London", "GB", "HYBRID", employmentType, experienceLevel,
+                BigDecimal.valueOf(80000), BigDecimal.valueOf(90000), "GBP", "A role.", List.of("Java"),
+                "https://jobs.example.org/gate", "https://jobs.example.org/gate", Instant.now(), "DISCOVERED");
+    }
+
+    /** A reranker that would call every job a strong APPLY, so only the gate can stop one. */
+    private static MultiStageReranker applyEverythingReranker() {
+        MultiStageReranker reranker = mock(MultiStageReranker.class);
+        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class)))
+                .thenReturn(new RerankResult(JOB, "any", true, 95, "APPLY", Map.of("hard_eligibility", 1.0),
+                        List.of("Java"), List.of(), List.of(), List.of(), "Scored 95", "Recommended"));
+        return reranker;
+    }
+
+    private JobMatchService gatedService(MultiStageReranker reranker,
+                                         com.personal.jobagent.preferences.PreferenceSetRepository preferenceSets) {
+        PlatformTransactionManager tm = mock(PlatformTransactionManager.class);
+        when(tm.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        SemanticSkillMatcher semanticMatcher = new SemanticSkillMatcher(mock(JdbcTemplate.class), mock(ModelRouter.class));
+        return new JobMatchService(jobRepository, semanticMatcher, profileRepository, jdbc, notifications, tm,
+                new AutomationMetrics(new io.micrometer.core.instrument.simple.SimpleMeterRegistry()),
+                new com.fasterxml.jackson.databind.ObjectMapper(), reranker, new HardFilterService(jdbc), preferenceSets);
+    }
+
+    private com.personal.jobagent.preferences.PreferenceSetRepository activePreferences(PreferenceSetRecord prefs) {
+        var repository = mock(com.personal.jobagent.preferences.PreferenceSetRepository.class);
+        when(repository.findActiveByProfileId(PROFILE)).thenReturn(Optional.of(prefs));
+        return repository;
+    }
+
+    /** The search-plan entry point (criteria + owner's own preferences), widened criteria included. */
+    private static EffectiveMatchingCriteria planCriteria(List<String> titles) {
+        return new EffectiveMatchingCriteria(PROFILE, titles, List.of(), List.of(), List.of(), List.of(), List.of(),
+                null, "NONE", List.of(), List.of(), Map.of());
+    }
+
+    private void assertFilteredOutWithoutScoringOrEvents(JobMatchService.MatchResult result, MultiStageReranker reranker,
+                                                         String criterion) {
+        assertThat(result.recommendation()).isEqualTo("FILTERED_OUT");
+        assertThat(result.overall()).isZero();
+        assertThat(result.notified()).isFalse();
+        ArgumentCaptor<String> breakdown = ArgumentCaptor.forClass(String.class);
+        verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB), breakdown.capture());
+        assertThat(breakdown.getValue()).contains("\"filtered_out\":true").contains("\"criterion\":\"" + criterion + "\"");
+        verify(reranker, never()).rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class));
+        verify(notifications, never()).emit(any());
+        // The shared catalogue row is never touched by one candidate's exclusion.
+        assertThat(jdbcWritesMentioning("update jobs set status")).isZero();
+    }
+
+    /** Every JdbcTemplate.update call whose SQL contains the fragment, whatever its arguments. */
+    private long jdbcWritesMentioning(String sqlFragment) {
+        return org.mockito.Mockito.mockingDetails(jdbc).getInvocations().stream()
+                .filter(i -> i.getMethod().getName().equals("update"))
+                .filter(i -> i.getArguments().length > 0 && i.getArguments()[0] instanceof String sql
+                        && sql.contains(sqlFragment))
+                .count();
+    }
+
+    @Test
+    void planPathStoresFilteredOutForAnEmploymentTypeTheCandidateExcludesEvenWhenTheRerankerSaysApply() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of("FULL_TIME"), List.of(), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "SENIOR")));
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null);
+
+        assertFilteredOutWithoutScoringOrEvents(result, reranker, "EMPLOYMENT_TYPE");
+    }
+
+    @Test
+    void planPathStoresFilteredOutForAnExperienceLevelTheCandidateExcludes() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of(), List.of("SENIOR"), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "FULL_TIME", "ENTRY")));
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null);
+
+        assertFilteredOutWithoutScoringOrEvents(result, reranker, "EXPERIENCE_LEVEL");
+    }
+
+    @Test
+    void planPathStoresFilteredOutForACompanySizeTheCandidateExcludes() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of(), List.of(), List.of("STARTUP"))));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "FULL_TIME", "SENIOR")));
+        when(jdbc.queryForList(contains("from companies"), eq(COMPANY)))
+                .thenReturn(List.of(Map.of("size_bucket", "ENTERPRISE", "industry", "Software")));
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null);
+
+        assertFilteredOutWithoutScoringOrEvents(result, reranker, "COMPANY_SIZE");
+    }
+
+    @Test
+    void aSearchPlanCanNarrowButNeverWidenTheCandidatesTitles() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of("Backend Engineer"), List.of(), List.of(), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Data Analyst", "FULL_TIME", "SENIOR")));
+
+        // The plan asks for "Data Analyst"; the candidate's own preferences only allow backend roles.
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of("Data Analyst")), null, null);
+
+        assertFilteredOutWithoutScoringOrEvents(result, reranker, "TITLE");
+    }
+
+    @Test
+    void aJobThePreferencesAllowIsStillScoredByTheRerankerOnThePlanPath() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of("Backend Engineer"), List.of("FULL_TIME"),
+                        List.of("SENIOR"), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Senior Backend Engineer", "FULL_TIME", "SENIOR")));
+        profileSkills("Java");
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of("Senior Backend Engineer")), null, null);
+
+        assertThat(result.recommendation()).isEqualTo("APPLY");
+        assertThat(result.overall()).isEqualTo(95);
+        verify(notifications).emit(any());
+    }
+
+    @Test
+    void preferencesTheCandidateNeverRestrictedNeverFilterOutAJobOnThePlanPath() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of(), List.of(), List.of())));
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "ENTRY")));
+        profileSkills("Java");
+
+        var result = gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null);
+
+        assertThat(result.recommendation()).isEqualTo("APPLY");
+        assertThat(jdbcWritesMentioning("'FILTERED_OUT'")).isZero();
+    }
+
+    @Test
+    void thePreferencePathAppliesTheSameGateAsThePlanPath() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker, null);
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "SENIOR")));
+
+        var result = gated.evaluateMatch(JOB, PROFILE,
+                hardPreferences(List.of(), List.of("FULL_TIME"), List.of(), List.of()));
+
+        assertFilteredOutWithoutScoringOrEvents(result, reranker, "EMPLOYMENT_TYPE");
+    }
+
+    @Test
+    void thePlanPathFailsClosedWithoutAPreferenceSourceAndWritesNothing() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker, null);
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "SENIOR")));
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), null, null))
+                .isInstanceOf(IllegalStateException.class);
+        assertThat(jdbcWritesMentioning("job_matches")).isZero();
+        verify(notifications, never()).emit(any());
+    }
+
+    @Test
+    void anotherCandidatesPreferencesAreRefused() {
+        JobMatchService gated = gatedService(applyEverythingReranker(), null);
+        PreferenceSetRecord foreign = new PreferenceSetRecord(UUID.randomUUID(), UUID.randomUUID(), List.of(),
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), null, "NONE",
+                List.of(), List.of(), "ASSISTED", Map.of(), Map.of(), true);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> gated.evaluateMatch(JOB, PROFILE, foreign))
+                .isInstanceOf(IllegalArgumentException.class);
+        assertThat(jdbcWritesMentioning("job_matches")).isZero();
+    }
+
+    @Test
+    void aFilteredOutWriteIsLeaseFencedOnThePlanPath() {
+        MultiStageReranker reranker = applyEverythingReranker();
+        JobMatchService gated = gatedService(reranker,
+                activePreferences(hardPreferences(List.of(), List.of("FULL_TIME"), List.of(), List.of())));
+        var plans = mock(com.personal.jobagent.discovery.plan.SearchPlanRepository.class);
+        gated.setSearchPlanRepository(plans);
+        UUID planId = UUID.randomUUID();
+        UUID token = UUID.randomUUID();
+        when(jobRepository.findForDiscoveryMatch(JOB)).thenReturn(Optional.of(gatedJob("Backend Engineer", "CONTRACT", "SENIOR")));
+        org.mockito.Mockito.doThrow(new com.personal.jobagent.discovery.plan.ExecutionFencedException("lease lost"))
+                .when(plans).assertLeaseOwnership(planId, token);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(
+                        () -> gated.evaluateMatch(JOB, PROFILE, planCriteria(List.of()), planId, token))
+                .isInstanceOf(com.personal.jobagent.discovery.plan.ExecutionFencedException.class);
+        assertThat(jdbcWritesMentioning("job_matches")).isZero();
     }
 
     @Test

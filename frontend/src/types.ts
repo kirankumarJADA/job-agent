@@ -572,7 +572,10 @@ export interface PreferenceSet {
   remoteTypes: string[];
   employmentTypes: string[];
   experienceLevels?: string[];
-  salaryMinGbp?: number;
+  companySizePref?: string[];
+  industryPref?: string[];
+  /** Absent or null = no salary floor. Never defaulted by the UI. */
+  salaryMinGbp?: number | null;
   sponsorshipPolicy: 'SPONSORSHIP_REQUIRED' | 'SPONSORSHIP_PREFERRED' | 'SPONSORSHIP_NOT_REQUIRED' | 'SHOW_ALL';
   applicationMode: ApplicationMode;
   scoringWeights: ScoringWeights;

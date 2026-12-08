@@ -88,6 +88,29 @@ class HardFilterServiceTest {
         assertThat(service.evaluate(simpleJob(), emptyPrefs()).passed()).isTrue();
     }
 
+    /**
+     * What PreferencesPage now saves when the candidate never chose a restriction: empty lists, no salary
+     * floor, SHOW_ALL sponsorship. A contract, on-site, entry-level job in Berlin paying 40000 must pass
+     * both the lenient and the strict gate, because none of those dimensions was ever restricted. The old
+     * page saved UK-only, FULL_TIME-only and a 60000 floor, which excluded exactly this job.
+     */
+    @Test
+    void preferencesTheCandidateNeverRestrictedExcludeNothingLenientOrStrict() {
+        PreferenceSetRecord untouched = prefs(List.of(), List.of(), List.of(), List.of(), null, "SHOW_ALL",
+                List.of(), List.of(), List.of());
+        JobRecord berlinContract = job("Berlin", "Germany", "ONSITE", "CONTRACT", "ENTRY",
+                BigDecimal.valueOf(40000), COMPANY_ID, "Software Engineer", "A role.", List.of("Java"));
+
+        assertThat(service.evaluate(berlinContract, untouched).passed()).isTrue();
+        assertThat(service.evaluateStrict(berlinContract, untouched).passed()).isTrue();
+
+        PreferenceSetRecord oldFabricatedDefaults = prefs(List.of("UK"), List.of(), List.of("FULL_TIME"), List.of(),
+                60000L, "SHOW_ALL", List.of(), List.of(), List.of());
+        assertThat(service.evaluate(berlinContract, oldFabricatedDefaults).reasons())
+                .extracting(HardFilterResult.FilterReason::criterion)
+                .containsExactlyInAnyOrder("EMPLOYMENT_TYPE", "LOCATION", "SALARY_MIN");
+    }
+
     // ── Title filter ────────────────────────────────────────────────
 
     @Test
