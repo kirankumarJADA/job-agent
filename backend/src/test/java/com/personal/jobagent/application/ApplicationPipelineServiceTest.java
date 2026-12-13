@@ -80,7 +80,8 @@ class ApplicationPipelineServiceTest {
                 java.time.Instant.now(), "DISCOVERED");
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(defaultJob));
         when(jobRepository.findForDiscoveryMatch(JOB)).thenReturn(Optional.of(defaultJob));
-        when(hardFilterService.evaluate(any(JobRecord.class), any())).thenReturn(HardFilterResult.pass());
+        when(hardFilterService.evaluate(any(JobRecord.class), any(), any())).thenReturn(HardFilterResult.pass());
+        when(hardFilterService.evaluateForApplication(any(JobRecord.class), any(), any())).thenReturn(HardFilterResult.pass());
     }
 
     private static PreferenceSetRecord preferences(String mode, Long salaryMinGbp) {
@@ -90,7 +91,7 @@ class ApplicationPipelineServiceTest {
     }
 
     private static JobMatchService.MatchResult match(int score, String recommendation) {
-        return new JobMatchService.MatchResult(JOB, score, recommendation, 1.0, 0.5, 0.5, 0.5, 0.5, 0.5, false);
+        return new JobMatchService.MatchResult(JOB, score, recommendation, List.of(), false);
     }
 
     @Test

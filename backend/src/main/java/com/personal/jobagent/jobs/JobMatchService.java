@@ -74,8 +74,8 @@ public class JobMatchService {
     private static final Logger log = LoggerFactory.getLogger(JobMatchService.class);
 
     /** ≥ APPLY, ≥ REVIEW, otherwise SKIP. */
-    static final int APPLY_THRESHOLD = 70;
-    static final int REVIEW_THRESHOLD = 50;
+    static final int APPLY_THRESHOLD = MultiStageReranker.APPLY_THRESHOLD;
+    static final int REVIEW_THRESHOLD = MultiStageReranker.REVIEW_THRESHOLD;
 
     private final JobRepository jobRepository;
     private final ProfileRepository profileRepository;
@@ -138,7 +138,9 @@ public class JobMatchService {
         this.metrics = metrics;
         this.semanticSkillMatcher = semanticSkillMatcher;
         this.objectMapper = objectMapper;
-        this.multiStageReranker = multiStageReranker;
+        // The reranker IS the scoring model; the shorter constructors build the same one.
+        this.multiStageReranker = multiStageReranker != null ? multiStageReranker
+                : new MultiStageReranker(profileRepository, semanticSkillMatcher, jdbcTemplate);
         this.hardFilterService = java.util.Objects.requireNonNull(hardFilterService, "hardFilterService");
         this.preferenceSetRepository = preferenceSetRepository;
     }
@@ -150,40 +152,18 @@ public class JobMatchService {
         this.searchPlanRepository = searchPlanRepository;
     }
 
-    public record MatchResult(UUID jobId, int overall, String recommendation,
-                              double skillOverlap, double remoteFit, double salaryFit,
-                              double experienceFit, double visaFit, double locationFit,
-                              boolean notified) {
-    }
-
     /**
-     * One weighted category's contribution to {@code overall}. A null
-     * {@code score} means "not applicable" — the category is excluded from
-     * BOTH the weighted sum and the total weight it is normalised against,
-     * not neutrally scored at 0.5. This is what keeps a sparse-preference
-     * profile (most or all optional constraints unset) from having its
-     * score capped below what its one or two actual signals (skill, salary
-     * — see {@link #evaluateMatch}, which treats those two as always
-     * applicable) would otherwise earn: excluding "nothing was asked"
-     * redistributes that category's weight across the categories that DO
-     * have something to say, the same direction
-     * {@code HardFilterService} already takes — an unconstrained filter
-     * passes rather than penalising.
+     * The stored outcome: the score and recommendation, and the factors exactly as they entered the score
+     * (empty when the job was filtered out). {@link #factor} gives one factor's applied score.
      */
-    private record CategoryScore(String key, int weight, Double score) {
-        static CategoryScore applicable(String key, int weight, double score) {
-            return new CategoryScore(key, weight, score);
-        }
-        static CategoryScore notApplicable(String key, int weight) {
-            return new CategoryScore(key, weight, null);
+    public record MatchResult(UUID jobId, int overall, String recommendation,
+                              List<com.personal.jobagent.jobs.rerank.ScoreFactor> factors, boolean notified) {
+        /** The applied 0..1 score of {@code key}, or null when that factor did not enter the score. */
+        public Double factor(String key) {
+            return factors.stream().filter(f -> f.key().equals(key) && f.applied())
+                    .map(com.personal.jobagent.jobs.rerank.ScoreFactor::score).findFirst().orElse(null);
         }
     }
-
-    /** The documented default (architecture doc §A3.5 / V002 seed) — used whenever a profile has no
-     *  active preference set, or its scoringWeights is missing/invalid. */
-    private static final Map<String, Integer> DEFAULT_WEIGHTS = Map.of(
-            "skill", 30, "experience", 15, "visa", 20, "location", 10,
-            "salary", 10, "career", 10, "difficulty", 5);
 
     /**
      * @param preferences the candidate's active preference set — salary floor, allowed experience
@@ -240,67 +220,20 @@ public class JobMatchService {
         JobRecord job = (searchPlanId == null ? jobRepository.findById(jobId) : jobRepository.findForDiscoveryMatch(jobId))
                 .orElseThrow(() -> new IllegalArgumentException("Job not found: " + jobId));
 
-        // The single eligibility gate (see the class javadoc): the same HardFilterService check the
-        // job.discovered pipeline runs, applied here so no entry point can score past it.
-        HardFilterResult gate = hardFilterService.evaluate(job, gatePreferences);
+        // The single eligibility gate (see the class javadoc): the same HardFilterService check every other
+        // entry point runs, applied here so no entry point can score past it. The candidate's work eligibility is
+        // read once and shared by the gate and the scorer.
+        com.personal.jobagent.profile.WorkEligibility.Assessment eligibility = hardFilterService.candidateEligibility(profileId);
+        HardFilterResult gate = hardFilterService.evaluate(job, gatePreferences, profileId, eligibility);
         if (!gate.passed()) {
             return recordFilteredOut(jobId, profileId, gate, searchPlanId, executionOwnerToken);
         }
 
-        List<String> allowedRemoteTypes = criteria.remoteTypes();
-        List<String> allowedExperienceLevels = criteria.experienceLevels();
-        List<String> allowedLocations = criteria.locationsAllowed();
-        List<String> allowedTitles = criteria.titles();
-        String sponsorshipPolicy = criteria.sponsorshipPolicy();
-        Number desiredSalaryMin = criteria.salaryMinGbp();
-
-        Map<String, Integer> weights = resolveWeights(criteria.scoringWeights());
-
-        SkillOverlap skillOverlap = computeSkillOverlap(job, profileId);
-        double remoteFit = computeRemoteFit(job, allowedRemoteTypes);
-        double salaryFit = computeSalaryFit(job, desiredSalaryMin);
-        CategoryScore experience = computeExperienceCategory(job, allowedExperienceLevels, weights);
-        CategoryScore visa = computeVisaCategory(job, sponsorshipPolicy, weights);
-        CategoryScore location = computeLocationCategory(job, allowedLocations, weights);
-
-        List<CategoryScore> categories = List.of(
-                CategoryScore.applicable("skill", weights.get("skill"), skillOverlap.ratio()),
-                experience,
-                visa,
-                location,
-                CategoryScore.applicable("salary", weights.get("salary"), salaryFit),
-                // "career" and "difficulty" have no computed signal anywhere in this
-                // codebase today — never silently pretended to be used (see
-                // CategoryScore's own javadoc): always excluded, their configured
-                // weight redistributed across whichever categories above DO have
-                // something to say, exactly like an unset candidate preference.
-                CategoryScore.notApplicable("career", weights.get("career")),
-                CategoryScore.notApplicable("difficulty", weights.get("difficulty")));
-        int overall = weightedOverall(categories);
-        String recommendation = overall >= APPLY_THRESHOLD ? "APPLY"
-                : overall >= REVIEW_THRESHOLD ? "REVIEW" : "SKIP";
-
-        RerankResult rerankResult = multiStageReranker != null
-                ? multiStageReranker.rerank(job, profileId, criteria)
-                : null;
-
-        // Authoritative decision: when MultiStageReranker is available, its multi-stage
-        // evaluation is authoritative for score, recommendation, and eligibility.
-        // An absolutely ineligible job (Stage 1 failed) is strictly forced to score 0 and SKIP.
-        final int finalScore;
-        final String finalRecommendation;
-        if (rerankResult != null) {
-            if (!rerankResult.eligible()) {
-                finalScore = 0;
-                finalRecommendation = "SKIP";
-            } else {
-                finalScore = rerankResult.overallScore();
-                finalRecommendation = rerankResult.recommendation();
-            }
-        } else {
-            finalScore = overall;
-            finalRecommendation = recommendation;
-        }
+        // ONE scoring model: MultiStageReranker. Its Stage 1 applies the plan's own (narrower) targeting; the
+        // factors it returns are exactly what produced the score, and they are what is stored and explained.
+        final RerankResult rerankResult = multiStageReranker.rerank(job, profileId, criteria, eligibility);
+        final int finalScore = rerankResult.eligible() ? rerankResult.overallScore() : 0;
+        final String finalRecommendation = rerankResult.eligible() ? rerankResult.recommendation() : "SKIP";
 
         // Persist the decision + emit the event atomically.
         boolean notified = Boolean.TRUE.equals(transactionTemplate.execute(tx -> {
@@ -327,8 +260,7 @@ public class JobMatchService {
                     jobId,
                     finalScore,
                     finalRecommendation,
-                    breakdownJson(job, finalScore, finalRecommendation, skillOverlap, remoteFit, salaryFit,
-                            desiredSalaryMin, allowedRemoteTypes, allowedTitles, experience, visa, location, categories, rerankResult));
+                    breakdownJson(job, finalScore, finalRecommendation, rerankResult));
 
             // Catalogue-level marker only: "this posting has been evaluated".
             // Shared on purpose and carrying no candidate data, which is why it
@@ -355,9 +287,10 @@ public class JobMatchService {
             payload.put("recommendation", finalRecommendation);
             payload.put("message", "New job match — " + job.title()
                     + (job.companyNameRaw() != null ? " at " + job.companyNameRaw() : ""));
-            payload.put("detail", "Scored " + finalScore + "/100 (skills "
-                    + Math.round(skillOverlap.ratio() * 100) + "%, remote " + Math.round(remoteFit * 100)
-                    + "%, salary " + Math.round(salaryFit * 100) + "%)");
+            payload.put("detail", "Scored " + finalScore + "/100 (" + rerankResult.factors().stream()
+                    .filter(com.personal.jobagent.jobs.rerank.ScoreFactor::applied)
+                    .map(f -> f.label().toLowerCase(java.util.Locale.ROOT) + " " + Math.round(f.score() * 100) + "%")
+                    .collect(java.util.stream.Collectors.joining(", ")) + ")");
 
             notificationService.emit(new NotificationService.NotificationCommand(
                     NotificationEvents.JOB_MATCHED,
@@ -371,11 +304,7 @@ public class JobMatchService {
 
         metrics.matchRecorded(finalRecommendation);
         log.info("Job {} matched: score={} recommendation={} notified={}", jobId, finalScore, finalRecommendation, notified);
-        return new MatchResult(jobId, finalScore, finalRecommendation, skillOverlap.ratio(), remoteFit, salaryFit,
-                experience.score() == null ? 0.5 : experience.score(),
-                visa.score() == null ? 0.5 : visa.score(),
-                location.score() == null ? 0.5 : location.score(),
-                notified);
+        return new MatchResult(jobId, finalScore, finalRecommendation, rerankResult.factors(), notified);
     }
 
     /**
@@ -415,290 +344,74 @@ public class JobMatchService {
 
         metrics.matchRecorded("FILTERED_OUT");
         log.info("Job {} filtered out for profile {} by {} hard preference(s)", jobId, profileId, reasons.size());
-        return new MatchResult(jobId, 0, "FILTERED_OUT", 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, false);
+        return new MatchResult(jobId, 0, "FILTERED_OUT", List.of(), false);
     }
+
+    /** The formula every stored score is computed with (see {@link com.personal.jobagent.jobs.rerank.ScoreFactor#overall}). */
+    public static final String SCORE_FORMULA = "round(100 × Σ(weight × score) ÷ Σ(weight)) over the applied factors; "
+            + com.personal.jobagent.jobs.rerank.ScoreFactor.NO_EVIDENCE_SCORE + " when no factor applies";
 
     /**
-     * Resolves which per-category weights actually apply: the profile's own
-     * {@code scoringWeights} when present and valid (re-validated with the
-     * same {@link ScoringWeights#validate} the preferences API already
-     * enforces at save time — defensive, since this reads whatever is
-     * currently persisted, not necessarily what just passed that check), the
-     * documented default otherwise. A profile's own weights NEVER widen or
-     * narrow which categories exist, only how much each contributes.
+     * The stored explanation, built ONLY from the factors that produced the score: the same weights, the same
+     * applied flags, the same scores. A job disqualified by the plan's own targeting (reranker Stage 1) is stored
+     * as SKIP with its reasons and no factors.
      */
-    private Map<String, Integer> resolveWeights(Map<String, Object> configured) {
-        if (configured == null || configured.isEmpty()) return DEFAULT_WEIGHTS;
-        try {
-            ScoringWeights.validate(configured);
-        } catch (ScoringWeights.ValidationException e) {
-            log.warn("Invalid scoringWeights on a preference set ({}); falling back to the default weights", e.getMessage());
-            return DEFAULT_WEIGHTS;
+    private String breakdownJson(JobRecord job, int overall, String recommendation, RerankResult rerank) {
+        Map<String, Object> breakdown = new LinkedHashMap<>();
+        breakdown.put("score", overall);
+        breakdown.put("recommendation", recommendation);
+        breakdown.put("thresholds", Map.of("apply", APPLY_THRESHOLD, "review", REVIEW_THRESHOLD));
+        if (!rerank.eligible()) {
+            breakdown.put("excluded_by_search_targeting", true);
+            breakdown.put("reasons", rerank.concerns());
+            breakdown.put("why", rerank.narrativeWhy());
+            breakdown.put("decision", "This job does not meet the search plan's own targeting, so it was not scored.");
+            return JdbcConversions.toJson(breakdown, objectMapper);
         }
-        Map<String, Integer> resolved = new HashMap<>();
-        for (Map.Entry<String, Object> entry : configured.entrySet()) {
-            resolved.put(entry.getKey(), ((Number) entry.getValue()).intValue());
+        breakdown.put("formula", SCORE_FORMULA);
+        List<Map<String, Object>> factors = new java.util.ArrayList<>();
+        Map<String, Integer> weights = new LinkedHashMap<>();
+        Map<String, Boolean> applicable = new LinkedHashMap<>();
+        for (var f : rerank.factors()) {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("key", f.key());
+            row.put("label", f.label());
+            row.put("weight", f.weight());
+            row.put("applied", f.applied());
+            row.put("score", f.applied() ? (Object) Math.round(f.score() * 100) : null);
+            row.put("value", f.applied() ? f.score() : null); // exact, so the score can be recomputed from this row
+            row.put("basis", f.basis());
+            factors.add(row);
+            weights.put(f.key(), f.weight());
+            applicable.put(f.key(), f.applied());
         }
-        return resolved;
-    }
-
-    /**
-     * The weighted average over only the APPLICABLE categories — see
-     * {@link CategoryScore}'s own javadoc for why "not applicable" is
-     * excluded rather than neutrally scored. The {@code totalWeight == 0}
-     * branch is a defensive fallback only: skill and salary are always
-     * applicable in {@link #evaluateMatch}, so in practice every call has at
-     * least some weight to normalise against.
-     */
-    private static int weightedOverall(List<CategoryScore> categories) {
-        double totalWeight = 0;
-        double weightedSum = 0;
-        for (CategoryScore category : categories) {
-            if (category.score() == null) continue;
-            totalWeight += category.weight();
-            weightedSum += category.weight() * category.score();
-        }
-        double fraction = totalWeight > 0 ? weightedSum / totalWeight : 0.5;
-        return (int) Math.round(100 * fraction);
-    }
-
-    /** Deterministic skill overlap plus the evidence behind it. */
-    private record SkillOverlap(double ratio, List<String> matchedSkills, List<String> missingSkills, int listedSkills, boolean candidateHasSkills) {}
-
-    private SkillOverlap computeSkillOverlap(JobRecord job, UUID profileId) {
-        if (job.skillsExtracted() == null || job.skillsExtracted().isEmpty()) {
-            return new SkillOverlap(0.5, List.of(), List.of(), 0, true); // unknown requirements — neutral, not zero
-        }
-        // Collect candidate skills as their original names (not lower-cased)
-        // so the semantic matcher can report them meaningfully.
-        // Confirmed Master Profile skills only, the same source the reranker scores from.
-        Set<String> candidateSkills = profileRepository.findConfirmedSkills(profileId).stream()
-                .map(s -> s.name() == null ? "" : s.name().trim())
-                .filter(s -> !s.isEmpty())
-                .collect(java.util.stream.Collectors.toSet());
-        if (candidateSkills.isEmpty()) {
-            return new SkillOverlap(0.0, List.of(), job.skillsExtracted(), job.skillsExtracted().size(), false);
-        }
-
-        // Delegate to the three-tier semantic matcher (exact → synonym → LLM).
-        SemanticSkillMatcher.SemanticOverlap overlap =
-                semanticSkillMatcher.computeOverlap(job.skillsExtracted(), candidateSkills);
-
-        List<String> matchedSkillNames = overlap.matches().stream()
-                .map(m -> m.candidateSkill())
-                .toList();
-
-        Set<String> matchedJobSkills = overlap.matches().stream()
-                .map(m -> m.jobSkill().toLowerCase(Locale.ROOT).trim())
-                .collect(java.util.stream.Collectors.toSet());
-
-        List<String> missingSkills = job.skillsExtracted().stream()
-                .filter(js -> js != null && !matchedJobSkills.contains(js.toLowerCase(Locale.ROOT).trim()))
-                .toList();
-
-        return new SkillOverlap(overlap.ratio(), matchedSkillNames, missingSkills,
-                overlap.jobSkillCount(), overlap.candidateHasSkills());
-    }
-
-    /**
-     * Workplace-type (remote/hybrid/onsite) fit. Reported in the breakdown
-     * and in {@link MatchResult} for context, but deliberately NOT one of
-     * the seven weighted {@code scoringWeights} categories — it has no
-     * named slot in that contract, and a mismatch here is already enforced
-     * upstream as a hard filter ({@code HardFilterService#checkRemoteType})
-     * when the candidate has expressed a remote-type preference, so folding
-     * it into the soft score too would be redundant with that hard gate.
-     */
-    private double computeRemoteFit(JobRecord job, List<String> allowedRemoteTypes) {
-        if (allowedRemoteTypes == null || allowedRemoteTypes.isEmpty()) return 0.5;
-        String jobRemote = job.remoteType();
-        if (jobRemote == null || jobRemote.isBlank() || "UNKNOWN".equalsIgnoreCase(jobRemote)) return 0.5;
-        boolean matched = allowedRemoteTypes.stream().anyMatch(r -> r.equalsIgnoreCase(jobRemote));
-        return matched ? 1.0 : 0.0;
-    }
-
-    /**
-     * The "experience" category: not applicable unless the candidate has
-     * named at least one acceptable experience level (an unconstrained
-     * candidate has nothing for this dimension to evaluate, exactly like an
-     * unconstrained {@code HardFilterService} check passes rather than
-     * penalising). When applicable, a job that does not declare its own
-     * experience level is scored neutral — genuinely unknown, not a mismatch.
-     */
-    private CategoryScore computeExperienceCategory(JobRecord job, List<String> allowedExperienceLevels,
-                                                     Map<String, Integer> weights) {
-        int weight = weights.get("experience");
-        if (allowedExperienceLevels == null || allowedExperienceLevels.isEmpty()) {
-            return CategoryScore.notApplicable("experience", weight);
-        }
-        String jobLevel = job.experienceLevel();
-        if (jobLevel == null || jobLevel.isBlank()) {
-            SeniorityClassifier.Level fromTitle = SeniorityClassifier.classifyText(job.title());
-            if (fromTitle != null) {
-                boolean matched = allowedExperienceLevels.stream()
-                        .anyMatch(level -> SeniorityClassifier.parseLevel(level) == fromTitle);
-                return CategoryScore.applicable("experience", weight, matched ? 1.0 : 0.0);
-            }
-            return CategoryScore.applicable("experience", weight, 0.5);
-        }
-        boolean matched = allowedExperienceLevels.stream().anyMatch(level -> level.equalsIgnoreCase(jobLevel));
-        return CategoryScore.applicable("experience", weight, matched ? 1.0 : 0.0);
-    }
-
-    /**
-     * The "location" category: the same "no constraint → not applicable"
-     * rule as experience, reusing {@code HardFilterService#checkLocation}'s
-     * own city/country/free-text matching so this never disagrees with what
-     * the hard filter already decided for the same preference.
-     */
-    private CategoryScore computeLocationCategory(JobRecord job, List<String> allowedLocations,
-                                                   Map<String, Integer> weights) {
-        int weight = weights.get("location");
-        if (allowedLocations == null || allowedLocations.isEmpty()) {
-            return CategoryScore.notApplicable("location", weight);
-        }
-        String city = job.city();
-        String country = job.country();
-        String locationRaw = job.locationRaw();
-        if (isBlankLocation(city) && isBlankLocation(country) && isBlankLocation(locationRaw)) {
-            return CategoryScore.applicable("location", weight, 0.5);
-        }
-        boolean matched = HardFilterService.matchesLocation(job, allowedLocations);
-        return CategoryScore.applicable("location", weight, matched ? 1.0 : 0.0);
-    }
-
-    private static boolean isBlankLocation(String s) {
-        return s == null || s.isBlank();
-    }
-
-    /**
-     * The "visa" category: applicable only when the candidate's
-     * {@code sponsorshipPolicy} is REQUIRED — {@code HardFilterService}'s
-     * own precedent for which policy values are restrictive at all (NONE and
-     * SHOW_ALL express no constraint). When applicable, the signal is the
-     * most recent per-job LLM sponsorship assessment
-     * ({@code job_analyses.sponsorship_status}) — genuinely unavailable
-     * (no analysis yet) scores neutral, never a penalty for Robin's own
-     * analysis backlog.
-     */
-    private CategoryScore computeVisaCategory(JobRecord job, String sponsorshipPolicy,
-                                              Map<String, Integer> weights) {
-        int weight = weights.get("visa");
-        if (sponsorshipPolicy == null || sponsorshipPolicy.isBlank()
-                || (!"REQUIRED".equalsIgnoreCase(sponsorshipPolicy)
-                    && !"SPONSORSHIP_REQUIRED".equalsIgnoreCase(sponsorshipPolicy))) {
-            return CategoryScore.notApplicable("visa", weight);
-        }
-        List<Map<String, Object>> rows = jdbcTemplate.queryForList("""
-                select sponsorship_status from job_analyses where job_id = ? order by created_at desc limit 1
-                """, job.id());
-        if (rows.isEmpty()) {
-            return CategoryScore.applicable("visa", weight, 0.5);
-        }
-        String status = String.valueOf(rows.get(0).get("sponsorship_status"));
-        double score = switch (status) {
-            case "LIKELY_AVAILABLE" -> 1.0;
-            case "POSSIBLE" -> 0.65;
-            case "LIKELY_NOT_AVAILABLE" -> 0.15;
-            case "NOT_AVAILABLE" -> 0.0;
-            default -> 0.5; // UNKNOWN, or any value not in this enum — neutral, never a guess
-        };
-        return CategoryScore.applicable("visa", weight, score);
-    }
-
-    private double computeSalaryFit(JobRecord job, Number desiredSalaryMin) {
-        if (job.salaryMax() == null || desiredSalaryMin == null) {
-            return 0.5;
-        }
-        double wanted = desiredSalaryMin.doubleValue();
-        if (wanted <= 0) {
-            return 1.0;
-        }
-        double offering = job.salaryMax().doubleValue();
-        if (offering >= wanted) {
-            return 1.0;
-        }
-        double ratio = offering / wanted;
-        return Math.max(0.0, Math.min(1.0, (ratio - 0.8) / 0.2)); // 0 below 80%, 1 at 100%
-    }
-
-    public static double computeTitleFit(JobRecord job, List<String> allowedTitles) {
-        if (allowedTitles == null || allowedTitles.isEmpty()) return 1.0;
-        String jobTitle = job.title();
-        if (jobTitle == null || jobTitle.isBlank()) return 0.5;
-        if (HardFilterService.matchesAnyTitle(jobTitle, allowedTitles)) {
-            return 1.0;
-        }
-        String canJob = TitleSynonymRegistry.canonicalise(jobTitle);
-        for (String allowed : allowedTitles) {
-            if (TitleSynonymRegistry.canonicalise(allowed).equals(canJob)) {
-                return 0.85;
-            }
-        }
-        return 0.25;
-    }
-
-    /**
-     * Persisted, human-readable decision record. Scoring itself is untouched
-     * here — this adds the evidence trail the product requires: which
-     * factors contributed what, which weights and thresholds produced the
-     * recommendation, and an honest sentence about every neutral, missing or
-     * not-applicable input (career/difficulty are always the latter — see
-     * {@link CategoryScore}). Everything is derived from the same
-     * deterministic inputs as the score, so a replay produces an identical
-     * explanation.
-     */
-    private String breakdownJson(JobRecord job, int overall, String recommendation,
-                                 SkillOverlap skillOverlap, double remoteFit, double salaryFit,
-                                 Number desiredSalaryMin, List<String> allowedRemoteTypes,
-                                 List<String> allowedTitles,
-                                 CategoryScore experience, CategoryScore visa, CategoryScore location,
-                                 List<CategoryScore> categories,
-                                 RerankResult rerank) {
-        StringBuilder why = new StringBuilder();
-        if (skillOverlap.listedSkills() == 0) {
-            why.append("The job lists no skills, so skill match was scored neutral (50%). ");
-        } else if (!skillOverlap.candidateHasSkills()) {
-            why.append("Your profile lists no skills yet, so skill match scored 0% of the ")
-                    .append(skillOverlap.listedSkills()).append(" skills the job asks for. ");
-        } else if (skillOverlap.matchedSkills().isEmpty()) {
-            why.append("None of the ").append(skillOverlap.listedSkills())
-                    .append(" skills the job asks for are on your profile. ");
-        } else {
-            why.append("Robin semantically matched ").append(skillOverlap.matchedSkills().size())
-                    .append(" of the ").append(skillOverlap.listedSkills())
-                    .append(" skills the job lists (")
-                    .append(String.join(", ", skillOverlap.matchedSkills())).append("). ");
-        }
-        if (allowedRemoteTypes == null || allowedRemoteTypes.isEmpty()) {
-            why.append("No remote preference is set on your profile — remote fit was scored neutral and not weighted. ");
-        } else {
-            why.append(allowedRemoteTypes.stream().anyMatch(r -> r.equalsIgnoreCase(job.remoteType()))
-                    ? "The job's workplace type matches your preference (not weighted into the score; enforced as a hard filter). "
-                    : "The job's workplace type (" + job.remoteType() + ") does not match your preference. ");
-        }
-        if (desiredSalaryMin == null) {
-            why.append("No salary minimum is set — salary fit was scored neutral. ");
-        } else if (job.salaryMax() == null) {
-            why.append("The job declares no salary, so salary fit was scored neutral. ");
-        } else if (job.salaryMax().doubleValue() >= desiredSalaryMin.doubleValue()) {
-            why.append("The offered salary meets your stated minimum. ");
-        } else {
-            why.append("The offered salary is below your stated minimum. ");
-        }
-        why.append(experience.score() == null
-                ? "No experience-level preference is set — the experience category did not weigh into your score. "
-                : "Experience-level fit scored " + Math.round(experience.score() * 100) + "%. ");
-        why.append(visa.score() == null
-                ? "You have not marked sponsorship as required — the visa category did not weigh into your score. "
-                : "Visa/sponsorship fit scored " + Math.round(visa.score() * 100) + "%, from Robin's own per-job assessment. ");
-        why.append(location.score() == null
-                ? "No location preference is set — the location category did not weigh into your score. "
-                : "Location fit scored " + Math.round(location.score() * 100) + "%. ");
-        why.append("Career and difficulty are part of your configured weights but have no computed signal yet in Robin "
-                + "today, so they never weigh into any score — their weight is redistributed across the categories above.");
-
-        String decision = switch (recommendation) {
+        breakdown.put("factors", factors);
+        breakdown.put("weights", weights);
+        breakdown.put("applicable", applicable);
+        // Flat per-factor percentages for older readers; present only for factors that entered the score.
+        putFactor(breakdown, "skill_overlap", rerank.factorScore("skill"));
+        putFactor(breakdown, "title_fit", rerank.factorScore("title"));
+        putFactor(breakdown, "experience_fit", rerank.factorScore("experience"));
+        putFactor(breakdown, "salary_fit", rerank.factorScore("salary"));
+        putFactor(breakdown, "visa_fit", rerank.factorScore("visa"));
+        SeniorityClassifier.Level level = SeniorityClassifier.classifyJobOrNull(job.experienceLevel(), job.title());
+        breakdown.put("seniority_level", level == null ? "UNSTATED" : level.name());
+        breakdown.put("matched_skills", rerank.matchedSkills());
+        // How each posting skill was matched: to which CONFIRMED skill, by the same name or a curated synonym.
+        breakdown.put("skill_matches", rerank.skillEvidence().stream().map(e -> {
+            Map<String, Object> row = new LinkedHashMap<>();
+            row.put("posting_skill", e.postingSkill());
+            row.put("confirmed_skill", e.confirmedSkill());
+            row.put("how", e.how());
+            return row;
+        }).toList());
+        breakdown.put("skill_matching", "Only skills you have confirmed on your profile count, matched by the same "
+                + "name or Robin's curated synonym list. " + MultiStageReranker.AI_SIMILARITY_NOTE);
+        breakdown.put("missing_skills", rerank.missingSkills());
+        breakdown.put("highlights", rerank.highlights());
+        breakdown.put("concerns", rerank.concerns());
+        breakdown.put("why", rerank.narrativeWhy());
+        breakdown.put("decision", switch (recommendation) {
             case "APPLY" -> "Score " + overall + " is at or above the APPLY threshold of "
                     + APPLY_THRESHOLD + " — it was passed to your application decision rules, which"
                     + " decide (by approval mode and auto-approval rules) whether it needs your review."
@@ -708,102 +421,13 @@ public class JobMatchService {
                     + " — nothing was created; you decide from here.";
             default -> "Score " + overall + " is below the REVIEW threshold of " + REVIEW_THRESHOLD
                     + " — no application was created.";
-        };
-
-        List<String> highlights = new java.util.ArrayList<>();
-        List<String> concerns = new java.util.ArrayList<>();
-
-        if (!skillOverlap.matchedSkills().isEmpty()) {
-            highlights.add("Matched " + skillOverlap.matchedSkills().size() + " of "
-                    + skillOverlap.listedSkills() + " required skills ("
-                    + String.join(", ", skillOverlap.matchedSkills()) + ")");
-        }
-        if (!skillOverlap.missingSkills().isEmpty()) {
-            concerns.add("Missing or unlisted requirements: "
-                    + String.join(", ", skillOverlap.missingSkills().stream().limit(5).toList())
-                    + (skillOverlap.missingSkills().size() > 5 ? " (+" + (skillOverlap.missingSkills().size() - 5) + " more)" : ""));
-        } else if (skillOverlap.candidateHasSkills() && skillOverlap.listedSkills() > 0) {
-            highlights.add("100% of listed skill requirements matched");
-        }
-
-        if (allowedRemoteTypes != null && !allowedRemoteTypes.isEmpty() && job.remoteType() != null) {
-            if (allowedRemoteTypes.stream().anyMatch(r -> r.equalsIgnoreCase(job.remoteType()))) {
-                highlights.add("Workplace type (" + job.remoteType() + ") aligns with your preference");
-            } else {
-                concerns.add("Workplace type (" + job.remoteType() + ") differs from preferred " + String.join("/", allowedRemoteTypes));
-            }
-        }
-
-        if (desiredSalaryMin != null) {
-            if (job.salaryMax() != null && job.salaryMax().doubleValue() >= desiredSalaryMin.doubleValue()) {
-                highlights.add("Declared salary meets your stated minimum threshold");
-            } else if (job.salaryMax() != null) {
-                concerns.add("Declared salary is below your stated minimum threshold");
-            } else {
-                concerns.add("No salary declared on posting (scored neutral)");
-            }
-        }
-
-        if (experience.score() != null) {
-            if (experience.score() >= 0.8) {
-                highlights.add("Experience level requirement aligns with your profile");
-            } else if (experience.score() < 0.4) {
-                concerns.add("Experience level requirement (" + (job.experienceLevel() != null ? job.experienceLevel() : "unspecified") + ") may not match preference");
-            }
-        }
-
-        if (visa.score() != null) {
-            if (visa.score() >= 0.8) {
-                highlights.add("Visa/sponsorship assessment: likely available");
-            } else if (visa.score() <= 0.3) {
-                concerns.add("Visa/sponsorship assessment: unlikely or not supported");
-            }
-        }
-
-        // Built as a real Map and serialised through Jackson (not hand-rolled
-        // JSON string concatenation) so a candidate-entered skill name or any
-        // free-text field containing a backslash, control character or other
-        // JSON-significant byte can never produce invalid JSON written into
-        // the `job_matches.breakdown` jsonb column — the previous
-        // implementation only ever escaped a literal `"`, which is not
-        // sufficient for arbitrary user-entered text.
-        Map<String, Integer> weights = new LinkedHashMap<>();
-        Map<String, Boolean> applicable = new LinkedHashMap<>();
-        for (CategoryScore category : categories) {
-            weights.put(category.key(), category.weight());
-            applicable.put(category.key(), category.score() != null);
-        }
-        double titleFit = computeTitleFit(job, allowedTitles);
-        if (allowedTitles != null && !allowedTitles.isEmpty()) {
-            if (titleFit >= 0.8) {
-                highlights.add("Job title aligns with your target roles (" + job.title() + ")");
-            } else if (titleFit < 0.4) {
-                concerns.add("Job title differs from target roles (" + job.title() + ")");
-            }
-        }
-
-        Map<String, Object> breakdown = new LinkedHashMap<>();
-        breakdown.put("title_fit", Math.round(titleFit * 100));
-        breakdown.put("seniority_level", SeniorityClassifier.classifyJob(job.experienceLevel(), job.title()).name());
-        breakdown.put("skill_overlap", Math.round(skillOverlap.ratio() * 100));
-        breakdown.put("remote_fit", Math.round(remoteFit * 100));
-        breakdown.put("salary_fit", Math.round(salaryFit * 100));
-        breakdown.put("experience_fit", Math.round((experience.score() == null ? 0.5 : experience.score()) * 100));
-        breakdown.put("visa_fit", Math.round((visa.score() == null ? 0.5 : visa.score()) * 100));
-        breakdown.put("location_fit", Math.round((location.score() == null ? 0.5 : location.score()) * 100));
-        breakdown.put("weights", weights);
-        breakdown.put("applicable", applicable);
-        breakdown.put("thresholds", Map.of("apply", APPLY_THRESHOLD, "review", REVIEW_THRESHOLD));
-        breakdown.put("matched_skills", skillOverlap.matchedSkills());
-        breakdown.put("missing_skills", skillOverlap.missingSkills());
-        breakdown.put("highlights", highlights);
-        breakdown.put("concerns", concerns);
-        breakdown.put("why", why.toString());
-        breakdown.put("decision", decision);
-        if (rerank != null) {
-            breakdown.put("stage_scores", rerank.stageScores());
-            breakdown.put("rerank_narrative", rerank.narrativeWhy());
-        }
+        });
+        breakdown.put("stage_scores", rerank.stageScores());
+        breakdown.put("rerank_narrative", rerank.narrativeWhy()); // long-standing key; same text as "why"
         return JdbcConversions.toJson(breakdown, objectMapper);
+    }
+
+    private static void putFactor(Map<String, Object> breakdown, String key, Double score) {
+        if (score != null) breakdown.put(key, Math.round(score * 100));
     }
 }

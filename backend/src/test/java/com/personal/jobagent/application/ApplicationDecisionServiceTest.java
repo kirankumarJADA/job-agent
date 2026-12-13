@@ -60,6 +60,8 @@ class ApplicationDecisionServiceTest {
     void setUp() {
         Mockito.reset(preferenceSets, quotaService, db, metrics, health);
         when(db.update(anyString(), any(Object[].class))).thenReturn(1);
+        // A complete (READY) Master Profile, the precondition for any automatic decision.
+        when(db.queryForList(contains("setup_status"), eq(String.class), any())).thenReturn(List.of("READY"));
         // Default: no per-user rule configured (Phase 5 defaults)
         when(db.queryForList(contains("user_approval_rules"), eq(PROFILE)))
                 .thenReturn(Collections.emptyList());
@@ -100,6 +102,21 @@ class ApplicationDecisionServiceTest {
 
     @Nested
     class Phase5Baseline {
+
+        @Test
+        void anIncompleteMasterProfileIsNeverAutoAppliedAndReservesNoQuota() {
+            mode("ASSISTED");
+            quotaAllowed(true);
+            for (List<String> setup : List.of(List.of("INCOMPLETE"), List.<String>of())) {
+                when(db.queryForList(contains("setup_status"), eq(String.class), any())).thenReturn(setup);
+
+                var decision = service.decide(PROFILE, JOB, 95, "APPLY");
+
+                assertThat(decision.decision()).as("setup %s", setup).isEqualTo("NEEDS_REVIEW");
+                assertThat(decision.reason()).isEqualTo(ApplicationDecisionService.PROFILE_INCOMPLETE_REASON);
+            }
+            org.mockito.Mockito.verify(quotaService, org.mockito.Mockito.never()).tryReserve(any(), anyString(), org.mockito.ArgumentMatchers.anyDouble());
+        }
 
         @Test
         void assistedModeHighConfidenceMatchAutoApplies() {

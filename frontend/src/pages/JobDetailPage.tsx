@@ -4,6 +4,11 @@ import { apiFetch } from '../api/client';
 import { JobDetailResponse } from '../types';
 import { PrepWorkspace } from '../components/PrepWorkspace';
 import {
+  SponsorshipAckPrompt,
+  SponsorshipAcknowledgementPanel,
+  sponsorshipAckPrompt,
+} from '../components/SponsorshipAcknowledgement';
+import {
   Alert,
   Chip,
   JobStatusPill,
@@ -43,6 +48,7 @@ export const JobDetailPage: React.FC = () => {
   const [error, setError] = useState<string | null>(null);
   const [creatingApplication, setCreatingApplication] = useState(false);
   const [applyState, setApplyState] = useState<{ ok: boolean; message: string } | null>(null);
+  const [ackPrompt, setAckPrompt] = useState<SponsorshipAckPrompt | null>(null);
 
   const fetchJob = useCallback((jobId: string) => {
     setLoading(true);
@@ -55,17 +61,23 @@ export const JobDetailPage: React.FC = () => {
   useEffect(() => {
     if (!id) return;
     setApplyState(null);
+    setAckPrompt(null);
     fetchJob(id);
   }, [id, fetchJob]);
 
   // The human half of the decision engine: REVIEW matches never auto-create
   // an application — this button is the explicit owner decision.
-  const createApplication = async () => {
+  // acknowledged=true only after the candidate ticked the unverified-sponsorship acknowledgement themselves.
+  const createApplication = async (acknowledged = false) => {
     if (!id) return;
     setCreatingApplication(true);
     setApplyState(null);
     try {
-      const result = await apiFetch<{ created: boolean; status: string }>(`/jobs/${id}/apply`, { method: 'POST' });
+      const result = await apiFetch<{ created: boolean; status: string }>(`/jobs/${id}/apply`, {
+        method: 'POST',
+        ...(acknowledged ? { body: JSON.stringify({ acknowledgeUnverifiedSponsorship: true }) } : {}),
+      });
+      setAckPrompt(null);
       setApplyState({
         ok: true,
         message: result.created
@@ -74,7 +86,15 @@ export const JobDetailPage: React.FC = () => {
       });
       fetchJob(id);
     } catch (err: unknown) {
-      setApplyState({ ok: false, message: err instanceof Error ? err.message : 'Could not create the application' });
+      const prompt = sponsorshipAckPrompt(err);
+      if (prompt) {
+        setAckPrompt(prompt);
+      } else {
+        // The server states its reasons in `error` (e.g. the exact hard-filter reasons); show those, not raw JSON.
+        const body = (err as { body?: { error?: unknown } } | null)?.body;
+        const stated = body && typeof body.error === 'string' ? body.error : null;
+        setApplyState({ ok: false, message: stated ?? (err instanceof Error ? err.message : 'Could not create the application') });
+      }
     } finally {
       setCreatingApplication(false);
     }
@@ -259,6 +279,61 @@ export const JobDetailPage: React.FC = () => {
                     </StatusPill>
                   </div>
                   <ScoreBar value={match.score} />
+                  {match.breakdown?.reasons && match.breakdown.reasons.length > 0 && (
+                    <div className="rounded-lg border border-line bg-cream-50 p-3" data-testid="match-exclusion-reasons">
+                      <span className="block text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                        {match.recommendation === 'FILTERED_OUT'
+                          ? 'Why this job was excluded for you'
+                          : 'Why this job was not scored'}
+                      </span>
+                      <ul className="mt-1.5 space-y-1 text-xs text-ink-soft">
+                        {match.breakdown.reasons.map((r, i) => (
+                          <li key={i}>{typeof r === 'string' ? r : r.message}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
+                  {match.breakdown?.factors ? (
+                    <div className="space-y-2 text-xs" data-testid="match-factors">
+                      {match.breakdown.factors.map((f) => (
+                        <div key={f.key}>
+                          <div className="flex items-center justify-between text-ink-soft">
+                            <span>
+                              {f.label}
+                              <span className="ml-1.5 text-[10px] text-ink-faint">weight {f.weight}</span>
+                              {!f.applied && (
+                                <span className="ml-1.5 text-[10px] font-semibold uppercase tracking-wide text-ink-faint">
+                                  not scored
+                                </span>
+                              )}
+                            </span>
+                            <span className="font-mono font-semibold text-ink">{f.applied ? `${f.score}%` : '—'}</span>
+                          </div>
+                          <p className="text-[11px] leading-snug text-ink-muted">{f.basis}</p>
+                        </div>
+                      ))}
+                      {match.breakdown.skill_matches && match.breakdown.skill_matches.length > 0 && (
+                        <div data-testid="match-skill-evidence">
+                          <p className="text-[11px] font-semibold text-ink-soft">Skills matched to your confirmed skills</p>
+                          <ul className="mt-1 space-y-0.5 text-[11px] text-ink-muted">
+                            {match.breakdown.skill_matches.map((m, i) => (
+                              <li key={`${m.posting_skill}-${i}`}>
+                                {m.how === 'EXACT'
+                                  ? `${m.posting_skill}: on your confirmed skills`
+                                  : `${m.posting_skill}: matched to your confirmed ${m.confirmed_skill} (curated synonym)`}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                      {match.breakdown.skill_matching && (
+                        <p className="text-[11px] text-ink-faint">{match.breakdown.skill_matching}</p>
+                      )}
+                      {match.breakdown.formula && (
+                        <p className="text-[11px] text-ink-faint">Score = {match.breakdown.formula}.</p>
+                      )}
+                    </div>
+                  ) : !match.breakdown?.reasons && (
                   <div className="space-y-1.5 text-xs">
                     {(
                       [
@@ -292,7 +367,8 @@ export const JobDetailPage: React.FC = () => {
                       );
                     })}
                   </div>
-                  {match.breakdown?.why && (
+                  )}
+                  {match.breakdown?.why && !match.breakdown?.factors && (
                     <p className="border-t border-line pt-3 text-xs leading-relaxed text-ink-muted">
                       {match.breakdown.why}
                     </p>
@@ -334,12 +410,22 @@ export const JobDetailPage: React.FC = () => {
                     <div className="border-t border-line pt-3">
                       <button
                         type="button"
-                        disabled={creatingApplication}
-                        onClick={createApplication}
+                        disabled={creatingApplication || ackPrompt !== null}
+                        onClick={() => createApplication(false)}
                         className="w-full rounded-lg bg-forest-900 px-4 py-2 text-sm font-semibold text-cream-50 shadow-raise transition-colors hover:bg-forest-800 disabled:opacity-50"
                       >
                         {creatingApplication ? 'Creating…' : 'Create application anyway'}
                       </button>
+                      {ackPrompt && (
+                        <div className="mt-3">
+                          <SponsorshipAcknowledgementPanel
+                            prompt={ackPrompt}
+                            busy={creatingApplication}
+                            onConfirm={() => createApplication(true)}
+                            onCancel={() => setAckPrompt(null)}
+                          />
+                        </div>
+                      )}
                       {applyState && (
                         <p className={`mt-2 text-xs leading-relaxed ${applyState.ok ? 'text-emerald-600' : 'text-red-600'}`} role="status">
                           {applyState.message}
@@ -359,7 +445,8 @@ export const JobDetailPage: React.FC = () => {
             </SectionCard>
 
             {/* Sponsorship */}
-            <SectionCard title="Sponsorship signal" hint="Home Office cross-check">
+            {/* No Home Office register check is performed yet, so the card never claims one. */}
+            <SectionCard title="Sponsorship signal" hint={analysis?.sponsorship ? "Robin's assessment of this posting" : undefined}>
               {analysis?.sponsorship ? (
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
@@ -385,7 +472,8 @@ export const JobDetailPage: React.FC = () => {
                 </div>
               ) : (
                 <p className="text-xs leading-relaxed text-ink-muted">
-                  No sponsorship analysis is available for this posting.
+                  No sponsorship assessment is available for this posting, and Robin has not checked the
+                  employer against the Home Office sponsor register. This is not evidence that the employer sponsors.
                 </p>
               )}
             </SectionCard>

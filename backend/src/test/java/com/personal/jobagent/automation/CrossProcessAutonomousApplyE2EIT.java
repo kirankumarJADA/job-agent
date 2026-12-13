@@ -174,7 +174,8 @@ class CrossProcessAutonomousApplyE2EIT {
         jdbc.update("""
                 update profiles set phone = '+44 7700 900077', location = 'London, United Kingdom',
                     links = '{"linkedin":"https://linkedin.com/in/adalovelace"}'::jsonb,
-                    work_eligibility = '{"rightToWork":true,"eligible":true,"visaStatus":"SETTLED_OR_CITIZEN"}'::jsonb
+                    work_eligibility = '{"rightToWork":true,"eligible":true,"visaStatus":"SETTLED_OR_CITIZEN"}'::jsonb,
+                    setup_status = 'READY'
                 where id = ?
                 """, devProfileId);
 
@@ -1637,6 +1638,8 @@ class CrossProcessAutonomousApplyE2EIT {
                             '[{"text":"Designed resilient Java and Spring platform services."}]'::jsonb, 1)
                     """, UuidV7.generate(), devProfileId);
         }
+        // A complete (READY) Master Profile: the precondition for automatic decisions and standing submission.
+        jdbc.update("update profiles set setup_status = 'READY' where id = ?", devProfileId);
 
         // Provision a distinct OPERATOR account for FIND (/api/v1/discovery/ingest).
         String operatorEmail = "operator-journey@example.local";
@@ -1683,6 +1686,7 @@ class CrossProcessAutonomousApplyE2EIT {
                 Map.entry("salaryMin", 75000),
                 Map.entry("salaryMax", 95000),
                 Map.entry("salaryCurrency", "GBP"),
+                Map.entry("salaryPeriod", "YEAR"), // annual GBP, stated as the providers state it
                 Map.entry("descriptionText", "Build scalable Java and Spring platform services in London."),
                 Map.entry("skillsExtracted", List.of("Java", "Spring")),
                 Map.entry("applicationUrl", applyUrl1),
@@ -1827,6 +1831,7 @@ class CrossProcessAutonomousApplyE2EIT {
                 Map.entry("salaryMin", 75000),
                 Map.entry("salaryMax", 95000),
                 Map.entry("salaryCurrency", "GBP"),
+                Map.entry("salaryPeriod", "YEAR"), // annual GBP, stated as the providers state it
                 Map.entry("descriptionText", "Build scalable Java and Spring platform services in London."),
                 Map.entry("skillsExtracted", List.of("Java", "Spring")),
                 Map.entry("applicationUrl", applyUrl2),
@@ -2175,12 +2180,12 @@ class CrossProcessAutonomousApplyE2EIT {
                 insert into jobs (
                     id, source_id, external_id, dedup_key, company_name_raw, title,
                     location_raw, city, country, remote_type, employment_type, experience_level,
-                    salary_min, salary_max, salary_currency, description_text, skills_extracted,
+                    salary_min, salary_max, salary_currency, salary_period, description_text, skills_extracted,
                     status, last_seen_at, content_hash, application_url
                 ) values (
                     ?, ?, ?, ?, 'XProc Acme', 'Software Engineer',
                     'London, United Kingdom', 'London', 'United Kingdom', 'HYBRID', 'FULL_TIME', 'MID',
-                    75000, 95000, 'GBP', 'Senior backend role.', '{Java}'::text[],
+                    75000, 95000, 'GBP', 'YEAR', 'Senior backend role.', '{Java}'::text[],
                     'SCORED', now(), ?, ?
                 )
                 """, jobId, GENERIC_SOURCE, tag, "dedup-" + tag, "hash-" + tag, applyUrl);

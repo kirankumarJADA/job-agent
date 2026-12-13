@@ -4,6 +4,7 @@ import com.personal.jobagent.profile.CertificationRecord;
 import com.personal.jobagent.profile.EducationRecord;
 import com.personal.jobagent.profile.ProjectRecord;
 import com.personal.jobagent.profile.SkillRecord;
+import com.personal.jobagent.profile.WorkEligibility;
 import com.personal.jobagent.profile.WorkExperienceRecord;
 
 import java.time.LocalDate;
@@ -284,8 +285,10 @@ public final class DocumentFactValidator {
         if (term.isEmpty()) return;
 
         Map<String, Object> eligibility = facts.workEligibility();
-        Boolean recordedRightToWork = booleanValue(firstPresent(eligibility, "right_to_work_uk", "rightToWorkUk"));
-        String visaStatus = normaliseVisaStatus(firstPresent(eligibility, "visa_status", "visaStatus"));
+        // Read through the shared reader, so every key style and the legacy seeded value count the same here
+        // as in MATCH and the submission gates.
+        Boolean recordedRightToWork = WorkEligibility.declaredRightToWork(eligibility);
+        WorkEligibility.Assessment recorded = WorkEligibility.assess(eligibility);
         boolean contradiction = false;
         boolean specificallyChecked = false;
 
@@ -297,7 +300,7 @@ public final class DocumentFactValidator {
                 specificallyChecked = true;
                 if (!recordedRightToWork.equals(claimedRightToWork)) {
                     findings.add(new Finding("CONTRADICTED_WORK_AUTHORISATION", Severity.BLOCKER, Kind.DETERMINISTIC,
-                            term.get(), "The text's right-to-work claim contradicts the right_to_work_uk value recorded in your profile."));
+                            term.get(), "The text's right-to-work claim contradicts the right to work recorded in your profile."));
                     contradiction = true;
                 }
             }
@@ -305,7 +308,11 @@ public final class DocumentFactValidator {
 
         Boolean claimedSponsorship = sponsorshipRequirementClaim(lower);
         if (claimedSponsorship != null) {
-            Boolean recordedSponsorship = sponsorshipRequirement(visaStatus);
+            Boolean recordedSponsorship = switch (recorded.status()) {
+                case REQUIRES_SPONSORSHIP -> Boolean.TRUE;
+                case UNRESTRICTED -> Boolean.FALSE;
+                case UNKNOWN -> null; // VISA_HELD, missing, invalid or contradictory: nothing to check against.
+            };
             if (recordedSponsorship != null) {
                 specificallyChecked = true;
                 if (!recordedSponsorship.equals(claimedSponsorship)) {
@@ -325,32 +332,6 @@ public final class DocumentFactValidator {
             findings.add(new Finding("WORK_AUTHORISATION_STATEMENT", Severity.WARNING, Kind.HEURISTIC, term.get(),
                     "The text makes a work-authorisation statement that the structured profile cannot fully verify. Confirm the country and exact permission before approval."));
         }
-    }
-
-    private static Object firstPresent(Map<String, Object> values, String first, String second) {
-        Object value = values.get(first);
-        return value != null ? value : values.get(second);
-    }
-
-    private static Boolean booleanValue(Object value) {
-        if (value instanceof Boolean b) return b;
-        if (value instanceof String s) {
-            if ("true".equalsIgnoreCase(s.trim())) return Boolean.TRUE;
-            if ("false".equalsIgnoreCase(s.trim())) return Boolean.FALSE;
-        }
-        return null;
-    }
-
-    private static String normaliseVisaStatus(Object value) {
-        return value == null ? "" : String.valueOf(value).trim().replaceAll("[\\s-]+", "_").toUpperCase(Locale.ROOT);
-    }
-
-    private static Boolean sponsorshipRequirement(String visaStatus) {
-        return switch (visaStatus) {
-            case "REQUIRES_SPONSORSHIP" -> Boolean.TRUE;
-            case "NOT_REQUIRED", "SETTLED_OR_CITIZEN" -> Boolean.FALSE;
-            default -> null; // VISA_HELD and legacy/unknown values do not prove sponsorship needs.
-        };
     }
 
     private static Boolean sponsorshipRequirementClaim(String lower) {

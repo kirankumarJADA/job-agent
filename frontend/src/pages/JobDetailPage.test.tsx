@@ -101,6 +101,15 @@ describe('JobDetailPage FIND detail', () => {
     }
   });
 
+  it('never claims a Home Office cross-check or a sponsorship assessment that does not exist', async () => {
+    renderAt();
+    expect(await screen.findByText('Sponsorship signal')).toBeTruthy();
+    // The API sends analysis: null (nothing in Robin performs a sponsorship assessment yet).
+    expect(screen.queryByText('Home Office cross-check')).toBeNull();
+    expect(screen.getByText(/Robin has not checked the\s+employer against the Home Office sponsor register/)).toBeTruthy();
+    expect(screen.getByText(/This is not evidence that the employer sponsors\./)).toBeTruthy();
+  });
+
   it('says plainly when the posting has not been scored for this candidate', async () => {
     jobResponse = detail({ match_score: null, match_recommendation: null }, null);
     renderAt();
@@ -163,5 +172,69 @@ describe('JobDetailPage FIND detail', () => {
     expect(screen.getByText('Workplace type aligns with preference')).toBeTruthy();
     expect(screen.getByText('Gaps & Points to Consider')).toBeTruthy();
     expect(screen.getByText('No salary declared on posting')).toBeTruthy();
+  });
+
+  it('shows each stored factor with its weight, score and basis, and marks unscored factors', async () => {
+    jobResponse = detail({}, {
+      score: 81,
+      recommendation: 'APPLY',
+      scoredAt: '2026-10-01T10:00:00Z',
+      breakdown: {
+        formula: 'round(100 × Σ(weight × score) ÷ Σ(weight)) over the applied factors; 50 when no factor applies',
+        factors: [
+          { key: 'skill', label: 'Skills', weight: 30, applied: true, score: 50, value: 0.5,
+            basis: 'Matched 1 of the 2 skills the posting lists, using only skills confirmed on your profile.' },
+          { key: 'salary', label: 'Salary', weight: 10, applied: false, score: null, value: null,
+            basis: 'Salary was not scored: the salary is in USD and Robin does not convert currencies.' },
+        ],
+        why: 'Scored 81/100 (APPLY).',
+      },
+    });
+    renderAt();
+    const factors = await screen.findByTestId('match-factors');
+    expect(factors.textContent).toContain('Skills');
+    expect(factors.textContent).toContain('weight 30');
+    expect(factors.textContent).toContain('50%');
+    expect(factors.textContent).toContain('not scored');
+    expect(factors.textContent).toContain('Robin does not convert currencies');
+    expect(factors.textContent).toContain('Score = round(100');
+  });
+
+  it('shows the actual reasons a job was excluded for this candidate', async () => {
+    jobResponse = detail({}, {
+      score: 0,
+      recommendation: 'FILTERED_OUT',
+      scoredAt: '2026-10-01T10:00:00Z',
+      breakdown: {
+        filtered_out: true,
+        reasons: [{ criterion: 'SALARY_MIN', expected: '>= 60000 GBP a year', actual: '54000 GBP a year',
+          message: 'Job salary (54000 GBP a year, monthly GBP salary × 12) is below your minimum (60000 GBP a year).' }],
+      },
+    });
+    renderAt();
+    const reasons = await screen.findByTestId('match-exclusion-reasons');
+    expect(reasons.textContent).toContain('Why this job was excluded for you');
+    expect(reasons.textContent).toContain('is below your minimum (60000 GBP a year)');
+    expect(screen.queryByTestId('match-factors')).toBeNull();
+  });
+
+  it('shows which confirmed skill each posting skill matched, and that AI similarity is not scored', async () => {
+    jobResponse = detail({}, {
+      score: 72,
+      recommendation: 'APPLY',
+      scoredAt: '2026-10-01T10:00:00Z',
+      breakdown: {
+        factors: [{ key: 'skill', label: 'Skills', weight: 30, applied: true, score: 50, value: 0.5,
+          basis: "Matched 1 of the 2 skills the posting lists, using only skills confirmed on your profile (0 by the same name, 1 via Robin's curated synonym list). AI similarity between different skills is not used in this score." }],
+        skill_matches: [{ posting_skill: 'ReactJS', confirmed_skill: 'React', how: 'SYNONYM' }],
+        skill_matching: "Only skills you have confirmed on your profile count, matched by the same name or Robin's curated synonym list. AI similarity between different skills is not used in this score.",
+        missing_skills: ['Kotlin'],
+      },
+    });
+    renderAt();
+    const evidence = await screen.findByTestId('match-skill-evidence');
+    expect(evidence.textContent).toContain('ReactJS: matched to your confirmed React (curated synonym)');
+    expect(evidence.textContent).not.toContain('Kotlin');
+    expect(screen.getByText(/Only skills you have confirmed on your profile count/)).toBeTruthy();
   });
 });

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiError, apiFetch } from '../api/client';
+import { ProfileSetupNotice } from '../components/profile/ProfileSetupNotice';
 import type {
   AutoApplyPreview,
   AutoApplyPreviewItem,
@@ -235,6 +236,8 @@ export const AutoApplyPage: React.FC = () => {
           subtitle="Explicitly sweep your matched-job backlog and prepare the eligible ones, bounded by the limits below. This prepares applications — it never submits one, and every prepared application still needs your review."
           actions={refreshButton}
         />
+
+        <ProfileSetupNotice />
 
         {saveMessage && <Alert tone={saveMessage.type === 'success' ? 'success' : 'error'}>{saveMessage.text}</Alert>}
 

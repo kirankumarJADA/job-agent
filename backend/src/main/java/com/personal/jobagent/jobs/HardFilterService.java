@@ -1,6 +1,7 @@
 package com.personal.jobagent.jobs;
 
 import com.personal.jobagent.preferences.PreferenceSetRecord;
+import com.personal.jobagent.profile.WorkEligibility;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -27,10 +28,17 @@ import java.util.UUID;
  *   <li>A job field that is null or empty is treated as "unknown". When the
  *       user HAS expressed a preference but the job data is missing, the
  *       filter is LENIENT by default — the job passes. This avoids false
- *       rejections for jobs with incomplete data. The exception is salary:
- *       if the user set a minimum and the job declares a max below it, that
- *       is a hard reject; but if the job declares no salary at all, it
- *       passes (benefit of the doubt).</li>
+ *       rejections for jobs with incomplete data. Salary is compared only when it is
+ *       comparable ({@link SalaryComparison}: GBP, annual or monthly); a comparable salary
+ *       below the candidate's minimum is a hard reject, while no salary, an unknown currency
+ *       or period, or a currency/period Robin cannot convert is not compared (lenient) or
+ *       refused (strict). Sponsorship is the other exception: a candidate
+ *       who requires sponsorship (by policy or by their own profile statement) passes
+ *       only on trustworthy evidence of the employer's sponsor licence; unknown is
+ *       refused, never given the benefit of the doubt.</li>
+ *   <li>A posting that is removed, archived or unseen for {@value #STALE_AFTER_DAYS} days is never eligible.
+ *       An application destination (an http(s) application URL) is required in strict evaluation and at
+ *       application creation ({@link #evaluateForApplication}).</li>
  *   <li>All string comparisons are case-insensitive.</li>
  *   <li>Company size and industry require a lookup via company_id → companies
  *       table. If the job has no company_id, those filters pass.</li>
@@ -54,7 +62,30 @@ public class HardFilterService {
      * general discovery browsing.
      */
     public HardFilterResult evaluate(JobRecord job, PreferenceSetRecord prefs) {
-        return evaluateInternal(job, prefs, null, false);
+        return evaluateInternal(job, prefs, null, null, null, false, false);
+    }
+
+    /**
+     * As {@link #evaluate(JobRecord, PreferenceSetRecord)}, for a known candidate whose preference set may be
+     * absent: the candidate's own work-eligibility statement is still enforced (a candidate who states they
+     * require sponsorship is gated on employer sponsorship evidence even with no preferences saved).
+     */
+    public HardFilterResult evaluate(JobRecord job, PreferenceSetRecord prefs, UUID profileId) {
+        return evaluateInternal(job, prefs, profileId, null, null, false, false);
+    }
+
+    /** As above, reusing an already-read work-eligibility assessment for {@code profileId} (saves a query). */
+    public HardFilterResult evaluate(JobRecord job, PreferenceSetRecord prefs, UUID profileId,
+                                     WorkEligibility.Assessment eligibility) {
+        return evaluateInternal(job, prefs, profileId, eligibility, null, false, false);
+    }
+
+    /**
+     * The gate for creating an application: the lenient candidate evaluation plus a valid application destination.
+     * Every application-creation path ({@code ApplicationPipelineService.createApplicationFromMatch}) uses it.
+     */
+    public HardFilterResult evaluateForApplication(JobRecord job, PreferenceSetRecord prefs, UUID profileId) {
+        return evaluateInternal(job, prefs, profileId, null, null, false, true);
     }
 
     /**
@@ -65,18 +96,44 @@ public class HardFilterService {
      * of the doubt.
      */
     public HardFilterResult evaluateStrict(JobRecord job, PreferenceSetRecord prefs) {
-        return evaluateInternal(job, prefs, null, true);
+        return evaluateInternal(job, prefs, null, null, null, true, true);
     }
 
     public HardFilterResult evaluateStrict(JobRecord job, PreferenceSetRecord prefs, List<String> allowedCountries) {
-        return evaluateInternal(job, prefs, allowedCountries, true);
+        return evaluateInternal(job, prefs, null, null, allowedCountries, true, true);
     }
 
-    private HardFilterResult evaluateInternal(JobRecord job, PreferenceSetRecord prefs,
-                                              List<String> allowedCountries, boolean strict) {
+    /**
+     * The candidate's own work-eligibility statement ({@code profiles.work_eligibility}), read through the
+     * shared {@link WorkEligibility} reader. An unknown profile id is {@code UNKNOWN}/missing, never a pass.
+     */
+    public WorkEligibility.Assessment candidateEligibility(UUID profileId) {
+        if (profileId == null || db == null) {
+            return WorkEligibility.assess(Map.of());
+        }
+        List<Map<String, Object>> rows = db.queryForList(
+                "select coalesce(work_eligibility::text, '{}') as work_eligibility from profiles where id = ?", profileId);
+        if (rows.isEmpty()) {
+            return WorkEligibility.assess(Map.of());
+        }
+        Object json = rows.get(0).get("work_eligibility");
+        return WorkEligibility.assessJson(json == null ? null : String.valueOf(json));
+    }
+
+    private HardFilterResult evaluateInternal(JobRecord job, PreferenceSetRecord prefs, UUID profileId,
+                                              WorkEligibility.Assessment knownEligibility,
+                                              List<String> allowedCountries, boolean strict, boolean requireDestination) {
+        UUID owner = profileId != null ? profileId : (prefs != null ? prefs.profileId() : null);
         if (prefs == null) {
             if (!strict) {
-                return HardFilterResult.pass();
+                // No preferences means no preference restriction, but never a waiver of the candidate's own
+                // statement that they need sponsorship, nor of the posting's own validity.
+                List<HardFilterResult.FilterReason> reasons = new ArrayList<>();
+                checkJobValidity(job, reasons);
+                if (requireDestination) checkDestination(job, reasons);
+                checkSponsorship(job, null, owner, knownEligibility, reasons);
+                reasons.sort((a, b) -> a.criterion().compareTo(b.criterion()));
+                return reasons.isEmpty() ? HardFilterResult.pass() : HardFilterResult.reject(reasons);
             }
             return HardFilterResult.reject(List.of(new HardFilterResult.FilterReason(
                     "PREFERENCES", "Active preference set required", "NONE",
@@ -85,6 +142,8 @@ public class HardFilterService {
 
         List<HardFilterResult.FilterReason> reasons = new ArrayList<>();
 
+        checkJobValidity(job, reasons);
+        if (requireDestination) checkDestination(job, reasons);
         checkTitles(job, prefs, reasons, strict);
         checkLocation(job, prefs, reasons, strict);
         checkAllowedCountries(job, allowedCountries, reasons, strict);
@@ -92,7 +151,7 @@ public class HardFilterService {
         checkEmploymentType(job, prefs, reasons, strict);
         checkExperienceLevel(job, prefs, reasons, strict);
         checkSalaryMin(job, prefs, reasons, strict);
-        checkSponsorshipPolicy(job, prefs, reasons, strict);
+        checkSponsorship(job, prefs, owner, knownEligibility, reasons);
         checkCompanyFilters(job, prefs, reasons);
         checkExcludedKeywords(job, prefs, reasons);
 
@@ -379,101 +438,151 @@ public class HardFilterService {
         }
     }
 
+    /**
+     * Whether the posting can meet {@code salaryMinGbp}: false only when its salary is comparable
+     * ({@link SalaryComparison}) and its annual GBP upper bound is below the minimum. A salary that is absent or
+     * cannot be compared is not a mismatch here (lenient); strict evaluation refuses it in {@link #checkSalaryMin}.
+     */
     public static boolean matchesSalary(JobRecord job, Long salaryMinGbp) {
         if (salaryMinGbp == null || salaryMinGbp <= 0) return true;
-        BigDecimal jobMax = job.salaryMax();
-        if (jobMax == null) return true;
-        return jobMax.compareTo(BigDecimal.valueOf(salaryMinGbp)) >= 0;
+        SalaryComparison.Result salary = SalaryComparison.of(job);
+        return !salary.comparable() || salary.annualUpperBound().compareTo(BigDecimal.valueOf(salaryMinGbp)) >= 0;
     }
 
     private void checkSalaryMin(JobRecord job, PreferenceSetRecord prefs,
                                 List<HardFilterResult.FilterReason> reasons, boolean strict) {
         Long minSalary = prefs.salaryMinGbp();
-        if (minSalary == null) return;
+        if (minSalary == null || minSalary <= 0) return;
 
-        BigDecimal jobMax = job.salaryMax();
-        BigDecimal jobMin = job.salaryMin();
-        if (jobMax == null && (!strict || jobMin == null)) {
+        SalaryComparison.Result salary = SalaryComparison.of(job);
+        if (!salary.comparable()) {
             if (strict) {
                 reasons.add(new HardFilterResult.FilterReason(
                         "SALARY_MIN",
-                        ">= " + minSalary + " GBP",
-                        "unknown",
-                        "Job declares no salary; strict auto-apply requires salary >= " + minSalary + " GBP."
+                        ">= " + minSalary + " GBP a year",
+                        salary.state() == SalaryComparison.State.NO_SALARY ? "unknown" : "not comparable",
+                        "Robin cannot confirm the salary meets your minimum of " + minSalary + " GBP a year: "
+                                + salary.reason() + "."
                 ));
             }
             return;
         }
 
-        BigDecimal upperBound = jobMax != null ? jobMax : jobMin;
+        BigDecimal upperBound = salary.annualUpperBound();
         if (upperBound.compareTo(BigDecimal.valueOf(minSalary)) < 0) {
+            String shown = upperBound.stripTrailingZeros().toPlainString();
             reasons.add(new HardFilterResult.FilterReason(
                     "SALARY_MIN",
-                    ">= " + minSalary + " GBP",
-                    upperBound + " GBP",
-                    "Job salary (" + upperBound + " GBP) is below your minimum (" + minSalary + " GBP)."
+                    ">= " + minSalary + " GBP a year",
+                    shown + " GBP a year",
+                    "Job salary (" + shown + " GBP a year, " + salary.reason() + ") is below your minimum ("
+                            + minSalary + " GBP a year)."
             ));
         }
     }
 
-    private void checkSponsorshipPolicy(JobRecord job, PreferenceSetRecord prefs,
-                                        List<HardFilterResult.FilterReason> reasons, boolean strict) {
-        String policy = prefs.sponsorshipPolicy();
-        if (isBlank(policy) || "NONE".equalsIgnoreCase(policy)) return;
+    /** Postings unseen by discovery for this many days are stale (the same rule the review queue and feed use). */
+    public static final int STALE_AFTER_DAYS = 30;
 
-        // "REQUIRED" / "SPONSORSHIP_REQUIRED" means the user needs sponsorship.
-        if (!"REQUIRED".equalsIgnoreCase(policy) && !"SPONSORSHIP_REQUIRED".equalsIgnoreCase(policy)) return;
-
-        UUID companyId = job.companyId();
-        if (companyId == null) {
-            if (strict) {
-                reasons.add(new HardFilterResult.FilterReason(
-                        "SPONSORSHIP",
-                        "Confirmed sponsor licence",
-                        "unknown company",
-                        "Visa sponsorship is required, but this employer is unverified for strict auto-apply."
-                ));
-            }
-            return;
+    /** A removed, archived or stale posting is not a job anyone can be matched with or apply to. */
+    private void checkJobValidity(JobRecord job, List<HardFilterResult.FilterReason> reasons) {
+        if (job.deletedAt() != null) {
+            reasons.add(new HardFilterResult.FilterReason("JOB_VALIDITY", "live posting", "removed",
+                    "This posting has been removed."));
+        } else if ("ARCHIVED".equalsIgnoreCase(job.status())) {
+            reasons.add(new HardFilterResult.FilterReason("JOB_VALIDITY", "live posting", "archived",
+                    "This posting has been archived."));
+        } else if (job.lastSeenAt() != null
+                && job.lastSeenAt().isBefore(java.time.Instant.now().minus(java.time.Duration.ofDays(STALE_AFTER_DAYS)))) {
+            reasons.add(new HardFilterResult.FilterReason("JOB_VALIDITY", "seen within " + STALE_AFTER_DAYS + " days",
+                    "stale", "This posting has not been seen for " + STALE_AFTER_DAYS
+                            + "+ days; it may have closed. Refresh it first."));
         }
+    }
 
-        List<Map<String, Object>> sponsorRows = db.queryForList(
-                """
-                select licence_indicator, confidence
-                from sponsor_records
-                where company_id = ?
-                order by fetched_at desc
-                limit 1
-                """, companyId);
-
-        if (sponsorRows.isEmpty()) {
-            if (strict) {
-                reasons.add(new HardFilterResult.FilterReason(
-                        "SPONSORSHIP",
-                        "Confirmed sponsor licence",
-                        "no record",
-                        "Visa sponsorship is required, but no sponsor licence record exists for this company."
-                ));
+    /** An application needs somewhere to go: an http(s) application URL. */
+    private void checkDestination(JobRecord job, List<HardFilterResult.FilterReason> reasons) {
+        String url = job.applicationUrl();
+        boolean valid = false;
+        if (url != null && !url.isBlank()) {
+            try {
+                java.net.URI uri = java.net.URI.create(url.trim());
+                valid = uri.getHost() != null
+                        && ("https".equalsIgnoreCase(uri.getScheme()) || "http".equalsIgnoreCase(uri.getScheme()));
+            } catch (IllegalArgumentException e) {
+                valid = false;
             }
-            return;
         }
+        if (!valid) {
+            reasons.add(new HardFilterResult.FilterReason("DESTINATION", "http(s) application URL",
+                    url == null || url.isBlank() ? "none" : "invalid",
+                    "This posting has no valid application URL, so no application can be made for it."));
+        }
+    }
 
-        String indicator = (String) sponsorRows.get(0).get("licence_indicator");
-        if (indicator != null && "NO_LICENCE".equalsIgnoreCase(indicator)) {
-            reasons.add(new HardFilterResult.FilterReason(
+    /**
+     * Sponsorship is required when the preference policy says so ({@code SPONSORSHIP_REQUIRED}) OR the
+     * candidate's own profile says they need it; a {@code SHOW_ALL} policy never overrides the profile.
+     * For such a candidate only trustworthy evidence of a sponsor licence ({@link SponsorshipEvidence})
+     * passes. A recorded lack of licence, and unknown or unverified sponsorship, are both refused, in lenient
+     * and strict evaluation alike: missing evidence is never treated as eligibility.
+     */
+    private void checkSponsorship(JobRecord job, PreferenceSetRecord prefs, UUID profileId,
+                                  WorkEligibility.Assessment knownEligibility,
+                                  List<HardFilterResult.FilterReason> reasons) {
+        String policy = prefs == null ? null : prefs.sponsorshipPolicy();
+        SponsorshipNeed sponsorshipNeed = knownEligibility != null
+                ? sponsorshipNeed(policy, knownEligibility)
+                : sponsorshipNeed(policy, profileId);
+        if (!sponsorshipNeed.required()) return;
+
+        String need = sponsorshipNeed.byProfile()
+                ? "Your profile states you require visa sponsorship"
+                : "You require visa sponsorship";
+        SponsorshipEvidence.Result evidence = SponsorshipEvidence.forCompany(db, job.companyId());
+        switch (evidence.level()) {
+            case LICENSED -> {
+            }
+            case NOT_LICENSED -> reasons.add(new HardFilterResult.FilterReason(
                     "SPONSORSHIP",
                     "Sponsorship required",
                     "Company does not hold a sponsor licence",
-                    "You require visa sponsorship, but this company is recorded as not holding a sponsor licence."
-            ));
-        } else if (strict && (isBlank(indicator) || "UNKNOWN".equalsIgnoreCase(indicator) || "UNVERIFIED".equalsIgnoreCase(indicator))) {
-            reasons.add(new HardFilterResult.FilterReason(
+                    need + ", but this company is recorded as not holding a sponsor licence."));
+            case UNKNOWN -> reasons.add(new HardFilterResult.FilterReason(
                     "SPONSORSHIP",
                     "Confirmed sponsor licence",
-                    isBlank(indicator) ? "unknown" : indicator,
-                    "Visa sponsorship is required, but company sponsorship indicator is unconfirmed."
-            ));
+                    UNVERIFIED_SPONSORSHIP,
+                    need + ", but this employer's sponsor licence is unverified: " + evidence.reason() + "."));
         }
+    }
+
+    /** The {@code actual} value of a SPONSORSHIP reason whose employer evidence is unknown (not a recorded refusal). */
+    public static final String UNVERIFIED_SPONSORSHIP = "unverified";
+
+    /** Whether the candidate requires sponsorship, and from which statement: their own profile, their policy, or both. */
+    public record SponsorshipNeed(boolean byProfile, boolean byPolicy) {
+        public boolean required() {
+            return byProfile || byPolicy;
+        }
+    }
+
+    /**
+     * The effective sponsorship requirement: the preference policy ({@code SPONSORSHIP_REQUIRED}) OR the candidate's
+     * own profile statement. A {@code SHOW_ALL} policy never cancels the profile's statement.
+     */
+    public SponsorshipNeed sponsorshipNeed(String sponsorshipPolicy, UUID profileId) {
+        return sponsorshipNeed(sponsorshipPolicy, candidateEligibility(profileId));
+    }
+
+    public static SponsorshipNeed sponsorshipNeed(String sponsorshipPolicy, WorkEligibility.Assessment eligibility) {
+        return new SponsorshipNeed(eligibility != null && eligibility.requiresSponsorship(),
+                WorkEligibility.policyRequiresSponsorship(sponsorshipPolicy));
+    }
+
+    /** A SPONSORSHIP reason raised only because the employer's licence is unverified (never a recorded refusal). */
+    public static boolean isUnverifiedSponsorship(HardFilterResult.FilterReason reason) {
+        return reason != null && "SPONSORSHIP".equals(reason.criterion())
+                && UNVERIFIED_SPONSORSHIP.equals(reason.actual());
     }
 
     private void checkCompanyFilters(JobRecord job, PreferenceSetRecord prefs,

@@ -58,6 +58,7 @@ class MigrationManualReviewGuardTest {
     @BeforeEach
     void setUp() {
         when(db.update(anyString(), any(Object[].class))).thenReturn(1);
+        when(db.queryForList(contains("setup_status"), eq(String.class), any())).thenReturn(List.of("READY"));
         when(db.update(contains("application_decisions"), any(Object[].class))).thenAnswer(inv -> {
             decisionWrites.add(Arrays.asList(inv.getArguments()));
             return 1;

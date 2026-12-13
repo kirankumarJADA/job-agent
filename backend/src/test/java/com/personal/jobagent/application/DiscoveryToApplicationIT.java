@@ -130,6 +130,8 @@ class DiscoveryToApplicationIT {
                 insert into skills (id, profile_id, name, category, mastery)
                 values (?, ?, 'Spring', 'Test', 4) on conflict do nothing
                 """, UUID.randomUUID(), PROFILE);
+        // A complete (READY) Master Profile: the precondition for automatic decisions and standing submission.
+        jdbc.update("update profiles set setup_status = 'READY' where id = ?", PROFILE);
         jdbc.update("""
                 insert into job_sources (id, kind, org_identifier, display_name, capabilities, policy)
                 values (?, 'GREENHOUSE', 'wiring-org', 'Wiring Source', '{}', 'DISCOVERY_ONLY')

@@ -86,20 +86,38 @@ public class ProfileRepository {
                 """, profileId);
     }
 
+    /** The documented default weights (V002 seed / architecture §A3.5); they sum to 100 as ScoringWeights requires. */
+    static final String DEFAULT_SCORING_WEIGHTS_JSON =
+            "{\"skill\":30,\"experience\":15,\"visa\":20,\"location\":10,\"salary\":10,\"career\":10,\"difficulty\":5}";
+
     public UUID createProfile(UUID userId, String headline, String phone, String location,
                               Map<String, Object> workEligibility, Map<String, Object> careerGoals,
                               String professionalSummary, Map<String, Object> links) {
         UUID id = UuidV7.generate();
+        // One statement: the profile and, only when it was really created, its default preference set, so a new
+        // candidate can save preferences. Every restriction is empty and the policy is SHOW_ALL; employment_types
+        // is written as empty on purpose, because the column's own default would restrict to FULL_TIME.
         jdbcTemplate.update("""
-                insert into profiles (id, user_id, headline, phone, location, work_eligibility,
-                                      career_goals, professional_summary, links, master_revision, setup_status)
-                values (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb, 1, 'INCOMPLETE')
-                on conflict (user_id) do nothing
+                with created as (
+                    insert into profiles (id, user_id, headline, phone, location, work_eligibility,
+                                          career_goals, professional_summary, links, master_revision, setup_status)
+                    values (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?::jsonb, 1, 'INCOMPLETE')
+                    on conflict (user_id) do nothing
+                    returning id
+                )
+                insert into preference_sets (id, profile_id, titles, keywords_include, keywords_exclude,
+                                             required_skills, locations_allowed, remote_types, employment_types,
+                                             experience_levels, salary_min_gbp, sponsorship_policy,
+                                             application_mode, scoring_weights, extra_filters, is_active)
+                select ?, created.id, '{}', '{}', '{}', '{}', '{}', '{}', '{}', '{}', null, 'SHOW_ALL',
+                       'ASSISTED', ?::jsonb, '{}'::jsonb, true
+                from created
                 """, id, userId, headline, phone, location,
                 JdbcConversions.toJson(workEligibility == null ? Map.of() : workEligibility, objectMapper),
                 JdbcConversions.toJson(careerGoals == null ? Map.of() : careerGoals, objectMapper),
                 professionalSummary,
-                JdbcConversions.toJson(links == null ? Map.of() : links, objectMapper));
+                JdbcConversions.toJson(links == null ? Map.of() : links, objectMapper),
+                UuidV7.generate(), DEFAULT_SCORING_WEIGHTS_JSON);
         return findByUserId(userId).orElseThrow().id();
     }
 

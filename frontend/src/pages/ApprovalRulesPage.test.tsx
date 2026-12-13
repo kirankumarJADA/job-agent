@@ -8,6 +8,10 @@ import userEvent from '@testing-library/user-event';
 import { ApprovalRulesPage } from './ApprovalRulesPage';
 import { ApiError, apiFetch } from '../api/client';
 
+// The incomplete-setup notice makes its own /profile request; it has its own tests (ProfileSetupNotice.test.tsx).
+// Stubbed here so these tests keep asserting this page's exact API call sequence.
+vi.mock('../components/profile/ProfileSetupNotice', () => ({ ProfileSetupNotice: () => null }));
+
 vi.mock('../api/client', () => ({
   ApiError: class ApiError extends Error {
     status: number;

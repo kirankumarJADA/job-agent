@@ -104,6 +104,10 @@ class HandoffResumeIT {
         devProfileId = jdbc.queryForObject(
                 "select p.id from profiles p join users u on u.id = p.user_id where u.email = 'dev@example.local'",
                 UUID.class);
+        // The V002 seed states this candidate requires sponsorship and has no UK right to work. Robin now
+        // enforces that (no employer here has sponsor-licence evidence), so this test, which is about
+        // handoff and resume, states an unrestricted status, as CrossProcessAutonomousApplyE2EIT does.
+        jdbc.update("update profiles set work_eligibility = '{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}'::jsonb where id = ?", devProfileId);
         jdbc.update("""
                 update profiles set phone = '+44 7700 900077', location = 'London, UK',
                     links = '{"linkedin":"https://linkedin.com/in/dev-candidate"}'::jsonb

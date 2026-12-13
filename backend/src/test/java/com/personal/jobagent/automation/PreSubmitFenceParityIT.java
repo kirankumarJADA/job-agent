@@ -81,6 +81,8 @@ class PreSubmitFenceParityIT {
     @Autowired private ObjectMapper json;
     @Autowired private PasswordEncoder passwordEncoder;
     @Autowired private AutomationPlanRepository planRepository;
+    @Autowired private javax.sql.DataSource dataSource;
+    @Autowired private com.personal.jobagent.profile.ProfileRepository profileRepository;
 
     private record SeededPlan(
             UUID userId,
@@ -375,6 +377,140 @@ class PreSubmitFenceParityIT {
                 .andExpect(jsonPath("$.code").value("APPLICATION_NOT_ELIGIBLE"));
     }
 
+    private String setupStatus(UUID profileId) {
+        return jdbc.queryForObject("select setup_status from profiles where id = ?", String.class, profileId);
+    }
+
+    private org.springframework.test.web.servlet.ResultActions fence(SeededPlan s) throws Exception {
+        return mvc.perform(post("/api/v1/automation/plans/{id}/steps", s.planId())
+                .header("Authorization", "Bearer " + WORKER_TOKEN)
+                .contentType(MediaType.APPLICATION_JSON)
+                .content(json.writeValueAsString(fenceStepBody(s.adapter(), s.expectedSubmitStep(), s.targetUrl()))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"GREENHOUSE", "ASHBY", "WORKDAY", "UNIVERSAL"})
+    void anAutomaticSubmissionWhoseProfileStoppedBeingReadyIsRefusedAtTheFenceAndSubmitsOnceWhenReadyAgain(String adapter)
+            throws Exception {
+        // Decided, prepared, approved and RUNNING while the profile was READY.
+        SeededPlan s = seedApprovedPreparedRunningPlan(adapter, "CONTROLLED_AUTO");
+        assertThat(setupStatus(s.profileId())).isEqualTo("READY");
+
+        // The candidate edits their evidence after preparation: the V013 trigger resets READY.
+        jdbc.update("insert into skills (id, profile_id, name, mastery) values (?, ?, 'Kotlin', 3)",
+                UUID.randomUUID(), s.profileId());
+        assertThat(setupStatus(s.profileId())).isEqualTo("INCOMPLETE");
+
+        // The final boundary reads the CURRENT state and refuses before any submit click is fenced.
+        fence(s).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value(PreSubmitAuthorizationService.PROFILE_INCOMPLETE));
+        assertThat(fenceCount(s.planId())).isZero();
+        assertThat(applicationStatus(s.applicationId())).isEqualTo("READY_TO_APPLY");
+
+        // Once the candidate completes setup again the existing path works, exactly once.
+        jdbc.update("update profiles set setup_status = 'READY' where id = ?", s.profileId());
+        fence(s).andExpect(status().isNoContent());
+        assertThat(fenceCount(s.planId())).isEqualTo(1);
+        fence(s).andExpect(status().isConflict())
+                .andExpect(jsonPath("$.code").value("DUPLICATE_PRE_SUBMIT_ATTEMPT"));
+        assertThat(fenceCount(s.planId())).isEqualTo(1);
+
+        // Deferral and resume never created a second application for the job.
+        assertThat(jdbc.queryForObject("select count(*) from applications where profile_id = ? and job_id = ?",
+                Integer.class, s.profileId(), s.jobId())).isEqualTo(1);
+    }
+
+    // ── The READY check and the attempt checkpoint are one serialisable unit against profile edits ──
+
+    /** Runs {@code work} on another thread; returns its future (the caller asserts on blocking and outcome). */
+    private <T> Future<T> onAnotherThread(ExecutorService pool, Callable<T> work) {
+        return pool.submit(work);
+    }
+
+    @Test
+    void aProfileEditInFlightWhenTheFenceChecksReadinessIsWaitedForAndTheSubmissionIsRefused() throws Exception {
+        SeededPlan s = seedApprovedPreparedRunningPlan("GREENHOUSE", "CONTROLLED_AUTO");
+        ExecutorService pool = Executors.newSingleThreadExecutor();
+        java.sql.Connection edit = dataSource.getConnection();
+        try {
+            // A profile save that has reset READY but not committed yet (exactly what updateProfile writes).
+            edit.setAutoCommit(false);
+            try (var st = edit.prepareStatement("""
+                    update profiles set master_revision = master_revision + 1, setup_status = 'INCOMPLETE',
+                        updated_at = now() where id = ?""")) {
+                st.setObject(1, s.profileId());
+                assertThat(st.executeUpdate()).isEqualTo(1);
+            }
+
+            Future<MvcResult> fence = onAnotherThread(pool, () -> fence(s).andReturn());
+            // Without the row lock the fence would read the last committed READY and authorise at once (the race).
+            Thread.sleep(1500);
+            assertThat(fence.isDone()).as("the fence must wait for the in-flight profile edit").isFalse();
+            assertThat(fenceCount(s.planId())).isZero();
+
+            edit.commit();
+            MvcResult result = fence.get(30, TimeUnit.SECONDS);
+            assertThat(result.getResponse().getStatus()).isEqualTo(409);
+            assertThat(result.getResponse().getContentAsString()).contains(PreSubmitAuthorizationService.PROFILE_INCOMPLETE);
+            assertThat(fenceCount(s.planId())).isZero();
+        } finally {
+            if (!edit.getAutoCommit()) edit.rollback();
+            edit.close();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void aProfileEditStartedAfterTheReadinessCheckWaitsUntilTheFenceTransactionEnds() throws Exception {
+        SeededPlan s = seedApprovedPreparedRunningPlan("GREENHOUSE", "CONTROLLED_AUTO");
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        java.sql.Connection fenceTx = dataSource.getConnection();
+        try {
+            // The fence's own locking read, in an open transaction (the fence holds it until its checkpoint commits).
+            fenceTx.setAutoCommit(false);
+            try (var st = fenceTx.prepareStatement(
+                    com.personal.jobagent.application.ApplicationDecisionService.LOCKED_SETUP_STATUS_SQL)) {
+                st.setObject(1, s.profileId());
+                try (var rs = st.executeQuery()) {
+                    assertThat(rs.next()).isTrue();
+                    assertThat(rs.getString(1)).isEqualTo("READY");
+                }
+            }
+
+            // Both real READY-reset paths: a profile save, and an evidence edit (the V013 trigger).
+            Future<Integer> save = onAnotherThread(pool, () -> {
+                profileRepository.updateProfile(s.profileId(), "Edited headline", null, null,
+                        Map.of("visaStatus", "SETTLED_OR_CITIZEN", "rightToWork", true), null, null, null);
+                return 1;
+            });
+            Future<Integer> evidence = onAnotherThread(pool, () -> jdbc.update(
+                    "insert into skills (id, profile_id, name, mastery) values (?, ?, 'Rust', 3)",
+                    UUID.randomUUID(), s.profileId()));
+            Thread.sleep(1500);
+            assertThat(save.isDone()).as("a profile save must wait for the fence transaction").isFalse();
+            assertThat(evidence.isDone()).as("an evidence edit must wait for the fence transaction").isFalse();
+            assertThat(setupStatus(s.profileId())).isEqualTo("READY");
+
+            fenceTx.commit();
+            save.get(30, TimeUnit.SECONDS);
+            evidence.get(30, TimeUnit.SECONDS);
+            assertThat(setupStatus(s.profileId())).isEqualTo("INCOMPLETE");
+        } finally {
+            if (!fenceTx.getAutoCommit()) fenceTx.rollback();
+            fenceTx.close();
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    void aCandidateApprovedSubmissionIsNotGatedByReadinessAtTheFence() throws Exception {
+        // Manual/assisted submissions are approved by the candidate at the final step; READY gates automatic ones.
+        SeededPlan s = seedApprovedPreparedRunningPlan("GREENHOUSE", "ASSISTED");
+        jdbc.update("update profiles set setup_status = 'INCOMPLETE' where id = ?", s.profileId());
+        fence(s).andExpect(status().isNoContent());
+        assertThat(fenceCount(s.planId())).isEqualTo(1);
+    }
+
     @Test
     void sessionSelfAuthCrossCandidateIsolationAndNonSubmitAdaptersRefused() throws Exception {
         SeededPlan gh = seedApprovedPreparedRunningPlan("GREENHOUSE", "ASSISTED");
@@ -536,9 +672,9 @@ class PreSubmitFenceParityIT {
                 values (?, ?, ?, ?, 'LOCAL')
                 """, userId, email, passwordEncoder.encode("PasswordA1!"), "Parity " + tag);
         jdbc.update("""
-                insert into profiles (id, user_id, headline, work_eligibility)
-                values (?, ?, 'Platform Engineer', '{"visaStatus":"SETTLED_OR_CITIZEN","rightToWork":true}'::jsonb)
-                """, profileId, userId);
+                insert into profiles (id, user_id, headline, work_eligibility, setup_status)
+                values (?, ?, 'Platform Engineer', '{"visaStatus":"SETTLED_OR_CITIZEN","rightToWork":true}'::jsonb, 'READY')
+                """, profileId, userId); // a complete (READY) Master Profile, as automatic submission requires
 
         UUID prefId = UUID.randomUUID();
         jdbc.update("""
@@ -578,10 +714,10 @@ class PreSubmitFenceParityIT {
         UUID jobId = UUID.randomUUID();
         jdbc.update("""
                 insert into jobs (id, source_id, external_id, dedup_key, company_name_raw, title,
-                                  location_raw, description_text, skills_extracted, salary_max, status,
-                                  content_hash, application_url)
+                                  location_raw, description_text, skills_extracted, salary_max, salary_currency,
+                                  salary_period, status, content_hash, application_url)
                 values (?, ?, ?, ?, 'Parity Corp', 'Platform Engineer', 'London',
-                        'Build Java services.', '{Java}'::text[], 100000, 'SCORED', ?, ?)
+                        'Build Java services.', '{Java}'::text[], 100000, 'GBP', 'YEAR', 'SCORED', ?, ?)
                 """, jobId, SOURCE_ID, tag, "dedup-" + tag, "hash-" + tag, targetUrl);
 
         if ("CONTROLLED_AUTO".equals(appMode)) {

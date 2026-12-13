@@ -10,6 +10,7 @@ import com.personal.jobagent.jobs.JobRepository;
 import com.personal.jobagent.preferences.PreferenceSetRecord;
 import com.personal.jobagent.preferences.PreferenceSetRepository;
 import com.personal.jobagent.preferences.StandingAutoApplyPolicy;
+import com.personal.jobagent.profile.WorkEligibility;
 import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -260,6 +261,14 @@ public class ApplicationDecisionService {
         // Whenever standing autonomous submission or strict-auto-apply is enabled (or sponsorship /
         // country restrictions are explicitly configured), missing or ambiguous job metadata routes
         // to NEEDS_REVIEW without consuming daily quota.
+        // Automatic application creation requires a complete Master Profile (setup READY): an incomplete profile
+        // is missing the very facts every later step relies on. The batch path already required this; this makes
+        // the continuous path agree. Unknown counts as incomplete.
+        if (!profileSetupReady(profileId)) {
+            return record(profileId, jobId, matchScore, recommendation, mode,
+                    "NEEDS_REVIEW", PROFILE_INCOMPLETE_REASON);
+        }
+
         String strictRejection = strictEligibilityFailure(profileId, jobId);
         if (strictRejection != null) {
             return record(profileId, jobId, matchScore, recommendation, mode,
@@ -352,19 +361,65 @@ public class ApplicationDecisionService {
         return new DecisionResult(result.decision(), result.reason(), result.matchScore(), reservation.periodStart());
     }
 
+    /** NEEDS_REVIEW reason when automatic creation is withheld because the Master Profile is not complete. */
+    public static final String PROFILE_INCOMPLETE_REASON =
+            "Master Profile setup is incomplete; automatic application is off until it is complete";
+
+    private boolean profileSetupReady(UUID profileId) {
+        return isProfileSetupReady(db, profileId);
+    }
+
+    /**
+     * The ONE readiness rule for every automatic path (decision, standing authorization, pre-submit fence): the
+     * candidate's Master Profile is READY right now. Read fresh each time, never cached; unknown is not READY.
+     */
+    public static boolean isProfileSetupReady(JdbcTemplate db, UUID profileId) {
+        if (db == null || profileId == null) return false;
+        List<String> rows = db.queryForList("select setup_status from profiles where id = ?", String.class, profileId);
+        return !rows.isEmpty() && "READY".equals(rows.get(0));
+    }
+
+    /** The locking readiness read: {@link #isProfileSetupReady}'s rule, holding a share lock on the profile row. */
+    public static final String LOCKED_SETUP_STATUS_SQL = "select setup_status from profiles where id = ? for share";
+
+    /**
+     * As {@link #isProfileSetupReady}, but takes a {@code FOR SHARE} lock on the profile row that lasts until the
+     * caller's transaction ends. Every READY reset is an UPDATE of that row (profile saves and the V013 evidence
+     * triggers), which conflicts with the share lock: an edit already in flight is waited for and its committed
+     * result is read, and an edit that starts later waits until the caller commits. Call it only inside a short
+     * database transaction that holds no browser or network work (the pre-submit fence).
+     */
+    public static boolean isProfileSetupReadyLocked(JdbcTemplate db, UUID profileId) {
+        if (db == null || profileId == null) return false;
+        List<String> rows = db.queryForList(LOCKED_SETUP_STATUS_SQL, String.class, profileId);
+        return !rows.isEmpty() && "READY".equals(rows.get(0));
+    }
+
     private String strictEligibilityFailure(UUID profileId, UUID jobId) {
         if (hardFilters == null || jobRepository == null) {
             return null;
         }
         PreferenceSetRecord prefs = preferenceSets.findActiveByProfileId(profileId).orElse(null);
+        // The candidate's own statement counts as much as the policy: a profile that says it needs sponsorship
+        // is never waived by SHOW_ALL, nor by having no preference set at all.
+        boolean profileRequiresSponsorship = hardFilters.candidateEligibility(profileId).requiresSponsorship();
         if (prefs == null) {
-            return null;
+            if (!profileRequiresSponsorship) {
+                return null;
+            }
+            JobRecord job = jobRepository.findById(jobId).orElse(null);
+            if (job == null) {
+                return "Job details unavailable for strict auto-apply verification";
+            }
+            HardFilterResult sponsorship = hardFilters.evaluate(job, null, profileId);
+            return sponsorship.passed() ? null : "Strict auto-apply review required: " + sponsorship.reasons().stream()
+                    .map(HardFilterResult.FilterReason::message).findFirst().orElse("sponsorship is unverified");
         }
         StandingAutoApplyPolicy standingPolicy = StandingAutoApplyPolicy.fromExtraFilters(prefs.extraFilters());
         List<String> countries = standingPolicy.effectiveAllowedCountries(prefs);
         boolean enforceFullStrict = strictAutoApply || standingPolicy.enabled();
-        boolean sponsorshipRequired = "REQUIRED".equalsIgnoreCase(prefs.sponsorshipPolicy())
-                || "SPONSORSHIP_REQUIRED".equalsIgnoreCase(prefs.sponsorshipPolicy());
+        boolean sponsorshipRequired = WorkEligibility.policyRequiresSponsorship(prefs.sponsorshipPolicy())
+                || profileRequiresSponsorship;
         if (!enforceFullStrict && countries.isEmpty() && !sponsorshipRequired) {
             return null;
         }

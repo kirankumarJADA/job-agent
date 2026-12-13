@@ -111,131 +111,89 @@ class SemanticSkillMatcherTest {
         assertThat(result.matches()).hasSize(3);
     }
 
-    // ── Tier 3: LLM matching ──
+    // ── AI similarity never counts; results are deterministic ──
 
-    @Test
-    void llmMatchUsedForUnknownSkills() {
-        // Set up LLM to return high similarity for "TypeScript" vs "JavaScript"
-        var completion = new LlmCompletion("[0.85]", new LlmCompletion.TokenUsage(50, 10), 100, LlmCompletion.FinishReason.STOP);
+    /** A model and a cache that would both call TypeScript ~ JavaScript a strong match, if they were asked. */
+    private void aModelAndCacheThatWouldSayTheyMatch() {
+        var completion = new LlmCompletion("[0.95]", new LlmCompletion.TokenUsage(50, 10), 100, LlmCompletion.FinishReason.STOP);
         var trace = new RoutingTrace(TaskType.SKILL_MATCHING, "test", "PRIMARY_SUCCESS", List.of());
-        when(modelRouter.execute(eq(TaskType.SKILL_MATCHING), any(), any()))
-                .thenReturn(new ModelRouter.ExecutionResult(completion, trace));
-
-        var result = matcher.computeOverlap(List.of("TypeScript"), Set.of("JavaScript"));
-        assertThat(result.ratio()).isCloseTo(0.85, org.assertj.core.data.Offset.offset(0.01));
-        assertThat(result.matches()).hasSize(1);
-        assertThat(result.matches().get(0).source()).isEqualTo("LLM");
+        when(modelRouter.execute(any(), any(), any())).thenReturn(new ModelRouter.ExecutionResult(completion, trace));
+        when(db.queryForList(contains("skill_similarity_cache"), anyString(), anyString()))
+                .thenReturn(List.of(Map.of("score", 0.95)));
     }
 
     @Test
-    void llmScoreBelowThresholdIsNotAMatch() {
-        var completion = new LlmCompletion("[0.3]", new LlmCompletion.TokenUsage(50, 10), 100, LlmCompletion.FinishReason.STOP);
-        var trace = new RoutingTrace(TaskType.SKILL_MATCHING, "test", "PRIMARY_SUCCESS", List.of());
-        when(modelRouter.execute(eq(TaskType.SKILL_MATCHING), any(), any()))
-                .thenReturn(new ModelRouter.ExecutionResult(completion, trace));
+    void aSimilarButDifferentSkillIsNeverCountedEvenIfAModelOrCacheWouldRateItHighly() {
+        aModelAndCacheThatWouldSayTheyMatch();
 
-        var result = matcher.computeOverlap(List.of("Python"), Set.of("Carpentry"));
+        var result = matcher.computeOverlap(List.of("TypeScript"), Set.of("JavaScript"));
+
         assertThat(result.ratio()).isEqualTo(0.0);
         assertThat(result.matches()).isEmpty();
+        // Never consulted, never written: no model call, no cache read or write, nothing added to any profile.
+        verifyNoInteractions(modelRouter);
+        verifyNoInteractions(db);
     }
 
     @Test
-    void llmFailureGracefullyFallsBackToExactAndSynonym() {
-        when(modelRouter.execute(eq(TaskType.SKILL_MATCHING), any(), any()))
-                .thenThrow(new RuntimeException("All providers exhausted"));
+    void cacheHitsMissesAndModelOutagesAllGiveTheSameResult() {
+        var expected = matcher.computeOverlap(List.of("Java", "ReactJS", "TypeScript"), Set.of("Java", "React", "JavaScript"));
 
-        // "Java" matches exactly, "TypeScript" has no synonym for "JavaScript" → LLM fails → no match
-        var result = matcher.computeOverlap(List.of("Java", "TypeScript"), Set.of("Java", "JavaScript"));
-        // Java matches exactly (1.0), TypeScript LLM fails (0.0) → 1.0/2 = 0.5
-        assertThat(result.ratio()).isCloseTo(0.5, org.assertj.core.data.Offset.offset(0.01));
-        assertThat(result.matches()).hasSize(1); // only Java
-    }
+        aModelAndCacheThatWouldSayTheyMatch(); // "cache hit" + healthy model
+        var withCacheAndModel = matcher.computeOverlap(List.of("Java", "ReactJS", "TypeScript"), Set.of("Java", "React", "JavaScript"));
+        when(modelRouter.execute(any(), any(), any())).thenThrow(new RuntimeException("All providers exhausted"));
+        when(db.queryForList(contains("skill_similarity_cache"), anyString(), anyString())).thenReturn(List.of());
+        var afterOutageAndEmptyCache = matcher.computeOverlap(List.of("Java", "ReactJS", "TypeScript"), Set.of("Java", "React", "JavaScript"));
 
-    // ── Cache behaviour ──
-
-    @Test
-    void cachedScoreIsUsedInsteadOfLlmCall() {
-        // Pre-populate cache with a high score
-        when(db.queryForList(contains("skill_similarity_cache"),
-                eq("javascript"), eq("typescript")))
-                .thenReturn(List.of(Map.of("score", 0.9)));
-
-        var result = matcher.computeOverlap(List.of("TypeScript"), Set.of("JavaScript"));
-        assertThat(result.ratio()).isCloseTo(0.9, org.assertj.core.data.Offset.offset(0.01));
-        assertThat(result.matches().get(0).source()).isEqualTo("LLM_CACHED");
-        // LLM should NOT be called
-        verify(modelRouter, never()).execute(any(), any(), any());
+        assertThat(withCacheAndModel).isEqualTo(expected);
+        assertThat(afterOutageAndEmptyCache).isEqualTo(expected);
+        // Java exact + ReactJS curated synonym = 2 of 3; TypeScript is not counted.
+        assertThat(expected.ratio()).isCloseTo(2.0 / 3.0, org.assertj.core.data.Offset.offset(1e-9));
+        verifyNoInteractions(modelRouter);
     }
 
     @Test
-    void llmResultIsCachedAfterCall() {
-        var completion = new LlmCompletion("[0.8]", new LlmCompletion.TokenUsage(50, 10), 100, LlmCompletion.FinishReason.STOP);
-        var trace = new RoutingTrace(TaskType.SKILL_MATCHING, "test", "PRIMARY_SUCCESS", List.of());
-        when(modelRouter.execute(eq(TaskType.SKILL_MATCHING), any(), any()))
-                .thenReturn(new ModelRouter.ExecutionResult(completion, trace));
+    void repeatedEvaluationsAreIdenticalWhateverTheCandidateSetOrder() {
+        List<String> job = List.of("PostgreSQL", "K8s", "Java", "GraphQL");
+        Set<String> forward = new LinkedHashSet<>(List.of("Postgres", "PostgreSQL", "Kubernetes", "Java"));
+        Set<String> reverse = new LinkedHashSet<>(List.of("Java", "Kubernetes", "PostgreSQL", "Postgres"));
 
-        matcher.computeOverlap(List.of("FastAPI"), Set.of("Django"));
-
-        // Verify cache insert was called
-        verify(db).update(contains("skill_similarity_cache"), anyString(), anyString(), eq(0.8));
-    }
-
-    // ── Score parsing ──
-
-    @Test
-    void parseScoreArrayHandlesCleanJson() {
-        var scores = SemanticSkillMatcher.parseScoreArray("[0.9, 0.5, 0.1]", 3);
-        assertThat(scores).containsExactly(0.9, 0.5, 0.1);
-    }
-
-    @Test
-    void parseScoreArrayHandlesCodeFences() {
-        var scores = SemanticSkillMatcher.parseScoreArray("```json\n[0.8, 0.3]\n```", 2);
-        assertThat(scores).containsExactly(0.8, 0.3);
+        var first = matcher.computeOverlap(job, forward);
+        for (int i = 0; i < 20; i++) {
+            assertThat(matcher.computeOverlap(job, forward)).isEqualTo(first);
+            assertThat(matcher.computeOverlap(job, reverse)).isEqualTo(first);
+            assertThat(matcher.computeOverlap(job, new HashSet<>(forward))).isEqualTo(first);
+        }
+        // With two confirmed skills sharing a canonical form, the same-name one is the one reported.
+        assertThat(first.matches()).extracting(SemanticSkillMatcher.SkillMatch::jobSkill,
+                        SemanticSkillMatcher.SkillMatch::candidateSkill, SemanticSkillMatcher.SkillMatch::source)
+                .containsExactly(
+                        org.assertj.core.groups.Tuple.tuple("PostgreSQL", "PostgreSQL", SemanticSkillMatcher.EXACT),
+                        org.assertj.core.groups.Tuple.tuple("K8s", "Kubernetes", SemanticSkillMatcher.SYNONYM),
+                        org.assertj.core.groups.Tuple.tuple("Java", "Java", SemanticSkillMatcher.EXACT));
     }
 
     @Test
-    void parseScoreArrayPadsShortResponse() {
-        var scores = SemanticSkillMatcher.parseScoreArray("[0.9]", 3);
-        assertThat(scores).containsExactly(0.9, 0.0, 0.0);
+    void everyMatchIsLabelledWithHowItMatchedAndCarriesFullCreditOnly() {
+        var result = matcher.computeOverlap(List.of("Java", "ReactJS"), Set.of("java", "React"));
+        assertThat(result.matches()).extracting(SemanticSkillMatcher.SkillMatch::source)
+                .containsExactly(SemanticSkillMatcher.EXACT, SemanticSkillMatcher.SYNONYM);
+        assertThat(result.matches()).allSatisfy(m -> assertThat(m.score()).isEqualTo(1.0));
     }
 
     @Test
-    void parseScoreArrayClampsToBounds() {
-        var scores = SemanticSkillMatcher.parseScoreArray("[1.5, -0.3]", 2);
-        assertThat(scores).containsExactly(1.0, 0.0);
-    }
+    void aTieBetweenTwoSynonymsIsResolvedTheSameWayWhateverTheSetOrder() {
+        // Neither confirmed skill has the posting's exact name; both are curated synonyms of it.
+        Set<String> oneOrder = new LinkedHashSet<>(List.of("ReactJS", "React JS"));
+        Set<String> otherOrder = new LinkedHashSet<>(List.of("React JS", "ReactJS"));
 
-    @Test
-    void parseScoreArrayHandlesGarbage() {
-        var scores = SemanticSkillMatcher.parseScoreArray("not a valid response", 2);
-        assertThat(scores).hasSize(2);
-    }
+        var a = matcher.computeOverlap(List.of("React.js"), oneOrder);
+        var b = matcher.computeOverlap(List.of("React.js"), otherOrder);
 
-    // ── Multiple job skills with mixed tiers ──
-
-    @Test
-    void complexScenarioMixesAllThreeTiers() {
-        // Set up LLM for skills that don't match exactly or by synonym.
-        // After exact (Java) and synonym (ReactJS→React), unmatched are TensorFlow & FastAPI.
-        // They get paired with ALL candidate skills, producing up to 8 pairs (before dedup).
-        // Return enough 0.75 scores so every pair is covered.
-        var completion = new LlmCompletion("[0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75, 0.75]",
-                new LlmCompletion.TokenUsage(50, 10), 100, LlmCompletion.FinishReason.STOP);
-        var trace = new RoutingTrace(TaskType.SKILL_MATCHING, "test", "PRIMARY_SUCCESS", List.of());
-        when(modelRouter.execute(eq(TaskType.SKILL_MATCHING), any(), any()))
-                .thenReturn(new ModelRouter.ExecutionResult(completion, trace));
-
-        var result = matcher.computeOverlap(
-                List.of("Java", "ReactJS", "TensorFlow", "FastAPI"),
-                Set.of("Java", "React", "PyTorch", "Django"));
-
-        // Java: exact (1.0)
-        // ReactJS: synonym to React (1.0)
-        // TensorFlow: best LLM match → 0.75
-        // FastAPI: best LLM match → 0.75
-        // Total: (1.0 + 1.0 + 0.75 + 0.75) / 4 = 0.875
-        assertThat(result.ratio()).isCloseTo(0.875, org.assertj.core.data.Offset.offset(0.05));
-        assertThat(result.matches().size()).isGreaterThanOrEqualTo(2); // at least exact + synonym
+        assertThat(a).isEqualTo(b);
+        assertThat(a.matches()).singleElement().satisfies(m -> {
+            assertThat(m.candidateSkill()).isEqualTo("React JS"); // alphabetically first, case-insensitive
+            assertThat(m.source()).isEqualTo(SemanticSkillMatcher.SYNONYM);
+        });
     }
 }

@@ -76,7 +76,7 @@ class HardEligibilityAdversarialTest {
         HardFilterResult rejection = HardFilterResult.reject(List.of(
                 new HardFilterResult.FilterReason("LOCATION", "London", "Tokyo", "Candidate requested London only")
         ));
-        when(hardFilterService.evaluate(eq(job), any())).thenReturn(rejection);
+        when(hardFilterService.evaluateForApplication(eq(job), any(), any())).thenReturn(rejection);
 
         ApplicationPipelineService.CreatedApplication result = pipeline.createApplicationFromMatch(PROFILE_A, JOB_ID);
 
@@ -97,26 +97,18 @@ class HardEligibilityAdversarialTest {
         when(jobRepository.findForDiscoveryMatch(JOB_ID)).thenReturn(Optional.of(job));
         when(profileRepository.findAllIds()).thenReturn(List.of(PROFILE_A, PROFILE_B));
 
-        // Candidate A fails hard filter; Candidate B passes hard filter
-        HardFilterResult rejectA = HardFilterResult.reject(List.of(
-                new HardFilterResult.FilterReason("SALARY", ">= 100000", "80000", "Salary below minimum")
-        ));
-        HardFilterResult passB = HardFilterResult.pass();
-
-        when(hardFilterService.evaluate(eq(job), any()))
-                .thenReturn(rejectA)
-                .thenReturn(passB);
-
+        // evaluateMatch is the single gate: candidate A is filtered out by it, candidate B is scored.
+        when(jobMatchService.evaluateMatch(eq(JOB_ID), eq(PROFILE_A), any()))
+                .thenReturn(new JobMatchService.MatchResult(JOB_ID, 0, "FILTERED_OUT", java.util.List.of(), false));
         when(jobMatchService.evaluateMatch(eq(JOB_ID), eq(PROFILE_B), any()))
-                .thenReturn(new JobMatchService.MatchResult(JOB_ID, 85, "APPLY", 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, true));
+                .thenReturn(new JobMatchService.MatchResult(JOB_ID, 85, "APPLY", java.util.List.of(), true));
 
         pipeline.onJobIngested(JOB_ID, "INSERTED");
 
-        // Profile A gets candidate-scoped rejection in job_matches
-        verify(db).update(contains("insert into job_matches"), eq(PROFILE_A), eq(JOB_ID), anyString());
-
-        // Profile B was evaluated and scored
+        // Each candidate goes through the one gate exactly once; the pipeline never runs a second filter itself.
+        verify(jobMatchService).evaluateMatch(eq(JOB_ID), eq(PROFILE_A), any());
         verify(jobMatchService).evaluateMatch(eq(JOB_ID), eq(PROFILE_B), any());
+        verify(hardFilterService, never()).evaluate(any(), any(), any());
 
         // The shared jobs row was NEVER updated with status = 'FILTERED_OUT'
         verify(db, never()).update(startsWith("update jobs set filter_reasons"), any(Object[].class));

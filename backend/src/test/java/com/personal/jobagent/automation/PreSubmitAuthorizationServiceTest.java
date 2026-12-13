@@ -196,6 +196,173 @@ class PreSubmitAuthorizationServiceTest {
         assertThat(localDenied).contains("allow-local-test-hosts=false");
     }
 
+    // ── Work eligibility and sponsorship at the fence (shared reader, real stored shapes) ─────
+
+    private static final String SEEDED_REQUIRES_SPONSORSHIP =
+            "{\"right_to_work_uk\": false, \"visa_status\": \"requires_sponsorship\"}";
+
+    /** Runs the fence for a Greenhouse submit plan and the given eligibility, preference set and authorization mode. */
+    private static PreSubmitAuthorizationService.AuthorizationOutcome fenceFor(
+            String workEligibilityJson, com.personal.jobagent.preferences.PreferenceSetRecord prefsRecord,
+            String authorizationMode, AutomationPlanRepository plans) throws Exception {
+        return fenceFor(workEligibilityJson, prefsRecord, authorizationMode, plans, false);
+    }
+
+    /** As above; {@code acknowledged} = the application carries the candidate's unverified-sponsorship acknowledgement. */
+    private static PreSubmitAuthorizationService.AuthorizationOutcome fenceFor(
+            String workEligibilityJson, com.personal.jobagent.preferences.PreferenceSetRecord prefsRecord,
+            String authorizationMode, AutomationPlanRepository plans, boolean acknowledged) throws Exception {
+        return fenceFor(workEligibilityJson, prefsRecord, authorizationMode, plans, acknowledged, "READY");
+    }
+
+    /** As above; {@code setupStatus} = the candidate's CURRENT profiles.setup_status (null = no row). */
+    private static PreSubmitAuthorizationService.AuthorizationOutcome fenceFor(
+            String workEligibilityJson, com.personal.jobagent.preferences.PreferenceSetRecord prefsRecord,
+            String authorizationMode, AutomationPlanRepository plans, boolean acknowledged, String setupStatus)
+            throws Exception {
+        UUID planId = UUID.randomUUID();
+        UUID profileId = prefsRecord != null ? prefsRecord.profileId() : PROFILE;
+        UUID appId = UUID.randomUUID();
+        UUID jobId = UUID.randomUUID();
+        JdbcTemplate db = mock(JdbcTemplate.class);
+        when(plans.hasPreSubmitAttemptCheckpoint(planId)).thenReturn(false);
+        String url = "https://boards.greenhouse.io/acme/jobs/1";
+        Map<String, Object> plan = new java.util.HashMap<>(Map.of(
+                "planType", "GREENHOUSE",
+                "correlation", Map.of("applicationId", appId.toString(), "jobId", jobId.toString()),
+                "steps", List.of(Map.of("id", "real-submit-click", "type", "REAL_SUBMIT_CLICK"))));
+        if (authorizationMode != null) plan.put("authorizationMode", authorizationMode);
+        stubLockedContext(db, planId, profileId, appId, jobId, url, "RUNNING", true,
+                "READY_TO_APPLY", "ASSISTED", new ObjectMapper().writeValueAsString(plan), url, null, workEligibilityJson);
+        when(db.queryForList(org.mockito.ArgumentMatchers.contains("from profiles"), org.mockito.ArgumentMatchers.eq(profileId)))
+                .thenReturn(List.of(Map.of("work_eligibility", workEligibilityJson)));
+        when(db.queryForObject(org.mockito.ArgumentMatchers.contains("application_events"),
+                org.mockito.ArgumentMatchers.eq(Boolean.class), org.mockito.ArgumentMatchers.eq(appId),
+                org.mockito.ArgumentMatchers.eq(com.personal.jobagent.application.ApplicationPipelineService.SPONSORSHIP_ACK_EVENT)))
+                .thenReturn(acknowledged);
+        when(db.queryForList(org.mockito.ArgumentMatchers.contains("setup_status"),
+                org.mockito.ArgumentMatchers.eq(String.class), org.mockito.ArgumentMatchers.eq(profileId)))
+                .thenReturn(setupStatus == null ? List.of() : List.of(setupStatus));
+
+        PreferenceSetRepository prefs = mock(PreferenceSetRepository.class);
+        when(prefs.findActiveByProfileId(profileId)).thenReturn(Optional.ofNullable(prefsRecord));
+        // Readiness is the step after eligibility: reaching it means eligibility let the request through.
+        ApplyReadinessService readiness = mock(ApplyReadinessService.class);
+        when(readiness.evaluate(any(), any())).thenThrow(new ApplyReadinessService.ReadinessUnavailableException("reached readiness"));
+
+        return new PreSubmitAuthorizationServiceTest().serviceWithMocks(db, plans, readiness,
+                mock(ApplyDocumentSelector.class), mock(ExecutionPackageService.class),
+                prefs, mock(ApplicationDecisionService.class), new MaintenanceModeService(false), false)
+                .authorizeAndFence(planId, 99, "RUNNING", Map.of("phase", "PRE_SUBMIT_ATTEMPTING"), null);
+    }
+
+    private static final UUID PROFILE = UUID.randomUUID();
+
+    private static com.personal.jobagent.preferences.PreferenceSetRecord showAll() {
+        return new com.personal.jobagent.preferences.PreferenceSetRecord(UUID.randomUUID(), PROFILE,
+                List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(), List.of(),
+                null, "SHOW_ALL", List.of(), List.of(), "ASSISTED", Map.of(), Map.of(), true);
+    }
+
+    @Test
+    void aCandidateApprovedSubmissionCannotBypassTheProfilesSponsorshipNeed() throws Exception {
+        AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+        var out = fenceFor(SEEDED_REQUIRES_SPONSORSHIP, showAll(), null, plans);
+        assertThat(out.authorized()).isFalse();
+        assertThat(out.code()).isEqualTo("ELIGIBILITY_CONSTRAINT_FAILED");
+        assertThat(out.error()).contains("require visa sponsorship").contains("unverified");
+        verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+    }
+
+    @Test
+    void theProfilesSponsorshipNeedIsEnforcedEvenWithNoPreferenceSet() throws Exception {
+        AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+        var out = fenceFor("{\"visaStatus\":\"REQUIRES_SPONSORSHIP\"}", null, null, plans);
+        assertThat(out.code()).isEqualTo("ELIGIBILITY_CONSTRAINT_FAILED");
+        verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+    }
+
+    @Test
+    void invalidOrContradictoryEligibilityIsRefusedOnEveryFlow() throws Exception {
+        for (String json : List.of("{\"eligible\":false}", "{\"visaStatus\":\"NONE\"}",
+                "{\"visaStatus\":\"SETTLED_OR_CITIZEN\",\"right_to_work_uk\":false}")) {
+            AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+            var out = fenceFor(json, showAll(), null, plans);
+            assertThat(out.code()).as(json).isEqualTo("ELIGIBILITY_CONSTRAINT_FAILED");
+            assertThat(out.error()).as(json).contains("invalid or contradictory");
+            verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void unknownEligibilityNeverPermitsStandingAutomaticSubmission() throws Exception {
+        for (String json : List.of("{}", "{\"visaStatus\":\"VISA_HELD\"}")) {
+            AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+            var out = fenceFor(json, showAll(), "STANDING_AUTO_SUBMIT", plans);
+            assertThat(out.code()).as(json).isEqualTo("ELIGIBILITY_CONSTRAINT_FAILED");
+            assertThat(out.error()).as(json).contains("autonomous submission requires a confirmed status");
+            verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void missingOrUnrestrictedEligibilityStillReachesReadinessOnACandidateApprovedSubmission() throws Exception {
+        for (String json : List.of("{}", "{\"visaStatus\":\"SETTLED_OR_CITIZEN\",\"rightToWork\":true}")) {
+            var out = fenceFor(json, showAll(), null, mock(AutomationPlanRepository.class));
+            assertThat(out.code()).as(json).isEqualTo("READINESS_UNAVAILABLE");
+        }
+    }
+
+    @Test
+    void anAcknowledgedManualApplicationPassesTheUnverifiedSponsorshipCheckOnly() throws Exception {
+        AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+        var out = fenceFor(SEEDED_REQUIRES_SPONSORSHIP, showAll(), null, plans, true);
+        // Eligibility let it through to the next step; nothing else about the fence was waived.
+        assertThat(out.code()).isEqualTo("READINESS_UNAVAILABLE");
+    }
+
+    @Test
+    void anAcknowledgementNeverAuthorizesStandingAutomaticSubmission() throws Exception {
+        AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+        var out = fenceFor(SEEDED_REQUIRES_SPONSORSHIP, showAll(), "STANDING_AUTO_SUBMIT", plans, true);
+        assertThat(out.authorized()).isFalse();
+        assertThat(out.code()).isNotEqualTo("READINESS_UNAVAILABLE");
+        verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+    }
+
+    @Test
+    void anAcknowledgementNeverOverridesInvalidOrContradictoryCandidateEligibility() throws Exception {
+        for (String json : List.of("{\"visaStatus\":\"NONE\"}",
+                "{\"visaStatus\":\"REQUIRES_SPONSORSHIP\",\"rightToWork\":true}")) {
+            AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+            var out = fenceFor(json, showAll(), null, plans, true);
+            assertThat(out.code()).as(json).isEqualTo("ELIGIBILITY_CONSTRAINT_FAILED");
+            verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+        }
+    }
+
+    @Test
+    void anAutomaticSubmissionIsRefusedAtTheFenceWhenTheProfileIsNotReadyNow() throws Exception {
+        String unrestricted = "{\"visaStatus\":\"SETTLED_OR_CITIZEN\",\"rightToWork\":true}";
+        for (String setup : new String[]{"INCOMPLETE", null}) {
+            AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+            var out = fenceFor(unrestricted, showAll(), "STANDING_AUTO_SUBMIT", plans, false, setup);
+            assertThat(out.authorized()).as("setup %s", setup).isFalse();
+            assertThat(out.code()).as("setup %s", setup).isEqualTo(PreSubmitAuthorizationService.PROFILE_INCOMPLETE);
+            verify(plans, never()).recordPreSubmitAttemptIfAbsent(any(), anyInt(), any(), any(), any());
+        }
+        // A READY profile is not stopped by this check: it continues to the existing standing checks.
+        var ready = fenceFor(unrestricted, showAll(), "STANDING_AUTO_SUBMIT", mock(AutomationPlanRepository.class), false, "READY");
+        assertThat(ready.code()).isNotEqualTo(PreSubmitAuthorizationService.PROFILE_INCOMPLETE);
+    }
+
+    @Test
+    void aCandidateApprovedSubmissionIsNotGatedByReadinessAtTheFence() throws Exception {
+        String unrestricted = "{\"visaStatus\":\"SETTLED_OR_CITIZEN\",\"rightToWork\":true}";
+        var out = fenceFor(unrestricted, showAll(), null, mock(AutomationPlanRepository.class), false, "INCOMPLETE");
+        assertThat(out.code()).isEqualTo("READINESS_UNAVAILABLE"); // reached the next step, not refused for setup
+    }
+
     @SuppressWarnings("unchecked")
     private static void stubLockedContext(
             JdbcTemplate db, UUID planId, UUID profileId, UUID appId, UUID jobId,

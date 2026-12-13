@@ -48,13 +48,13 @@ class MultiStageRerankerTest {
         PreferenceSetRecord prefs = new PreferenceSetRecord(
                 UUID.randomUUID(), profileId, List.of("Software Engineer"), List.of(), List.of(),
                 List.of(), List.of(), List.of("HYBRID"), List.of(), List.of("MID"),
-                50000L, "REQUIRED", List.of(), List.of(), "MANUAL",
+                50000L, "SPONSORSHIP_REQUIRED", List.of(), List.of(), "MANUAL",
                 Map.of("skill", 35, "experience", 20, "visa", 10, "location", 10, "salary", 15, "career", 5, "difficulty", 5),
                 Map.of(), true
         );
 
         when(jdbcTemplate.queryForList(anyString(), eq(companyId)))
-                .thenReturn(List.of(Map.of("licence_indicator", "NO_LICENCE", "confidence", 1.0)));
+                .thenReturn(List.of(registerRow("NO_LICENCE")));
 
         RerankResult result = reranker.rerank(job, profileId, prefs);
 
@@ -102,7 +102,7 @@ class MultiStageRerankerTest {
         assertThat(result.eligible()).isFalse();
         assertThat(result.overallScore()).isEqualTo(0);
         assertThat(result.recommendation()).isEqualTo("SKIP");
-        assertThat(result.concerns()).anyMatch(c -> c.contains("minimum threshold"));
+        assertThat(result.concerns()).anyMatch(c -> c.contains("below your minimum"));
     }
 
     @Test
@@ -193,8 +193,8 @@ class MultiStageRerankerTest {
         when(profileRepo.findConfirmedSkills(profileId)).thenReturn(List.of());
         RerankResult keywordsOnly = reranker.rerank(job, profileId, planKeywords(List.of("Java", "Kafka")));
 
-        // Title fit 1.0 (weight 25) and skill 0.0 (weight 35): 25/60 -> 42. The keywords used to make it 100.
-        assertThat(keywordsOnly.overallScore()).isEqualTo(42);
+        // Title fit 1.0 (weight 25) and skill 0.0 (default weight 30): 25/55 -> 45. The keywords used to make it 100.
+        assertThat(keywordsOnly.overallScore()).isEqualTo(45);
         assertThat(keywordsOnly.recommendation()).isEqualTo("SKIP");
         assertThat(keywordsOnly.overallScore()).isLessThan(MultiStageReranker.APPLY_THRESHOLD);
 
@@ -237,7 +237,7 @@ class MultiStageRerankerTest {
         assertThat(result.overallScore()).isGreaterThanOrEqualTo(70);
         assertThat(result.recommendation()).isEqualTo("APPLY");
         assertThat(result.stageScores()).containsKeys("hard_eligibility", "skills_overlap", "seniority_alignment", "title_fit", "salary_fit");
-        assertThat(result.narrativeWhy()).contains("Multi-stage reranking scored");
+        assertThat(result.narrativeWhy()).startsWith("Scored " + result.overallScore() + "/100");
         assertThat(result.decisionSummary()).contains("APPLY");
     }
 
@@ -252,19 +252,98 @@ class MultiStageRerankerTest {
         PreferenceSetRecord prefs = new PreferenceSetRecord(
                 UUID.randomUUID(), profileId, List.of("Software Engineer"), List.of(), List.of(),
                 List.of(), List.of(), List.of("HYBRID"), List.of(), List.of("MID"),
-                50000L, "REQUIRED", List.of(), List.of(), "MANUAL",
+                50000L, "SPONSORSHIP_REQUIRED", List.of(), List.of(), "MANUAL",
                 Map.of("skill", 35, "experience", 20, "visa", 10, "location", 10, "salary", 15),
                 Map.of(), true
         );
 
         when(jdbcTemplate.queryForList(anyString(), eq(companyId)))
-                .thenReturn(List.of(Map.of("licence_indicator", "CONFIRMED", "confidence", 1.0)));
+                .thenReturn(List.of(registerRow("CONFIRMED")));
 
         RerankResult result = reranker.rerank(job, profileId, prefs);
 
         assertThat(result.eligible()).isTrue();
         assertThat(result.stageScores()).containsEntry("visa_fit", 1.0);
-        assertThat(result.highlights()).anyMatch(h -> h.contains("confirmed visa sponsorship"));
+        assertThat(result.highlights()).anyMatch(h -> h.contains("Employer holds a sponsor licence"));
+    }
+
+    private void profileEligibility(String json) {
+        when(jdbcTemplate.queryForList(contains("from profiles"), eq(String.class), eq(profileId)))
+                .thenReturn(List.of(json));
+    }
+
+    private PreferenceSetRecord showAll() {
+        return new PreferenceSetRecord(
+                UUID.randomUUID(), profileId, List.of("Software Engineer"), List.of(), List.of(),
+                List.of(), List.of(), List.of(), List.of(), List.of(),
+                null, "SHOW_ALL", List.of(), List.of(), "MANUAL",
+                Map.of("skill", 30, "visa", 20), Map.of(), true);
+    }
+
+    @Test
+    @DisplayName("Stage 1: a profile that requires sponsorship under SHOW_ALL is refused on unknown sponsorship")
+    void stage1_profileRequirementUnderShowAllRefusesUnknownSponsorship() {
+        profileEligibility("{\"right_to_work_uk\":false,\"visa_status\":\"requires_sponsorship\"}");
+
+        RerankResult result = reranker.rerank(job("Software Engineer", "MID", 60000, List.of("Java")), profileId, showAll());
+
+        assertThat(result.eligible()).isFalse();
+        assertThat(result.concerns()).anyMatch(c -> c.contains("unverified"));
+    }
+
+    @Test
+    @DisplayName("Weighting: a profile requirement under SHOW_ALL weighs the visa category with the employer evidence")
+    void profileRequirementUnderShowAllWeighsVisaFit() {
+        profileEligibility("{\"rightToWork\":false,\"visaStatus\":\"REQUIRES_SPONSORSHIP\"}");
+        UUID companyId = UUID.randomUUID();
+        when(jdbcTemplate.queryForList(contains("sponsor_records"), eq(companyId)))
+                .thenReturn(List.of(registerRow("CONFIRMED")));
+
+        RerankResult result = reranker.rerank(
+                jobWithCompany(companyId, "Software Engineer", "MID", 60000, List.of("Java")), profileId, showAll());
+
+        assertThat(result.eligible()).isTrue();
+        assertThat(result.highlights()).anyMatch(h -> h.contains("Employer holds a sponsor licence"));
+    }
+
+    @Test
+    @DisplayName("Weighting: an unrestricted profile under SHOW_ALL never weighs or mentions sponsorship")
+    void unrestrictedProfileUnderShowAllIgnoresSponsorship() {
+        profileEligibility("{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}");
+
+        RerankResult result = reranker.rerank(job("Software Engineer", "MID", 60000, List.of("Java")), profileId, showAll());
+
+        assertThat(result.eligible()).isTrue();
+        assertThat(result.highlights()).noneMatch(h -> h.contains("sponsorship"));
+        assertThat(result.concerns()).noneMatch(c -> c.contains("sponsor"));
+        verify(jdbcTemplate, never()).queryForList(contains("sponsor_records"), any(UUID.class));
+    }
+
+    /** A sponsor_records row as the register would store it: trusted source, high confidence, current. */
+    private static Map<String, Object> registerRow(String indicator) {
+        Map<String, Object> row = new java.util.HashMap<>();
+        row.put("source", "HOME_OFFICE_REGISTER");
+        row.put("licence_indicator", indicator);
+        row.put("confidence", BigDecimal.valueOf(0.99));
+        row.put("valid_as_of", null);
+        row.put("fetched_at", java.sql.Timestamp.from(Instant.now()));
+        return row;
+    }
+
+    @Test
+    @DisplayName("Stage 1: the real SPONSORSHIP_REQUIRED value reaches the reranker; unknown sponsorship is never eligible")
+    void stage1_realSponsorshipRequiredValueRefusesUnknownSponsorship() {
+        JobRecord unlinked = job("Software Engineer", "MID", 60000, List.of("Java"));
+        PreferenceSetRecord prefs = new PreferenceSetRecord(
+                UUID.randomUUID(), profileId, List.of("Software Engineer"), List.of(), List.of(),
+                List.of(), List.of(), List.of(), List.of(), List.of(),
+                null, "SPONSORSHIP_REQUIRED", List.of(), List.of(), "MANUAL", Map.of(), Map.of(), true);
+
+        RerankResult result = reranker.rerank(unlinked, profileId, prefs);
+
+        assertThat(result.eligible()).isFalse();
+        assertThat(result.recommendation()).isEqualTo("SKIP");
+        assertThat(result.concerns()).anyMatch(c -> c.contains("unverified"));
     }
 
     private JobRecord job(String title, String level, int salaryMax, List<String> skills) {
@@ -278,7 +357,7 @@ class MultiStageRerankerTest {
                 BigDecimal.valueOf(salaryMax - 5000), BigDecimal.valueOf(salaryMax),
                 "GBP", "Description", skills, "https://example.com/apply", "https://example.com/job",
                 Instant.now(), "DISCOVERED"
-        );
+        ).withSalaryPeriod("YEAR"); // fixtures state annual GBP pay
     }
 
     private PreferenceSetRecord prefs(List<String> titles, List<String> levels, Long salaryMin) {

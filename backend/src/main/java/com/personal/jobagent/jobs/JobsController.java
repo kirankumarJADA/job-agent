@@ -1,5 +1,7 @@
 package com.personal.jobagent.jobs;
 
+import com.personal.jobagent.application.ApplicationPipelineService;
+
 import com.personal.jobagent.common.ApiError;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
@@ -64,14 +66,27 @@ public class JobsController {
      * flow uses (pre-check + partial unique index), so double clicks and
      * replays cannot create a second application.
      */
+    /** Optional body of POST /jobs/{id}/apply: the candidate's explicit acknowledgement of unverified sponsorship. */
+    public record ApplyRequest(Boolean acknowledgeUnverifiedSponsorship) {}
+
     @PostMapping("/{id}/apply")
-    public ResponseEntity<?> applyToJob(@PathVariable UUID id) {
+    public ResponseEntity<?> applyToJob(@PathVariable UUID id,
+                                        @org.springframework.web.bind.annotation.RequestBody(required = false) ApplyRequest body) {
         UUID profileId = ownerContext.profileIdOrNull();
         if (profileId == null) {
             return ResponseEntity.badRequest().body(Map.of("error", "a profile is required to apply"));
         }
         try {
-            var created = pipeline.createApplicationFromMatch(profileId, id);
+            var acknowledgement = body != null && Boolean.TRUE.equals(body.acknowledgeUnverifiedSponsorship())
+                    ? new ApplicationPipelineService.SponsorshipAcknowledgement("JOB_APPLY", ownerContext.actorOr("candidate"))
+                    : null;
+            var created = pipeline.createApplicationFromMatch(profileId, id, acknowledgement);
+            if (created != null && ApplicationPipelineService.SPONSORSHIP_ACK_REQUIRED.equals(created.status())) {
+                return ResponseEntity.status(409).body(sponsorshipAcknowledgementRequired());
+            }
+            if (created != null && "EXCLUDED".equals(created.status())) {
+                return ResponseEntity.status(409).body(excluded(created.reasons()));
+            }
             if (created == null || created.applicationId() == null) {
                 return ResponseEntity.status(409).body(Map.of("error", "application could not be created"));
             }
@@ -90,6 +105,26 @@ public class JobsController {
         } catch (IllegalArgumentException e) {
             return ResponseEntity.notFound().build();
         }
+    }
+
+    /** The 409 body for a job the application gate refuses, with the actual reasons. */
+    public static Map<String, Object> excluded(List<String> reasons) {
+        List<String> shown = reasons == null ? List.of() : reasons;
+        return Map.of(
+                "code", "EXCLUDED",
+                "error", shown.isEmpty() ? "This job does not meet your requirements."
+                        : "This job does not meet your requirements: " + String.join(" ", shown),
+                "reasons", shown);
+    }
+
+    /** The 409 body asking the candidate to acknowledge unverified employer sponsorship before continuing. */
+    public static Map<String, Object> sponsorshipAcknowledgementRequired() {
+        return Map.of(
+                "code", ApplicationPipelineService.SPONSORSHIP_ACK_REQUIRED,
+                "error", "Employer sponsorship has not been verified for this job. You can still continue, but only "
+                        + "after confirming that you understand this.",
+                "acknowledgement", ApplicationPipelineService.SPONSORSHIP_ACK_TEXT,
+                "policyVersion", ApplicationPipelineService.SPONSORSHIP_ACK_POLICY_VERSION);
     }
 
     /**

@@ -60,6 +60,14 @@ public class ProfileController {
     @PostMapping("/setup")
     public ResponseEntity<?> setup(@RequestBody SetupRequest request, HttpServletRequest httpRequest) {
         UUID userId = currentUserId();
+        // Validated whenever it is new or changed; a value already stored and sent back unchanged is left alone.
+        Map<String, Object> storedEligibility = profileRepository.findByUserId(userId)
+                .map(ProfileRecord::workEligibility).orElse(null);
+        String eligibilityError = workEligibilityChangeError(storedEligibility, request.workEligibility());
+        if (eligibilityError != null) {
+            return ResponseEntity.badRequest().body(ApiError.of(400, "Invalid work eligibility", eligibilityError,
+                    httpRequest.getRequestURI(), correlationId()));
+        }
         UUID profileId = profileRepository.findByUserId(userId)
                 .map(ProfileRecord::id)
                 .orElseGet(() -> profileRepository.createProfile(userId, request.headline(), request.phone(), request.location(),
@@ -112,21 +120,29 @@ public class ProfileController {
                 "evidence", profileRepository.findEvidence(profileId)));
     }
 
+    /** Validation error for a new or changed work-eligibility value; {@code null} when unchanged or valid. */
+    static String workEligibilityChangeError(Map<String, Object> stored, Map<String, Object> requested) {
+        if (stored != null && java.util.Objects.equals(stored, requested)) {
+            return null;
+        }
+        return WorkEligibility.validationError(requested);
+    }
+
     @PutMapping
     public ResponseEntity<?> updateProfile(@RequestBody ProfileUpdateRequest request, HttpServletRequest httpRequest) {
         var existing = profileRepository.findByUserId(currentUserId());
         if (existing.isEmpty()) {
             return notFound(httpRequest, "No profile exists yet for this account.");
         }
-        if (request.workEligibility() != null && request.workEligibility().get("visaStatus") != null) {
-            try {
-                VisaStatus.valueOf(String.valueOf(request.workEligibility().get("visaStatus")));
-            } catch (IllegalArgumentException e) {
-                ApiError error = ApiError.of(400, "Invalid visaStatus",
-                        "visaStatus must be one of " + List.of(VisaStatus.values()),
-                        httpRequest.getRequestURI(), correlationId());
-                return ResponseEntity.badRequest().body(error);
-            }
+        // Both key styles, the real VisaStatus names (or the seed's legacy spelling), boolean right-to-work
+        // values, and no contradictions: the same shared reader MATCH and the submission gates use. Only a new or
+        // changed value is validated, so an unrelated edit never fails on a legacy value stored before validation
+        // existed (that value is kept exactly as stored, and the gates still read it as UNKNOWN).
+        String eligibilityError = workEligibilityChangeError(existing.get().workEligibility(), request.workEligibility());
+        if (eligibilityError != null) {
+            ApiError error = ApiError.of(400, "Invalid visaStatus", eligibilityError,
+                    httpRequest.getRequestURI(), correlationId());
+            return ResponseEntity.badRequest().body(error);
         }
 
         ProfileRecord before = existing.get();

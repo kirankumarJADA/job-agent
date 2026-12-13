@@ -225,7 +225,7 @@ public class DiscoveryIntelligenceBenchmarkSuiteTest {
                         "https://example.com/jobs/" + jobId,
                         Instant.now(),
                         "DISCOVERED"
-                );
+                ).withSalaryPeriod("YEAR"); // the dataset's salaries are annual GBP
 
                 RerankResult rerankResult = reranker.rerank(jobRecord, profileId, prefs);
                 multiStageRanked.add(new ScoredEvaluation(jobId, title, rerankResult.overallScore(), groundTruth, rerankResult.eligible()));

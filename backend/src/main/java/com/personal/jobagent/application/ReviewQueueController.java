@@ -57,9 +57,13 @@ public class ReviewQueueController {
         return detail == null ? ResponseEntity.notFound().build() : ResponseEntity.ok(detail);
     }
 
+    /** Optional body of POST /review-queue/{id}/approve: the candidate's acknowledgement of unverified sponsorship. */
+    public record ApproveRequest(Boolean acknowledgeUnverifiedSponsorship) {}
+
     @PostMapping("/{id}/approve")
     @Transactional
-    public ResponseEntity<?> approve(@PathVariable UUID id, HttpServletRequest request) {
+    public ResponseEntity<?> approve(@PathVariable UUID id, @RequestBody(required = false) ApproveRequest body,
+                                     HttpServletRequest request) {
         UUID profileId = ownerContext.profileIdOrNull();
         if (profileId == null) return ResponseEntity.badRequest().body(Map.of("error", "a profile is required"));
         var item = decisions.loadOwned(profileId, id);
@@ -89,7 +93,10 @@ public class ReviewQueueController {
         }
         ApplicationPipelineService.CreatedApplication created;
         try {
-            created = pipeline.createApplicationFromMatch(profileId, (UUID) item.get("jobId"));
+            var acknowledgement = body != null && Boolean.TRUE.equals(body.acknowledgeUnverifiedSponsorship())
+                    ? new ApplicationPipelineService.SponsorshipAcknowledgement("REVIEW_APPROVE", actor)
+                    : null;
+            created = pipeline.createApplicationFromMatch(profileId, (UUID) item.get("jobId"), acknowledgement);
         } catch (com.personal.jobagent.apply.DuplicateApplicationException duplicate) {
             // Cross-source duplicate protection: the candidate already has an
             // application for this role. The approval is rolled back and the
@@ -104,6 +111,14 @@ public class ReviewQueueController {
                     "error", "you already have an application for this role: " + duplicate.matchReason(),
                     "code", "DUPLICATE_APPLICATION",
                     "duplicateApplicationId", duplicate.existingApplicationId().toString()));
+        }
+        if (created != null && ApplicationPipelineService.SPONSORSHIP_ACK_REQUIRED.equals(created.status())) {
+            decisions.transition(profileId, id, "APPROVED", current, null, null);
+            return ResponseEntity.status(409).body(com.personal.jobagent.jobs.JobsController.sponsorshipAcknowledgementRequired());
+        }
+        if (created != null && "EXCLUDED".equals(created.status())) {
+            decisions.transition(profileId, id, "APPROVED", current, null, null);
+            return ResponseEntity.status(409).body(com.personal.jobagent.jobs.JobsController.excluded(created.reasons()));
         }
         if (created == null || created.applicationId() == null) {
             decisions.transition(profileId, id, "APPROVED", current, null, null);
