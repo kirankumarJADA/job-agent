@@ -56,9 +56,28 @@ public class PreferenceSetRepository {
 
     public Optional<PreferenceSetRecord> findActiveByProfileId(UUID profileId) {
         List<PreferenceSetRecord> results = jdbcTemplate.query(
-                "select * from preference_sets where profile_id = ? and is_active = true limit 1",
+                // Deterministic even if a legacy race ever left two active rows: the most recently saved wins.
+                "select * from preference_sets where profile_id = ? and is_active = true "
+                        + "order by updated_at desc nulls last, id desc limit 1",
                 rowMapper(), profileId);
         return results.stream().findFirst();
+    }
+
+    /**
+     * Creates the active preference set for a profile that has none, from an already-validated record (the
+     * same fields {@link #update} writes). Returns the id written. If another request created the active set
+     * first, that set is updated instead, so a profile never ends up with two active sets.
+     */
+    public UUID create(UUID profileId, PreferenceSetRecord values) {
+        UUID id = UuidV7.generate();
+        int inserted = jdbcTemplate.update("""
+                insert into preference_sets (id, profile_id, scoring_weights, is_active)
+                select ?, ?, ?::jsonb, true
+                where not exists (select 1 from preference_sets where profile_id = ? and is_active = true)
+                """, id, profileId, JdbcConversions.toJson(values.scoringWeights(), objectMapper), profileId);
+        UUID target = inserted == 1 ? id : findActiveByProfileId(profileId).map(PreferenceSetRecord::id).orElseThrow();
+        update(target, values);
+        return target;
     }
 
     /**

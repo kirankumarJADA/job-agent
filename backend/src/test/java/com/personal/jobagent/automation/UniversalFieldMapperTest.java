@@ -118,4 +118,37 @@ class UniversalFieldMapperTest {
                 snapshot);
         assertThat(optionalUnknown.classification()).isEqualTo(UniversalFieldMapper.OPTIONAL_SKIP);
     }
+
+    @Test
+    void legalQuestionsReuseOnlyAnIdenticallyWordedConfirmedAnswerAndOtherwisePauseOrStayBlank() {
+        String sponsor = "Will you now or in the future require visa sponsorship?";
+        var confirmed = new VerifiedAnswer(UUID.randomUUID(), null, sponsor, "STRUCTURED_FIELD",
+                "No", "ANSWERED", true, "CANDIDATE_CONFIRMED", true);
+        var snapshot = sampleSnapshot(List.of(), List.of(confirmed));
+
+        MappedControl reused = UniversalFieldMapper.classifyControl(
+                new DiscoveredControl("q-sp", "input", "text", null, sponsor, "sp", "sp", "", "", true, List.of()), snapshot);
+        assertThat(reused.classification()).isEqualTo(UniversalFieldMapper.AUTO);
+        assertThat(reused.value()).isEqualTo("No");
+
+        // A materially different required legal question pauses for the candidate; an optional one stays blank.
+        MappedControl requiredOther = UniversalFieldMapper.classifyControl(
+                new DiscoveredControl("q-rtw", "input", "text", null, "Do you have the right to work in Canada?",
+                        "rtw", "rtw", "", "", true, List.of()), snapshot);
+        assertThat(requiredOther.classification()).isEqualTo(UniversalFieldMapper.HUMAN);
+        assertThat(requiredOther.value()).isNull();
+        MappedControl optionalOther = UniversalFieldMapper.classifyControl(
+                new DiscoveredControl("q-visa", "input", "text", null, "Which visa do you currently hold?",
+                        "visa", "visa", "", "", false, List.of()), snapshot);
+        assertThat(optionalOther.classification()).isEqualTo(UniversalFieldMapper.OPTIONAL_SKIP);
+        assertThat(optionalOther.value()).isNull();
+
+        // An identical question with a candidate-EDITED answer is reusable; a MODEL_DRAFT one is not.
+        var draft = new VerifiedAnswer(UUID.randomUUID(), null, sponsor, "STRUCTURED_FIELD",
+                "No", "ANSWERED", true, "MODEL_DRAFT", true);
+        MappedControl fromDraft = UniversalFieldMapper.classifyControl(
+                new DiscoveredControl("q-sp", "input", "text", null, sponsor, "sp", "sp", "", "", true, List.of()),
+                sampleSnapshot(List.of(), List.of(draft)));
+        assertThat(fromDraft.classification()).isEqualTo(UniversalFieldMapper.HUMAN);
+    }
 }

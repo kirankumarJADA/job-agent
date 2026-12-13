@@ -3,6 +3,11 @@ import { Link } from 'react-router-dom';
 
 import { apiFetch } from '../api/client';
 import {
+  SponsorshipAckPrompt,
+  SponsorshipAcknowledgementPanel,
+  sponsorshipAckPrompt,
+} from '../components/SponsorshipAcknowledgement';
+import {
   Alert,
   EmptyState,
   Loading,
@@ -28,6 +33,8 @@ export const ReviewQueuePage: React.FC = () => {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [detail, setDetail] = useState<ReviewDetail | null>(null);
   const [rejectReasons, setRejectReasons] = useState<Record<string, string>>({});
+  // The review item whose approval is waiting on the candidate's unverified-sponsorship acknowledgement.
+  const [ackFor, setAckFor] = useState<{ id: string; prompt: SponsorshipAckPrompt } | null>(null);
 
   const load = useCallback(async () => {
     setError(null);
@@ -54,19 +61,25 @@ export const ReviewQueuePage: React.FC = () => {
     }
   }, [expandedId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const act = async (id: string, action: 'approve' | 'reject' | 'pause' | 'resume') => {
+  const act = async (id: string, action: 'approve' | 'reject' | 'pause' | 'resume', acknowledged = false) => {
     setBusyId(id + action);
     setError(null);
     try {
       await apiFetch(`/review-queue/${id}/${action}`, {
         method: 'POST',
         ...(action === 'reject' ? { body: JSON.stringify({ reason: rejectReasons[id] || '' }) } : {}),
+        ...(action === 'approve' && acknowledged
+          ? { body: JSON.stringify({ acknowledgeUnverifiedSponsorship: true }) }
+          : {}),
       });
+      if (action === 'approve') setAckFor(null);
       if (action === 'approve') setExpandedId(null);
       await load();
       if (expandedId === id && action !== 'pause' && action !== 'resume') setExpandedId(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : `${action} failed`);
+      const prompt = action === 'approve' ? sponsorshipAckPrompt(err) : null;
+      if (prompt) setAckFor({ id, prompt });
+      else setError(err instanceof Error ? err.message : `${action} failed`);
     } finally {
       setBusyId(null);
     }
@@ -167,7 +180,7 @@ export const ReviewQueuePage: React.FC = () => {
                             <>
                               <button
                                 type="button"
-                                disabled={busyId === item.decisionId + 'approve'}
+                                disabled={busyId === item.decisionId + 'approve' || ackFor?.id === item.decisionId}
                                 onClick={() => act(item.decisionId, 'approve')}
                                 className="rounded-md bg-forest-900 px-3 py-1.5 text-xs font-semibold text-cream-50 hover:bg-forest-800 disabled:opacity-50"
                               >
@@ -213,6 +226,14 @@ export const ReviewQueuePage: React.FC = () => {
                             </button>
                           )}
                         </div>
+                        {ackFor?.id === item.decisionId && (
+                          <SponsorshipAcknowledgementPanel
+                            prompt={ackFor.prompt}
+                            busy={busyId === item.decisionId + 'approve'}
+                            onConfirm={() => act(item.decisionId, 'approve', true)}
+                            onCancel={() => setAckFor(null)}
+                          />
+                        )}
                         <p className="text-[11px] text-ink-faint">
                           Approving creates the application and starts preparation. Actual submission to the employer
                           remains disabled and always requires explicit approval at the later gate.

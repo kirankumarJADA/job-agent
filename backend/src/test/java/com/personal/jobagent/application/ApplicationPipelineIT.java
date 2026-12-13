@@ -142,6 +142,9 @@ class ApplicationPipelineIT {
                     values (?, ?, ?, 'Test', 4) on conflict (profile_id, name) do nothing
                     """, UUID.randomUUID(), profileId, skill);
         }
+        // A complete (READY) Master Profile: the precondition for automatic decisions and standing submission.
+        // Evidence edits reset it (V013 trigger), so it is set after the skills.
+        jdbc.update("update profiles set setup_status = 'READY' where id = ?", profileId);
     }
 
     private void seedPreference(UUID profileId, String mode) {
@@ -318,14 +321,10 @@ class ApplicationPipelineIT {
                 .andExpect(jsonPath("$.items[0].jobTitle").value("Java Platform Engineer"))
                 .andExpect(jsonPath("$.items[0].company").value("Pipeline Corp"))
                 .andExpect(jsonPath("$.items[0].status").value("READY_TO_APPLY"))
-                // Robin x Tsenta continuation: the scorer now honours the full
-                // seven-category scoringWeights contract instead of a fixed
-                // 60/20/20 formula (see JobMatchService#evaluateMatch) — 97
-                // is this fixture's real, deterministic output under that
-                // formula (skill+salary dominate; this profile has no
-                // experience/visa/location preference set, so those
-                // categories are excluded rather than neutrally scored).
-                .andExpect(jsonPath("$.items[0].matchScore").value(97))
+                // The posting states no salary, so salary is left out of the score (it is no longer scored a
+                // neutral 50%), and no title, experience or sponsorship preference applies: the score is the
+                // skill factor alone, a full Java+Spring match = 100.
+                .andExpect(jsonPath("$.items[0].matchScore").value(100))
                 .andExpect(jsonPath("$.items[0].matchRecommendation").value("APPLY"))
                 .andExpect(jsonPath("$.items[0].mode").value("CONTROLLED_AUTO"));
 

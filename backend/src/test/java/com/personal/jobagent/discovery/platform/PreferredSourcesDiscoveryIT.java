@@ -88,16 +88,15 @@ class PreferredSourcesDiscoveryIT {
         jdbc.update("insert into users (id, email, password_hash, display_name, auth_provider) values (?, ?, null, 'Test Candidate', 'FIREBASE')",
                 userId, "preferred-discovery-" + userId + "@test.local");
         UUID profileId = profiles.createProfile(userId, null, null, null, null, null, null, null);
-        // profiles carry no default preference_sets row (only the dev seed
-        // account gets one, via V002) — this test inserts its own active row,
-        // exactly as PreferencesController's own PUT would on first save.
+        // createProfile gives every new profile its default (unrestricted) preference set;
+        // this test only sets the countries on it, as a PUT /preferences save would.
         StringBuilder array = new StringBuilder("{");
         for (int i = 0; i < countries.length; i++) array.append(i > 0 ? "," : "").append(countries[i]);
         array.append("}");
         jdbc.update("""
-                insert into preference_sets (id, profile_id, scoring_weights, extra_filters, is_active)
-                values (?, ?, '{}'::jsonb, jsonb_build_object('countries', ?::text[]), true)
-                """, UuidV7.generate(), profileId, array.toString());
+                update preference_sets set extra_filters = jsonb_build_object('countries', ?::text[])
+                where profile_id = ? and is_active = true
+                """, array.toString(), profileId);
         return profileId;
     }
 

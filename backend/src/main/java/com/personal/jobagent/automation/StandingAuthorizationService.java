@@ -14,6 +14,7 @@ import com.personal.jobagent.jobs.JobRecord;
 import com.personal.jobagent.preferences.PreferenceSetRecord;
 import com.personal.jobagent.preferences.PreferenceSetRepository;
 import com.personal.jobagent.preferences.StandingAutoApplyPolicy;
+import com.personal.jobagent.profile.WorkEligibility;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -165,6 +166,20 @@ public class StandingAuthorizationService {
         if (plans.hasOtherSubmittedOrFencedForJob(profileId, ctx.job.id(), planId)) {
             return defer(planId, plan.applicationId(), "DUPLICATE_SUBMISSION",
                     "Another application by this candidate for the same job is already submitted or in flight.");
+        }
+        // A candidate's acknowledgement of unverified sponsorship covers only their own manual application; it is
+        // never standing permission, so an application carrying one never enters autonomous submission.
+        if (plan.applicationId() != null && Boolean.TRUE.equals(db.queryForObject(
+                "select exists(select 1 from application_events where application_id = ? and type = ?)",
+                Boolean.class, plan.applicationId(),
+                com.personal.jobagent.application.ApplicationPipelineService.SPONSORSHIP_ACK_EVENT))) {
+            return defer(planId, plan.applicationId(), "MANUAL_ACKNOWLEDGEMENT_ONLY",
+                    "The candidate continued this application manually despite unverified employer sponsorship; "
+                            + "it cannot be submitted autonomously.");
+        }
+        if (!ApplicationDecisionService.isProfileSetupReady(db, profileId)) {
+            return defer(planId, plan.applicationId(), "PROFILE_INCOMPLETE",
+                    "Master Profile setup is incomplete; autonomous submission requires a complete profile.");
         }
         String eligibilityErr = checkProfileWorkEligibility(ctx.workEligibilityJson);
         if (eligibilityErr != null) {
@@ -443,14 +458,17 @@ public class StandingAuthorizationService {
         return new ScoreCheck(true, score, effectiveMin, null, null);
     }
 
+    /**
+     * Autonomous submission needs a known work-eligibility status, read through the shared
+     * {@link WorkEligibility} reader (every key style and legacy value). Missing, unverified ({@code VISA_HELD}),
+     * malformed or contradictory statements are all refused here; a candidate who requires sponsorship is then
+     * held to confirmed employer sponsorship by the strict hard filter.
+     */
     private String checkProfileWorkEligibility(String workEligibilityJson) {
-        Map<String, Object> we = readJsonMap(workEligibilityJson);
-        if (Boolean.FALSE.equals(we.get("rightToWork")) || Boolean.FALSE.equals(we.get("eligible"))) {
-            return "Candidate work eligibility profile flags rightToWork/eligible as false.";
-        }
-        String visaStatus = asString(we.get("visaStatus"));
-        if (visaStatus != null && ("NOT_ELIGIBLE".equalsIgnoreCase(visaStatus) || "NONE".equalsIgnoreCase(visaStatus))) {
-            return "Candidate visaStatus does not permit autonomous submission.";
+        WorkEligibility.Assessment eligibility = WorkEligibility.assessJson(workEligibilityJson);
+        if (eligibility.unknown()) {
+            return "Candidate work eligibility is unknown (" + eligibility.uncertainty() + ": " + eligibility.reason()
+                    + "); autonomous submission requires a confirmed status.";
         }
         return null;
     }
@@ -465,7 +483,7 @@ public class StandingAuthorizationService {
                        j.title, j.location_raw, j.city, j.country, j.remote_type,
                        j.employment_type, j.experience_level, j.salary_min, j.salary_max, j.salary_currency,
                        j.description_text, j.skills_extracted, j.application_url,
-                       j.canonical_url, j.posted_at, j.status as job_status,
+                       j.canonical_url, j.posted_at, j.status as job_status, j.salary_period as job_salary_period, j.last_seen_at as job_last_seen_at,
                        (j.deleted_at is not null) as job_deleted,
                        (j.last_seen_at is not null and j.last_seen_at < now() - interval '30 days') as job_stale,
                        coalesce(pr.work_eligibility::text, '{}') as work_eligibility_json
@@ -497,7 +515,10 @@ public class StandingAuthorizationService {
                     rs.getString("application_url"),
                     rs.getString("canonical_url"),
                     posted == null ? null : posted.toInstant(),
-                    rs.getString("job_status"));
+                    rs.getString("job_status"))
+                    .withSalaryPeriod(rs.getString("job_salary_period"))
+                    .withLifecycle(rs.getTimestamp("job_last_seen_at") == null ? null
+                            : rs.getTimestamp("job_last_seen_at").toInstant(), null);
             return new PlanTargetContext(
                     rs.getString("app_status"),
                     job,
@@ -518,16 +539,6 @@ public class StandingAuthorizationService {
                     planId, null, data, null, UuidV7.generate()));
         }
         return false;
-    }
-
-    @SuppressWarnings("unchecked")
-    private Map<String, Object> readJsonMap(String raw) {
-        if (raw == null || raw.isBlank()) return Map.of();
-        try {
-            return json.readValue(raw, Map.class);
-        } catch (Exception e) {
-            return Map.of();
-        }
     }
 
     @SuppressWarnings("unchecked")

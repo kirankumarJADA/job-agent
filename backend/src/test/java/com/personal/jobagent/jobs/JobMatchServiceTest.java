@@ -71,7 +71,7 @@ class JobMatchServiceTest {
                 "London", null, null, null, null, null,
                 salaryMax == null ? null : BigDecimal.valueOf(salaryMax), salaryMax == null ? null : BigDecimal.valueOf(salaryMax),
                 "GBP", "A role.", skills, "https://jobs.example.org/1", "https://jobs.example.org/1",
-                Instant.now(), "DISCOVERED");
+                Instant.now(), "DISCOVERED").withSalaryPeriod("YEAR");
     }
 
     private void profileSkills(String... names) {
@@ -113,8 +113,8 @@ class JobMatchServiceTest {
                 .contains("\"matched_skills\":[\"Java\",\"Spring\"]")
                 .contains("\"missing_skills\":[]")
                 .contains("\"highlights\":")
-                .contains("Robin semantically matched 2 of the 2 skills")
-                .contains("The offered salary meets your stated minimum.")
+                .contains("Matched 2 of the 2 skills the posting lists, using only skills confirmed on your profile")
+                .contains("against your minimum of £50000")
                 // Since Phase 5 the decision engine (mode + approval rules) decides
                 // what happens next; the match record must not claim an
                 // application exists or was submitted.
@@ -139,7 +139,7 @@ class JobMatchServiceTest {
         verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), eq(63),
                 eq("REVIEW"), breakdown.capture());
         assertThat(breakdown.getValue())
-                .contains("Robin semantically matched 1 of the 2 skills")
+                .contains("Matched 1 of the 2 skills the posting lists")
                 .contains("\"missing_skills\":[\"Spring\"]")
                 .contains("\"concerns\":")
                 .contains("below the APPLY threshold of 70")
@@ -160,7 +160,7 @@ class JobMatchServiceTest {
         verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), eq(25),
                 eq("SKIP"), breakdown.capture());
         assertThat(breakdown.getValue())
-                .contains("None of the 2 skills")
+                .contains("Matched 0 of the 2 skills the posting lists")
                 .contains("no application was created");
         verify(notifications, never()).emit(any(NotificationService.NotificationCommand.class));
     }
@@ -173,32 +173,37 @@ class JobMatchServiceTest {
         JobMatchService.MatchResult result = service.evaluateMatch(JOB, PROFILE, null);
 
         assertThat(result.recommendation()).isEqualTo("SKIP");
-        // skill=0 (no candidate skills at all, weight 30) + salary=0.5 (both
-        // sides missing, neutral, weight 10): (30*0 + 10*0.5) / 40 * 100 = 12.5 -> 13.
-        assertThat(result.overall()).isEqualTo(13);
+        // Only skill applies (weight 30) and the candidate has no confirmed skills: 0. Salary is NOT scored
+        // neutral when nothing is known; it is left out of the score entirely.
+        assertThat(result.overall()).isEqualTo(0);
+        assertThat(result.factor("salary")).isNull();
         ArgumentCaptor<String> breakdown = ArgumentCaptor.forClass(String.class);
-        verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), eq(13),
+        verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), eq(0),
                 eq("SKIP"), breakdown.capture());
         assertThat(breakdown.getValue())
-                .contains("Your profile lists no skills yet")
-                .contains("No salary minimum is set — salary fit was scored neutral")
-                .contains("No remote preference is set");
+                .contains("Your profile has no confirmed skills yet")
+                .contains("You have not set a minimum salary, so salary was not scored")
+                .contains("You have not set a location or workplace preference");
     }
 
     @Test
-    void aJobWithoutDeclaredSkillsIsScoredNeutralNotZero() {
+    void aJobWithNoSkillsAndNoSalaryHasNoEvidenceSoItScoresTheNeutral50WithEveryReasonStated() {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of(), null)));
         profileSkills("Java");
 
         JobMatchService.MatchResult result = service.evaluateMatch(JOB, PROFILE, preferencesWithSalaryMin(50000L));
 
-        assertThat(result.skillOverlap()).isEqualTo(0.5);
+        // Nothing to score on either side: no factor applies, so the score is the documented no-evidence 50.
+        assertThat(result.factor("skill")).isNull();
+        assertThat(result.factor("salary")).isNull();
+        assertThat(result.overall()).isEqualTo(com.personal.jobagent.jobs.rerank.ScoreFactor.NO_EVIDENCE_SCORE);
         ArgumentCaptor<String> breakdown = ArgumentCaptor.forClass(String.class);
         verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), any(Object.class),
                 any(String.class), breakdown.capture());
-        assertThat(breakdown.getValue()).contains("The job lists no skills");
-                // and the honest branch for a salary the job never declares:
-
+        assertThat(breakdown.getValue())
+                .contains("The posting lists no skills, so skills were not scored.")
+                .contains("Salary was not scored: the posting states no salary.")
+                .contains("No factor had evidence to score");
     }
 
     /**
@@ -247,7 +252,7 @@ class JobMatchServiceTest {
         return new JobRecord(JOB, UUID.randomUUID(), "ext-1", null, "Acme", "Engineer",
                 city, city, null, null, null, experienceLevel,
                 BigDecimal.valueOf(60000), BigDecimal.valueOf(60000), "GBP", "A role.", skills,
-                "https://jobs.example.org/1", "https://jobs.example.org/1", Instant.now(), "DISCOVERED");
+                "https://jobs.example.org/1", "https://jobs.example.org/1", Instant.now(), "DISCOVERED").withSalaryPeriod("YEAR");
     }
 
     private static PreferenceSetRecord preferences(List<String> experienceLevels, List<String> locationsAllowed,
@@ -268,7 +273,7 @@ class JobMatchServiceTest {
         // Applicable: skill=1.0 (w30), experience=1.0 (w15), salary=1.0 (w10,
         // job max 60000 >= 50000). (30+15+10)/55*100 = 100.
         assertThat(result.overall()).isEqualTo(100);
-        assertThat(result.experienceFit()).isEqualTo(1.0);
+        assertThat(result.factor("experience")).isEqualTo(1.0);
     }
 
     @Test
@@ -302,15 +307,21 @@ class JobMatchServiceTest {
     }
 
     @Test
-    void aMatchingLocationIsWeighedInAndAnExcludedLocationIsFilteredOut() {
+    void aMatchingLocationIsAHardRequirementNotScoredTwiceAndAnExcludedLocationIsFilteredOut() {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(jobWithLevelAndLocation(null, "London", List.of("Java"))));
         profileSkills("Java");
 
         var matched = service.evaluateMatch(JOB, PROFILE, preferences(null, List.of("London"), null, 50000L, null));
         var mismatched = service.evaluateMatch(JOB, PROFILE, preferences(null, List.of("Manchester"), null, 50000L, null));
 
-        // matched: skill=1.0(30)+location=1.0(10)+salary=1.0(10) -> 100.
-        assertThat(matched.locationFit()).isEqualTo(1.0);
+        // matched: the location is a hard requirement the job meets; it is not scored again (that would only
+        // inflate every eligible job equally). skill=1.0(30)+salary=1.0(10) -> 100.
+        assertThat(matched.factor("location")).isNull();
+        assertThat(matched.factors()).anySatisfy(f -> {
+            assertThat(f.key()).isEqualTo("location");
+            assertThat(f.applied()).isFalse();
+            assertThat(f.basis()).contains("hard requirements this job meets");
+        });
         assertThat(matched.overall()).isEqualTo(100);
         // A location outside the candidate's allowed locations is a HardFilterService exclusion, now
         // applied before scoring on every entry point (it used to score 80 here).
@@ -319,32 +330,124 @@ class JobMatchServiceTest {
         verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB), contains("LOCATION"));
     }
 
-    @Test
-    void sponsorshipRequiredUsesTheJobsOwnLlmAssessmentWhenAvailable() {
-        when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 50000)));
-        profileSkills("Java");
-        when(jdbc.queryForList(contains("job_analyses"), eq(JOB)))
-                .thenReturn(List.of(Map.of("sponsorship_status", "LIKELY_AVAILABLE")));
+    private static final UUID LICENSED_EMPLOYER = UUID.randomUUID();
 
-        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "REQUIRED", 50000L, null));
+    /** A job at an employer with a trustworthy, current register licence, so the sponsorship gate lets it through. */
+    private JobRecord jobAtLicensedEmployer(List<String> skills, Integer salaryMax) {
+        Map<String, Object> row = new java.util.HashMap<>();
+        row.put("source", "HOME_OFFICE_REGISTER");
+        row.put("licence_indicator", "CONFIRMED");
+        row.put("confidence", BigDecimal.valueOf(0.99));
+        row.put("valid_as_of", null);
+        row.put("fetched_at", java.sql.Timestamp.from(Instant.now()));
+        when(jdbc.queryForList(contains("sponsor_records"), eq(LICENSED_EMPLOYER))).thenReturn(List.of(row));
+        JobRecord plain = job(skills, salaryMax);
+        return new JobRecord(plain.id(), plain.sourceId(), plain.externalId(), LICENSED_EMPLOYER, plain.companyNameRaw(),
+                plain.title(), plain.locationRaw(), plain.city(), plain.country(), plain.remoteType(), plain.employmentType(),
+                plain.experienceLevel(), plain.salaryMin(), plain.salaryMax(), plain.salaryCurrency(), plain.descriptionText(),
+                plain.skillsExtracted(), plain.applicationUrl(), plain.canonicalUrl(), plain.postedAt(), plain.status())
+                .withSalaryPeriod(plain.salaryPeriod());
+    }
 
-        // skill=1.0(w30) + visa=1.0(w20) + salary=1.0(w10), total=60 -> 100.
-        assertThat(result.overall()).isEqualTo(100);
-        assertThat(result.visaFit()).isEqualTo(1.0);
+    private String capturedBreakdown() {
+        ArgumentCaptor<String> breakdown = ArgumentCaptor.forClass(String.class);
+        verify(jdbc).update(contains("job_matches"), eq(PROFILE), eq(JOB), any(Integer.class), any(String.class),
+                breakdown.capture());
+        return breakdown.getValue();
+    }
+
+    private void profileEligibility(String json) {
+        when(jdbc.queryForList(contains("from profiles"), eq(PROFILE)))
+                .thenReturn(List.of(Map.of("work_eligibility", json)));
     }
 
     @Test
-    void sponsorshipRequiredButAssessedUnavailableLowersTheScore() {
-        when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 50000)));
+    void aConfirmedRegisterLicenceScoresVisaFitFullyAndAnAiPostingAssessmentNeverMovesIt() {
+        JobRecord licensed = jobAtLicensedEmployer(List.of("Java"), 50000);
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(licensed));
         profileSkills("Java");
+        // An AI guess about the posting is not employer evidence: it must neither lower nor raise the visa score.
         when(jdbc.queryForList(contains("job_analyses"), eq(JOB)))
                 .thenReturn(List.of(Map.of("sponsorship_status", "NOT_AVAILABLE")));
 
-        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "REQUIRED", 50000L, null));
+        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SPONSORSHIP_REQUIRED", 50000L, null));
 
-        // skill=1.0(w30) + visa=0.0(w20) + salary=1.0(w10), total=60 -> 100*40/60 = 66.6 -> 67.
-        assertThat(result.overall()).isEqualTo(67);
-        assertThat(result.visaFit()).isEqualTo(0.0);
+        // skill=1.0(w30) + visa=1.0(w20) + salary=1.0(w10), total=60 -> 100.
+        assertThat(result.overall()).isEqualTo(100);
+        assertThat(result.factor("visa")).isEqualTo(1.0);
+        verify(jdbc, never()).queryForList(contains("job_analyses"), any(UUID.class));
+    }
+
+    @Test
+    void aPolicyRequirementIsExplainedWithTheConfirmedEmployerEvidence() {
+        JobRecord licensed = jobAtLicensedEmployer(List.of("Java"), 50000);
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(licensed));
+        profileSkills("Java");
+
+        service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SPONSORSHIP_REQUIRED", 50000L, null));
+
+        assertThat(capturedBreakdown())
+                .contains("Your preferences require visa sponsorship; the employer holds a sponsor licence on the "
+                        + "Home Office register")
+                .contains("Employer holds a sponsor licence (Home Office register)")
+                .doesNotContain("Neither your profile nor your preferences")
+                .doesNotContain("from Robin's own per-job assessment");
+    }
+
+    @Test
+    void aProfileThatRequiresSponsorshipUnderShowAllIsNeverDescribedAsNotRequiringIt() {
+        profileEligibility("{\"rightToWork\":false,\"visaStatus\":\"REQUIRES_SPONSORSHIP\"}");
+        JobRecord licensed = jobAtLicensedEmployer(List.of("Java"), 50000);
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(licensed));
+        profileSkills("Java");
+
+        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SHOW_ALL", 50000L, null));
+
+        // The visa category is weighed in (the profile requires sponsorship) even though the policy is SHOW_ALL.
+        assertThat(result.factor("visa")).isEqualTo(1.0);
+        assertThat(capturedBreakdown())
+                .contains("Your profile states you require visa sponsorship; the employer holds a sponsor licence")
+                .doesNotContain("Neither your profile nor your preferences say you need visa sponsorship")
+                .doesNotContain("You have not marked sponsorship as required");
+    }
+
+    @Test
+    void aSeedSpelledProfileRequirementUnderShowAllWithNoEvidenceIsFilteredOutAsUnverified() {
+        profileEligibility("{\"right_to_work_uk\":false,\"visa_status\":\"requires_sponsorship\"}");
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 50000)));
+        profileSkills("Java");
+
+        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SHOW_ALL", 50000L, null));
+
+        assertThat(result.recommendation()).isEqualTo("FILTERED_OUT");
+        verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB),
+                contains("Your profile states you require visa sponsorship, but this employer's sponsor licence is unverified"));
+    }
+
+    @Test
+    void anUnrestrictedCandidateIsToldTheVisaCategoryDidNotWeighIn() {
+        profileEligibility("{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}");
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 50000)));
+        profileSkills("Java");
+
+        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SHOW_ALL", 50000L, null));
+
+        assertThat(result.overall()).isEqualTo(100); // skill + salary only: the visa category carried no weight
+        assertThat(capturedBreakdown())
+                .contains("Neither your profile nor your preferences say you need visa sponsorship")
+                .doesNotContain("sponsor licence");
+    }
+
+    @Test
+    void aSponsorshipRequirementWithNoEmployerEvidenceIsFilteredOutNotScored() {
+        when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 50000)));
+        profileSkills("Java");
+
+        var result = service.evaluateMatch(JOB, PROFILE, preferences(null, null, "SPONSORSHIP_REQUIRED", 50000L, null));
+
+        assertThat(result.recommendation()).isEqualTo("FILTERED_OUT");
+        verify(jdbc).update(contains("'FILTERED_OUT'"), eq(PROFILE), eq(JOB), contains("unverified"));
+        verify(notifications, never()).emit(any());
     }
 
     @Test
@@ -424,7 +527,7 @@ class JobMatchServiceTest {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 60000)));
         profileSkills("Java");
 
-        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class))).thenReturn(new RerankResult(
+        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class), any())).thenReturn(new RerankResult(
                 JOB, "Engineer", false, 0, "SKIP",
                 Map.of("hard_eligibility", 0.0), List.of(), List.of(), List.of(),
                 List.of("Title disqualified"), "Disqualified", "Failed hard eligibility gate"));
@@ -453,13 +556,14 @@ class JobMatchServiceTest {
         return new JobRecord(JOB, UUID.randomUUID(), "ext-gate", COMPANY, "Acme", title,
                 "London", "London", "GB", "HYBRID", employmentType, experienceLevel,
                 BigDecimal.valueOf(80000), BigDecimal.valueOf(90000), "GBP", "A role.", List.of("Java"),
-                "https://jobs.example.org/gate", "https://jobs.example.org/gate", Instant.now(), "DISCOVERED");
+                "https://jobs.example.org/gate", "https://jobs.example.org/gate", Instant.now(), "DISCOVERED")
+                .withSalaryPeriod("YEAR");
     }
 
     /** A reranker that would call every job a strong APPLY, so only the gate can stop one. */
     private static MultiStageReranker applyEverythingReranker() {
         MultiStageReranker reranker = mock(MultiStageReranker.class);
-        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class)))
+        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class), any()))
                 .thenReturn(new RerankResult(JOB, "any", true, 95, "APPLY", Map.of("hard_eligibility", 1.0),
                         List.of("Java"), List.of(), List.of(), List.of(), "Scored 95", "Recommended"));
         return reranker;
@@ -661,7 +765,7 @@ class JobMatchServiceTest {
         when(jobRepository.findById(JOB)).thenReturn(Optional.of(job(List.of("Java"), 60000)));
         profileSkills("Java");
 
-        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class))).thenReturn(new RerankResult(
+        when(reranker.rerank(any(JobRecord.class), any(UUID.class), any(EffectiveMatchingCriteria.class), any())).thenReturn(new RerankResult(
                 JOB, "Engineer", true, 88, "APPLY",
                 Map.of("hard_eligibility", 1.0, "skills_overlap", 0.9), List.of("Java"), List.of(),
                 List.of("High skill match"), List.of(), "Scored 88", "Recommended"));

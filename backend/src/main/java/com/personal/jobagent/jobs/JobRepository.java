@@ -60,7 +60,8 @@ public class JobRepository {
     private static final String JOB_COLUMNS =
             "id, source_id, external_id, company_id, company_name_raw, title, location_raw, city, country, "
                     + "remote_type, employment_type, experience_level, salary_min, salary_max, salary_currency, "
-                    + "description_text, skills_extracted, application_url, canonical_url, posted_at, status";
+                    + "description_text, skills_extracted, application_url, canonical_url, posted_at, status, "
+                    + "salary_period, last_seen_at as job_last_seen_at, deleted_at as job_deleted_at";
 
     private static final RowMapper<JobRecord> ROW_MAPPER = (rs, rowNum) -> new JobRecord(
             (UUID) rs.getObject("id"),
@@ -83,7 +84,10 @@ public class JobRepository {
             rs.getString("application_url"),
             rs.getString("canonical_url"),
             rs.getTimestamp("posted_at") != null ? rs.getTimestamp("posted_at").toInstant() : null,
-            rs.getString("status")
+            rs.getString("status"),
+            rs.getString("salary_period"),
+            rs.getTimestamp("job_last_seen_at") != null ? rs.getTimestamp("job_last_seen_at").toInstant() : null,
+            rs.getTimestamp("job_deleted_at") != null ? rs.getTimestamp("job_deleted_at").toInstant() : null
     );
 
     public record Page(List<JobRecord> items, String nextCursor) {

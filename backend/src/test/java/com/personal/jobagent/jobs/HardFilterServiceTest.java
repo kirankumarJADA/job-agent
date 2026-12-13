@@ -51,7 +51,7 @@ class HardFilterServiceTest {
                 city + ", " + country, city, country, remoteType, employmentType, experienceLevel,
                 null, salaryMax, "GBP", description, skills,
                 "https://example.com/job", "https://example.com/job",
-                Instant.now(), "DISCOVERED");
+                Instant.now(), "DISCOVERED").withSalaryPeriod("YEAR"); // fixtures state annual GBP pay
     }
 
     private static JobRecord simpleJob() {
@@ -359,38 +359,121 @@ class HardFilterServiceTest {
     }
 
     // ── Sponsorship filter ──────────────────────────────────────────
+    // Real policy value only (the V001 CHECK allows SPONSORSHIP_REQUIRED, never "REQUIRED"), and sponsor
+    // records shaped as sponsor_records rows really are: source, indicator, confidence, dates.
 
-    @Test
-    void sponsorshipRequiredAndCompanyHasNoLicenceRejects() {
-        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID)))
-                .thenReturn(List.of(Map.of("licence_indicator", "NO_LICENCE", "confidence", BigDecimal.valueOf(0.95))));
-        var p = prefs(List.of(), List.of(), List.of(), List.of(), null, "REQUIRED", List.of(), List.of(), List.of());
-        var result = service.evaluate(simpleJob(), p);
-        assertThat(result.passed()).isFalse();
-        assertThat(result.reasons().get(0).criterion()).isEqualTo("SPONSORSHIP");
+    private static Map<String, Object> sponsorRow(String source, String indicator, double confidence, Instant fetchedAt) {
+        Map<String, Object> row = new java.util.HashMap<>();
+        row.put("source", source);
+        row.put("licence_indicator", indicator);
+        row.put("confidence", BigDecimal.valueOf(confidence));
+        row.put("valid_as_of", null);
+        row.put("fetched_at", java.sql.Timestamp.from(fetchedAt));
+        return row;
+    }
+
+    private void sponsorRecord(Map<String, Object> row) {
+        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID))).thenReturn(List.of(row));
+    }
+
+    private void profileEligibility(String json) {
+        when(db.queryForList(contains("from profiles"), eq(PROFILE_ID)))
+                .thenReturn(List.of(Map.of("work_eligibility", json)));
+    }
+
+    private static PreferenceSetRecord sponsorshipPolicy(String policy) {
+        return prefs(List.of(), List.of(), List.of(), List.of(), null, policy, List.of(), List.of(), List.of());
     }
 
     @Test
-    void sponsorshipRequiredAndNoSponsorDataPasses() {
-        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID)))
-                .thenReturn(List.of());
-        var p = prefs(List.of(), List.of(), List.of(), List.of(), null, "REQUIRED", List.of(), List.of(), List.of());
+    void sponsorshipRequiredAndCompanyHasNoLicenceRejects() {
+        sponsorRecord(sponsorRow("HOME_OFFICE_REGISTER", "NO_LICENCE", 0.99, Instant.now()));
+        var result = service.evaluate(simpleJob(), sponsorshipPolicy("SPONSORSHIP_REQUIRED"));
+        assertThat(result.passed()).isFalse();
+        assertThat(result.reasons().get(0).criterion()).isEqualTo("SPONSORSHIP");
+        assertThat(result.reasons().get(0).message()).contains("not holding a sponsor licence");
+    }
+
+    @Test
+    void sponsorshipRequiredAndConfirmedRegisterLicencePassesLenientAndStrict() {
+        sponsorRecord(sponsorRow("HOME_OFFICE_REGISTER", "CONFIRMED", 0.99, Instant.now()));
+        var p = sponsorshipPolicy("SPONSORSHIP_REQUIRED");
         assertThat(service.evaluate(simpleJob(), p).passed()).isTrue();
+        assertThat(service.evaluateStrict(simpleJob(), p).reasons())
+                .extracting(HardFilterResult.FilterReason::criterion).doesNotContain("SPONSORSHIP");
+    }
+
+    @Test
+    void sponsorshipRequiredAndNoSponsorDataIsRefusedAsUnverifiedLenientAndStrict() {
+        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID))).thenReturn(List.of());
+        var p = sponsorshipPolicy("SPONSORSHIP_REQUIRED");
+        var lenient = service.evaluate(simpleJob(), p);
+        assertThat(lenient.passed()).isFalse();
+        assertThat(lenient.reasons().get(0).actual()).isEqualTo("unverified");
+        assertThat(service.evaluateStrict(simpleJob(), p).reasons())
+                .extracting(HardFilterResult.FilterReason::criterion).contains("SPONSORSHIP");
+    }
+
+    @Test
+    void sponsorshipRequiredButNoCompanyIdIsRefusedAsUnverified() {
+        var jobNoCompany = job("London", "UK", "REMOTE", "FULL_TIME", "MID",
+                BigDecimal.valueOf(70000), null, "Engineer", "A role.", List.of());
+        var result = service.evaluate(jobNoCompany, sponsorshipPolicy("SPONSORSHIP_REQUIRED"));
+        assertThat(result.passed()).isFalse();
+        assertThat(result.reasons().get(0).message()).contains("not linked to a known employer");
+    }
+
+    @Test
+    void untrustworthySponsorEvidenceNeverCountsAsALicence() {
+        var p = sponsorshipPolicy("SPONSORSHIP_REQUIRED");
+        // An AI guess, a low-confidence register row, a stale register row and a free-text indicator.
+        for (Map<String, Object> row : List.of(
+                sponsorRow("AI_INFERENCE", "CONFIRMED", 0.99, Instant.now()),
+                sponsorRow("HOME_OFFICE_REGISTER", "CONFIRMED", 0.50, Instant.now()),
+                sponsorRow("HOME_OFFICE_REGISTER", "CONFIRMED", 0.99, Instant.now().minus(java.time.Duration.ofDays(400))),
+                sponsorRow("HOME_OFFICE_REGISTER", "Yes, they sponsor", 0.99, Instant.now()))) {
+            sponsorRecord(row);
+            var result = service.evaluate(simpleJob(), p);
+            assertThat(result.passed()).as("evidence %s", row).isFalse();
+            assertThat(result.reasons().get(0).actual()).as("evidence %s", row).isEqualTo("unverified");
+        }
     }
 
     @Test
     void sponsorshipNotRequiredSkipsCheck() {
-        var p = prefs(List.of(), List.of(), List.of(), List.of(), null, "NONE", List.of(), List.of(), List.of());
-        assertThat(service.evaluate(simpleJob(), p).passed()).isTrue();
+        assertThat(service.evaluate(simpleJob(), sponsorshipPolicy("SHOW_ALL")).passed()).isTrue();
         verify(db, never()).queryForList(contains("sponsor_records"), any(Object[].class));
     }
 
     @Test
-    void sponsorshipRequiredButNoCompanyIdPasses() {
-        var jobNoCompany = job("London", "UK", "REMOTE", "FULL_TIME", "MID",
-                BigDecimal.valueOf(70000), null, "Engineer", "A role.", List.of());
-        var p = prefs(List.of(), List.of(), List.of(), List.of(), null, "REQUIRED", List.of(), List.of(), List.of());
-        assertThat(service.evaluate(jobNoCompany, p).passed()).isTrue();
+    void aProfileThatRequiresSponsorshipIsNeverWaivedByShowAll() {
+        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID))).thenReturn(List.of());
+        // The API's camelCase enum form, and the V002 seed's snake_case legacy form.
+        for (String json : List.of("{\"visaStatus\":\"REQUIRES_SPONSORSHIP\"}",
+                "{\"right_to_work_uk\": false, \"visa_status\": \"requires_sponsorship\"}")) {
+            profileEligibility(json);
+            var result = service.evaluate(simpleJob(), sponsorshipPolicy("SHOW_ALL"));
+            assertThat(result.passed()).as(json).isFalse();
+            assertThat(result.reasons().get(0).message()).as(json).startsWith("Your profile states you require visa sponsorship");
+        }
+    }
+
+    @Test
+    void aProfileThatRequiresSponsorshipIsEnforcedEvenWithNoPreferenceSet() {
+        profileEligibility("{\"visaStatus\":\"REQUIRES_SPONSORSHIP\"}");
+        when(db.queryForList(contains("sponsor_records"), eq(COMPANY_ID))).thenReturn(List.of());
+        assertThat(service.evaluate(simpleJob(), null, PROFILE_ID).passed()).isFalse();
+        // Without the candidate's id, a null preference set still restricts nothing.
+        assertThat(service.evaluate(simpleJob(), null).passed()).isTrue();
+    }
+
+    @Test
+    void anUnrestrictedCandidateIsUnaffected() {
+        profileEligibility("{\"visaStatus\":\"SETTLED_OR_CITIZEN\",\"rightToWork\":true}");
+        assertThat(service.evaluate(simpleJob(), sponsorshipPolicy("SHOW_ALL")).passed()).isTrue();
+        assertThat(service.evaluateStrict(simpleJob(), sponsorshipPolicy("SHOW_ALL")).reasons())
+                .extracting(HardFilterResult.FilterReason::criterion).doesNotContain("SPONSORSHIP");
+        verify(db, never()).queryForList(contains("sponsor_records"), any(Object[].class));
     }
 
     // ── Company size filter ─────────────────────────────────────────

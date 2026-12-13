@@ -195,4 +195,39 @@ class GreenhouseFieldMapperTest {
                 .singleElement().satisfies(m -> assertThat(m.classification())
                         .isEqualTo(GreenhouseFieldMapper.REVIEW));
     }
+
+    // ── Right-to-work / sponsorship: reuse ONLY a candidate-confirmed answer to the identical question ──
+
+    @Test
+    void legalQuestionsReuseOnlyAnIdenticallyWordedConfirmedAnswerAndOtherwiseGoToTheCandidate() {
+        String rtw = "Are you legally authorized to work in the United Kingdom?";
+        String sponsor = "Will you now or in the future require visa sponsorship?";
+        var confirmed = List.of(
+                new GreenhouseFieldMapper.Answer(UUID.randomUUID(), rtw, "Yes", "ANSWERED", true),
+                new GreenhouseFieldMapper.Answer(UUID.randomUUID(), sponsor, "No", "ANSWERED", true));
+
+        // Identical wording + candidate-confirmed: the candidate's own answer is reused, labelled as such.
+        var reusedRtw = GreenhouseFieldMapper.classifyField(field("q_rtw", rtw, "text", true), FULL_CANDIDATE, confirmed);
+        assertThat(reusedRtw.classification()).isEqualTo(GreenhouseFieldMapper.AUTO);
+        assertThat(reusedRtw.value()).isEqualTo("Yes");
+        assertThat(reusedRtw.valueSource()).isEqualTo("application_answers (human-confirmed)");
+        var reusedSponsor = GreenhouseFieldMapper.classifyField(field("q_sp", sponsor, "text", true), FULL_CANDIDATE, confirmed);
+        assertThat(reusedSponsor.value()).isEqualTo("No");
+
+        // Materially different wording: never inferred from a neighbouring answer, the candidate is asked.
+        for (String other : List.of("Do you have the right to work in Ireland?",
+                "Do you require sponsorship for an H-1B visa?")) {
+            var outcome = GreenhouseFieldMapper.classifyField(field("q_other", other, "text", true), FULL_CANDIDATE, confirmed);
+            assertThat(outcome.classification()).as(other).isEqualTo(GreenhouseFieldMapper.HUMAN);
+            assertThat(outcome.value()).as(other).isNull();
+        }
+
+        // A model draft or an unconfirmed answer to the identical question is never reused.
+        var unconfirmed = List.of(new GreenhouseFieldMapper.Answer(UUID.randomUUID(), rtw, "Yes", "ANSWERED", false));
+        assertThat(GreenhouseFieldMapper.classifyField(field("q_rtw", rtw, "text", true), FULL_CANDIDATE, unconfirmed)
+                .classification()).isEqualTo(GreenhouseFieldMapper.HUMAN);
+        // And with no answer at all, nothing is declared from profile or policy data.
+        assertThat(GreenhouseFieldMapper.classifyField(field("q_sp", sponsor, "text", true), FULL_CANDIDATE, List.of())
+                .classification()).isEqualTo(GreenhouseFieldMapper.HUMAN);
+    }
 }

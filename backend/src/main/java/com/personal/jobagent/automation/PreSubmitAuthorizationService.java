@@ -15,6 +15,7 @@ import com.personal.jobagent.jobs.JobRecord;
 import com.personal.jobagent.preferences.PreferenceSetRecord;
 import com.personal.jobagent.preferences.PreferenceSetRepository;
 import com.personal.jobagent.preferences.StandingAutoApplyPolicy;
+import com.personal.jobagent.profile.WorkEligibility;
 import com.personal.jobagent.track.EmployerDomainPolicy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,9 +73,12 @@ public class PreSubmitAuthorizationService {
             "OTP_PENDING"
     );
 
+    /** Fence refusal: an automatic submission whose candidate's Master Profile is not READY at the boundary. */
+    public static final String PROFILE_INCOMPLETE = "PROFILE_INCOMPLETE";
+
     private static final Set<String> ASSISTED_HARD_CONSTRAINTS = Set.of(
             "SALARY_MIN",
-            "KEYWORDS_EXCLUDE",
+            "EXCLUDED_KEYWORD",
             "SPONSORSHIP",
             "COMPANY_FILTER"
     );
@@ -348,17 +352,13 @@ public class PreSubmitAuthorizationService {
     }
 
     private AuthorizationOutcome verifyEligibilityAndStandingPermission(LockedContext ctx) {
-        Map<String, Object> workEligibility = parseJsonMap(ctx.workEligibilityJson);
-        if (Boolean.FALSE.equals(workEligibility.get("rightToWork"))
-                || Boolean.FALSE.equals(workEligibility.get("eligible"))) {
+        // One reader for every key style and legacy value. A profile that states something invalid or
+        // contradictory (including an explicit "not eligible") is refused on every flow; a candidate who
+        // requires sponsorship is held to confirmed employer sponsorship by the hard filter below.
+        WorkEligibility.Assessment eligibility = WorkEligibility.assessJson(ctx.workEligibilityJson);
+        if (eligibility.invalidOrContradictory()) {
             return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
-                    "candidate profile work eligibility indicates not eligible");
-        }
-        String visaStatus = stringOrNull(workEligibility.get("visaStatus"));
-        if (visaStatus != null && ("NOT_ELIGIBLE".equalsIgnoreCase(visaStatus)
-                || "NONE".equalsIgnoreCase(visaStatus))) {
-            return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
-                    "candidate visa status does not permit submission");
+                    "candidate work eligibility is invalid or contradictory: " + eligibility.reason());
         }
 
         PreferenceSetRecord prefs = preferenceSets.findActiveByProfileId(ctx.planProfileId).orElse(null);
@@ -369,7 +369,23 @@ public class PreSubmitAuthorizationService {
                 || "CONTROLLED_AUTO".equals(ctx.appMode)
                 || (decisionRow != null && "AUTO_APPLY".equals(decisionRow.decision()));
 
+        if (standingSubmitMode && eligibility.unknown()) {
+            return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
+                    "candidate work eligibility is unknown (" + eligibility.reason()
+                            + "); autonomous submission requires a confirmed status");
+        }
+
         if (standingAutoFlow) {
+            // The final boundary re-reads the CURRENT Master Profile state: a profile that stopped being READY after
+            // the decision, preparation or standing authorization (any evidence or profile edit resets it) never
+            // reaches an automatic submission. Candidate-approved submissions (the else branch) are not gated here.
+            // The read holds a share lock on the profile row for the rest of this fence transaction, so no edit can
+            // reset READY between this check and the attempt checkpoint recorded below: an in-flight edit is waited
+            // for (and its result read), and a later edit waits until the checkpoint commits.
+            if (!ApplicationDecisionService.isProfileSetupReadyLocked(db, ctx.planProfileId)) {
+                return AuthorizationOutcome.conflict(PROFILE_INCOMPLETE,
+                        "Master Profile setup is incomplete; automatic submission requires a complete profile");
+            }
             if (prefs == null || "MANUAL".equals(prefs.applicationMode())
                     || (standingSubmitMode && !"CONTROLLED_AUTO".equalsIgnoreCase(prefs.applicationMode()))) {
                 return AuthorizationOutcome.conflict("STANDING_PERMISSION_WITHDRAWN",
@@ -404,7 +420,7 @@ public class PreSubmitAuthorizationService {
             }
             HardFilterResult filter = standingSubmitMode
                     ? hardFilters.evaluateStrict(ctx.job, prefs, standingPolicy.effectiveAllowedCountries(prefs))
-                    : hardFilters.evaluate(ctx.job, prefs);
+                    : hardFilters.evaluate(ctx.job, prefs, ctx.planProfileId);
             if (!filter.passed()) {
                 return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
                         filter.reasons().stream().map(HardFilterResult.FilterReason::message).findFirst()
@@ -414,13 +430,20 @@ public class PreSubmitAuthorizationService {
                 return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
                         "job title is outside standing permitted roles");
             }
-        } else if (prefs != null) {
+        } else {
             // Even on candidate-queued ASSISTED/MANUAL flows, fail closed on hard deal-breakers
             // (salary floor violated, excluded keyword added, sponsorship mismatch, blocked company).
-            HardFilterResult filter = hardFilters.evaluate(ctx.job, prefs);
+            // Evaluated with no preference set too: the candidate's own sponsorship need still applies.
+            HardFilterResult filter = hardFilters.evaluate(ctx.job, prefs, ctx.planProfileId);
             if (!filter.passed()) {
+                // On this candidate-approved path only: unverified employer sponsorship the candidate explicitly
+                // acknowledged for THIS application is not a deal-breaker. A recorded lack of licence, every other
+                // constraint, and every automatic flow (the branch above) are never waived.
+                boolean acknowledged = filter.reasons().stream().anyMatch(HardFilterService::isUnverifiedSponsorship)
+                        && sponsorshipUnverifiedAcknowledged(ctx.applicationId);
                 var blockingReason = filter.reasons().stream()
                         .filter(r -> ASSISTED_HARD_CONSTRAINTS.contains(r.criterion()))
+                        .filter(r -> !(acknowledged && HardFilterService.isUnverifiedSponsorship(r)))
                         .findFirst();
                 if (blockingReason.isPresent()) {
                     return AuthorizationOutcome.conflict("ELIGIBILITY_CONSTRAINT_FAILED",
@@ -429,6 +452,16 @@ public class PreSubmitAuthorizationService {
             }
         }
         return null;
+    }
+
+    /** Whether the candidate explicitly acknowledged unverified employer sponsorship for this application. */
+    private boolean sponsorshipUnverifiedAcknowledged(UUID applicationId) {
+        if (applicationId == null) return false;
+        Boolean exists = db.queryForObject(
+                "select exists(select 1 from application_events where application_id = ? and type = ?)",
+                Boolean.class, applicationId,
+                com.personal.jobagent.application.ApplicationPipelineService.SPONSORSHIP_ACK_EVENT);
+        return Boolean.TRUE.equals(exists);
     }
 
     /**
@@ -685,7 +718,7 @@ public class PreSubmitAuthorizationService {
                        j.title, j.location_raw, j.city, j.country, j.remote_type,
                        j.employment_type, j.experience_level, j.salary_min, j.salary_max, j.salary_currency,
                        j.description_text, j.skills_extracted, j.application_url as job_application_url,
-                       j.canonical_url, j.posted_at, j.status as job_status, j.deleted_at as job_deleted_at,
+                       j.canonical_url, j.posted_at, j.status as job_status, j.salary_period as job_salary_period, j.last_seen_at as job_last_seen_at, j.deleted_at as job_deleted_at,
                        pr.id as prof_id, coalesce(pr.work_eligibility::text, '{}') as work_eligibility_json
                 from automation_plans p
                 left join applications a on a.id = p.application_id
@@ -724,7 +757,9 @@ public class PreSubmitAuthorizationService {
                     rs.getString("canonical_url"),
                     posted == null ? null : posted.toInstant(),
                     rs.getString("job_status")
-            );
+            ).withSalaryPeriod(rs.getString("job_salary_period")).withLifecycle(
+                    rs.getTimestamp("job_last_seen_at") == null ? null : rs.getTimestamp("job_last_seen_at").toInstant(),
+                    rs.getTimestamp("job_deleted_at") == null ? null : rs.getTimestamp("job_deleted_at").toInstant());
         }
         Timestamp deletedTs = rs.getTimestamp("job_deleted_at");
         return new LockedContext(

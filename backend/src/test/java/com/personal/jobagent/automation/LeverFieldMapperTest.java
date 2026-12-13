@@ -143,4 +143,24 @@ class LeverFieldMapperTest {
         assertThat(result.humanRequired()).hasSize(1);
         assertThat(result.unsupported()).hasSize(1);
     }
+
+    @Test
+    void legalQuestionsReuseOnlyAnIdenticallyWordedConfirmedAnswerAndOtherwiseGoToTheCandidate() {
+        String sponsor = "Will you require visa sponsorship to work in the UK?";
+        var confirmed = List.of(new LeverFieldMapper.Answer(UUID.randomUUID(), sponsor, "No", "ANSWERED", true));
+
+        var reused = LeverFieldMapper.classifyField(field("cards[0]", sponsor, "text", true, List.of()), FULL_CANDIDATE, confirmed);
+        assertThat(reused.classification()).isEqualTo(LeverFieldMapper.AUTO);
+        assertThat(reused.value()).isEqualTo("No");
+
+        var different = LeverFieldMapper.classifyField(
+                field("cards[1]", "Will you require sponsorship to work in the United States?", "text", true, List.of()),
+                FULL_CANDIDATE, confirmed);
+        assertThat(different.classification()).isEqualTo(LeverFieldMapper.HUMAN);
+        assertThat(different.value()).isNull();
+
+        var unconfirmed = List.of(new LeverFieldMapper.Answer(UUID.randomUUID(), sponsor, "No", "ANSWERED", false));
+        assertThat(LeverFieldMapper.classifyField(field("cards[0]", sponsor, "text", true, List.of()), FULL_CANDIDATE, unconfirmed)
+                .classification()).isEqualTo(LeverFieldMapper.HUMAN);
+    }
 }

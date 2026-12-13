@@ -15,6 +15,8 @@ import {
   Textarea,
 } from '../components/ui';
 import { ResumeImportWizard } from '../components/profile/ResumeImportWizard';
+import { RightToWorkFields, eligibilityContradiction, readEligibility } from '../components/profile/RightToWorkFields';
+import { ProfileSetupBanner, missingSetupText } from '../components/profile/ProfileSetupNotice';
 
 /**
  * Master Profile / Master CV.
@@ -38,6 +40,8 @@ export const ProfilePage: React.FC = () => {
   const [showPurge, setShowPurge] = useState(false);
   const [purgePassword, setPurgePassword] = useState('');
   const [showResumeImport, setShowResumeImport] = useState(false);
+  // True when the candidate's own last edit moved setup from READY to incomplete (shown in the setup banner).
+  const [setupJustReset, setSetupJustReset] = useState(false);
 
   const completenessScore = useMemo(() => {
     if (!profile) return 0;
@@ -53,7 +57,8 @@ export const ProfilePage: React.FC = () => {
     return Math.min(100, score);
   }, [profile]);
 
-  const fetchProfile = async () => {
+  // Returns the freshly loaded profile so a save can compare setup readiness before and after.
+  const fetchProfile = async (): Promise<Profile | null> => {
     setLoading(true); setError(null);
     try {
       const response = await apiFetch<any>('/profile');
@@ -63,15 +68,27 @@ export const ProfilePage: React.FC = () => {
       // normalizing `response.profile` alone always rendered empty sections,
       // which looked like added records were never persisted.
       const raw = { ...response, ...(response.profile ?? {}) };
-      setProfile(normalizeProfile(raw));
+      const loaded = normalizeProfile(raw);
+      setProfile(loaded);
       setEvidenceCount((response.evidence ?? []).length);
-    } catch (e) { setError(e instanceof Error ? e.message : 'Unable to load Master Profile'); }
+      return loaded;
+    } catch (e) { setError(e instanceof Error ? e.message : 'Unable to load Master Profile'); return null; }
     finally { setLoading(false); }
+  };
+
+  /** Reloads after a save and flags it when that save reset a READY setup (Robin re-checks after every edit). */
+  const reloadAfterEdit = async () => {
+    const wasReady = profile?.setup_status === 'READY';
+    const after = await fetchProfile();
+    if (wasReady && after && after.setup_status !== 'READY') setSetupJustReset(true);
   };
   useEffect(() => { fetchProfile(); }, []);
 
   const saveProfile = async (event: React.FormEvent) => {
     event.preventDefault(); if (!profile) return;
+    const eligibility = readEligibility(profile.work_eligibility);
+    const contradiction = eligibilityContradiction(eligibility.visaStatus, eligibility.rightToWork);
+    if (contradiction) { setError(contradiction); return; }
     try {
       await apiFetch<Profile>('/profile', { method: 'PUT', body: JSON.stringify({
         headline: profile.headline, phone: profile.phone, location: profile.location,
@@ -81,26 +98,35 @@ export const ProfilePage: React.FC = () => {
       // Re-fetch instead of normalizing the PUT response: it returns only the
       // flat profile record, and normalizing it here would blank out the
       // rendered evidence sections (same shape mismatch as fetchProfile).
-      await fetchProfile();
+      await reloadAfterEdit();
       setMessage('Master Profile saved. Future jobs will reuse this verified evidence.');
     } catch (e) { setError(e instanceof Error ? e.message : 'Save failed'); }
   };
 
   const add = async (path: string, body: unknown, reset: () => void) => {
-    try { await apiFetch(path, { method: 'POST', body: JSON.stringify(body) }); reset(); await fetchProfile(); setMessage('Master evidence saved.'); }
+    try { await apiFetch(path, { method: 'POST', body: JSON.stringify(body) }); reset(); await reloadAfterEdit(); setMessage('Master evidence saved.'); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not save evidence'); }
   };
   const update = async (path: string, id: string, body: unknown, reset: () => void) => {
-    try { await apiFetch(`${path}/${id}`, { method: 'PUT', body: JSON.stringify(body) }); reset(); await fetchProfile(); setMessage('Master evidence updated. Historical tailored CVs were not changed.'); }
+    try { await apiFetch(`${path}/${id}`, { method: 'PUT', body: JSON.stringify(body) }); reset(); await reloadAfterEdit(); setMessage('Master evidence updated. Historical tailored CVs were not changed.'); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not update evidence'); }
   };
   const remove = async (path: string, id: string) => {
-    try { await apiFetch(`${path}/${id}`, { method: 'DELETE' }); await fetchProfile(); setMessage('Master evidence removed. Historical tailored CVs were not changed.'); }
+    try { await apiFetch(`${path}/${id}`, { method: 'DELETE' }); await reloadAfterEdit(); setMessage('Master evidence removed. Historical tailored CVs were not changed.'); }
     catch (e) { setError(e instanceof Error ? e.message : 'Could not remove evidence'); }
   };
   const completeSetup = async () => {
-    try { await apiFetch('/profile/complete', { method: 'POST', body: '{}' }); await fetchProfile(); setMessage('Master Profile setup is complete.'); }
-    catch (e) { setError(e instanceof Error ? e.message : 'Complete the required evidence first'); }
+    try {
+      await apiFetch('/profile/complete', { method: 'POST', body: '{}' });
+      await fetchProfile();
+      setSetupJustReset(false);
+      setMessage('Master Profile setup is complete. Automatic applications can resume within your approval rules.');
+    }
+    catch (e) {
+      // The API lists what is missing; say exactly what to add instead of a raw error.
+      const missing = (e as { body?: { missing?: unknown } } | null)?.body?.missing;
+      setError(missingSetupText(missing) ?? (e instanceof Error ? e.message : 'Complete the required evidence first'));
+    }
   };
   const purge = async (event: React.FormEvent) => {
     event.preventDefault();
@@ -169,6 +195,7 @@ export const ProfilePage: React.FC = () => {
             <div className="h-full bg-forest-600 transition-all duration-300" style={{ width: `${completenessScore}%` }} />
           </div>
         </div>
+        {p.setup_status !== 'READY' && <ProfileSetupBanner justReset={setupJustReset} />}
         {message && <Alert tone="info">{message}</Alert>}
         {error && <Alert tone="error">{error}</Alert>}
 
@@ -190,6 +217,10 @@ export const ProfilePage: React.FC = () => {
                 rows={3}
               />
             </div>
+            <RightToWorkFields
+              value={p.work_eligibility}
+              onChange={(next) => setProfile({ ...p, work_eligibility: next })}
+            />
             <PrimaryButton type="submit">Save Master Profile</PrimaryButton>
           </form>
         </SectionCard>
@@ -287,7 +318,7 @@ export const ProfilePage: React.FC = () => {
         {showResumeImport && (
           <ResumeImportWizard
             onClose={() => setShowResumeImport(false)}
-            onImported={() => { fetchProfile(); setMessage('Resume import applied to your Master Profile.'); }}
+            onImported={() => { reloadAfterEdit(); setMessage('Resume import applied to your Master Profile.'); }}
           />
         )}
 

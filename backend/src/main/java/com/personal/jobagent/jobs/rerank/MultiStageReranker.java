@@ -6,9 +6,11 @@ import com.personal.jobagent.jobs.JobRecord;
 import com.personal.jobagent.jobs.SemanticSkillMatcher;
 import com.personal.jobagent.jobs.SeniorityClassifier;
 import com.personal.jobagent.jobs.SkillSynonymRegistry;
+import com.personal.jobagent.jobs.SponsorshipEvidence;
 import com.personal.jobagent.jobs.TitleSynonymRegistry;
 import com.personal.jobagent.preferences.PreferenceSetRecord;
 import com.personal.jobagent.profile.ProfileRepository;
+import com.personal.jobagent.profile.WorkEligibility;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
@@ -30,6 +32,8 @@ public class MultiStageReranker {
 
     public static final int APPLY_THRESHOLD = 70;
     public static final int REVIEW_THRESHOLD = 50;
+    /** Weight of the title-affinity factor (not one of the candidate-configurable scoringWeights categories). */
+    public static final int DEFAULT_TITLE_WEIGHT = 25;
 
     private final ProfileRepository profileRepository;
     private final SemanticSkillMatcher semanticSkillMatcher;
@@ -49,11 +53,27 @@ public class MultiStageReranker {
         this(profileRepository, semanticSkillMatcher, null);
     }
 
+    /** The candidate's own profile statement, read through the shared {@link WorkEligibility} reader. */
+    private boolean profileRequiresSponsorship(UUID profileId) {
+        if (jdbcTemplate == null || profileId == null) return false;
+        List<String> rows = jdbcTemplate.queryForList(
+                "select coalesce(work_eligibility::text, '{}') from profiles where id = ?", String.class, profileId);
+        return !rows.isEmpty() && WorkEligibility.assessJson(rows.get(0)).requiresSponsorship();
+    }
+
     public RerankResult rerank(JobRecord job, UUID profileId, PreferenceSetRecord preferences) {
         return rerank(job, profileId, EffectiveMatchingCriteria.fromPreferences(profileId, preferences));
     }
 
     public RerankResult rerank(JobRecord job, UUID profileId, EffectiveMatchingCriteria criteria) {
+        return rerank(job, profileId, criteria, null);
+    }
+
+    /**
+     * As above, reusing an already-read work-eligibility assessment for the candidate (null = read it here).
+     */
+    public RerankResult rerank(JobRecord job, UUID profileId, EffectiveMatchingCriteria criteria,
+                               WorkEligibility.Assessment knownEligibility) {
         if (criteria == null) {
             criteria = EffectiveMatchingCriteria.fromPreferences(profileId, null);
         }
@@ -75,36 +95,33 @@ public class MultiStageReranker {
                 || allowedRemoteTypes.stream().anyMatch(r -> r.equalsIgnoreCase(job.remoteType()));
         boolean locationEligible = allowedLocations.isEmpty() || HardFilterService.matchesLocation(job, allowedLocations);
 
-        // Visa Sponsorship Check: If candidate requires sponsorship, reject employers confirmed NO_LICENCE
+        // Visa sponsorship: the same rule as HardFilterService. When the candidate requires sponsorship (the
+        // SPONSORSHIP_REQUIRED policy OR their own profile statement, which a SHOW_ALL policy never cancels), only
+        // trustworthy evidence of a sponsor licence is eligible; a recorded lack of licence and unknown sponsorship
+        // are both disqualified, so reranking can never call eligible what the hard filter refuses. The same
+        // effective requirement decides whether the visa category carries weight below.
+        boolean policyRequiresSponsorship = WorkEligibility.policyRequiresSponsorship(sponsorshipPolicy);
+        boolean profileNeedsSponsorship = knownEligibility != null
+                ? knownEligibility.requiresSponsorship()
+                : profileRequiresSponsorship(profileId);
+        boolean sponsorshipRequired = policyRequiresSponsorship || profileNeedsSponsorship;
         boolean sponsorshipEligible = true;
         String sponsorshipReason = null;
         double visaScore = 1.0;
-        if (sponsorshipPolicy != null && "REQUIRED".equalsIgnoreCase(sponsorshipPolicy.trim())) {
-            UUID companyId = job.companyId();
-            if (companyId != null && jdbcTemplate != null) {
-                List<Map<String, Object>> sponsorRows = jdbcTemplate.queryForList("""
-                        SELECT licence_indicator, confidence
-                        FROM sponsor_records
-                        WHERE company_id = ?
-                        ORDER BY fetched_at DESC
-                        LIMIT 1
-                        """, companyId);
-                if (!sponsorRows.isEmpty()) {
-                    String indicator = (String) sponsorRows.get(0).get("licence_indicator");
-                    if (indicator != null && "NO_LICENCE".equalsIgnoreCase(indicator.trim())) {
-                        sponsorshipEligible = false;
-                        sponsorshipReason = "Employer is recorded as not holding a sponsor licence (NO_LICENCE)";
-                        visaScore = 0.0;
-                    } else if (indicator != null && "CONFIRMED".equalsIgnoreCase(indicator.trim())) {
-                        visaScore = 1.0;
-                    } else {
-                        visaScore = 0.5; // UNKNOWN or unconfirmed
-                    }
-                } else {
-                    visaScore = 0.5; // Unknown sponsor data passes with neutral score
+        if (sponsorshipRequired) {
+            SponsorshipEvidence.Result evidence = SponsorshipEvidence.forCompany(jdbcTemplate, job.companyId());
+            switch (evidence.level()) {
+                case LICENSED -> visaScore = 1.0;
+                case NOT_LICENSED -> {
+                    sponsorshipEligible = false;
+                    sponsorshipReason = "Employer is recorded as not holding a sponsor licence (NO_LICENCE)";
+                    visaScore = 0.0;
                 }
-            } else {
-                visaScore = 0.5;
+                case UNKNOWN -> {
+                    sponsorshipEligible = false;
+                    sponsorshipReason = "Employer sponsor licence is unverified: " + evidence.reason();
+                    visaScore = 0.0;
+                }
             }
         }
 
@@ -141,7 +158,7 @@ public class MultiStageReranker {
         if (!titleEligible || !salaryEligible || !remoteEligible || !locationEligible || !sponsorshipEligible || !exclusionsEligible || !companyEligible) {
             List<String> reasons = new ArrayList<>();
             if (!titleEligible) reasons.add("Title '" + job.title() + "' does not match target roles");
-            if (!salaryEligible) reasons.add("Salary is below minimum threshold (£" + salaryMinGbp + ")");
+            if (!salaryEligible) reasons.add("Annual GBP salary is below your minimum (£" + salaryMinGbp + ")");
             if (!remoteEligible) reasons.add("Remote type '" + job.remoteType() + "' does not match preferences");
             if (!locationEligible) reasons.add("Location does not match target areas");
             if (!sponsorshipEligible) reasons.add(sponsorshipReason);
@@ -172,141 +189,177 @@ public class MultiStageReranker {
         }
 
         // ─────────────────────────────────────────────────────────────
-        // STAGE 2: Semantic Skills Overlap
+        // STAGES 2-5: the score. Every factor below is recorded exactly as it entered the score (ScoreFactor),
+        // and the overall is computed from that same list, so the stored explanation can never disagree with it.
+        // A factor with no evidence (the candidate set no preference, or the posting states nothing) is NOT
+        // APPLIED: it adds neither score nor weight, so missing information neither helps nor hurts.
         // ─────────────────────────────────────────────────────────────
-        // Only the candidate's confirmed Master Profile skills earn skill credit. Search-plan skills and
-        // keywords and the preference keywordsInclude list describe what to search for, not what the
-        // candidate can do, so they are never added here (they still drive discovery queries).
+        Map<String, Object> configuredWeights = criteria.scoringWeights();
+        // Defaults are the documented scoringWeights (ProfileRepository.DEFAULT_SCORING_WEIGHTS_JSON); "title" is
+        // not a configurable category, so it always uses DEFAULT_TITLE_WEIGHT.
+        int wSkill = weight(configuredWeights, "skill", 30);
+        int wTitle = weight(configuredWeights, "title", DEFAULT_TITLE_WEIGHT);
+        int wSeniority = weight(configuredWeights, "experience", 15);
+        int wSalary = weight(configuredWeights, "salary", 10);
+        int wLocation = weight(configuredWeights, "location", 10);
+        int wVisa = weight(configuredWeights, "visa", 20);
+        List<ScoreFactor> factors = new ArrayList<>();
+
+        // Skills: only the candidate's confirmed Master Profile skills earn credit. Search-plan skills and
+        // keywords and the preference keywordsInclude list describe what to search for, not what the candidate
+        // can do, so they are never added here (they still drive discovery queries).
         Set<String> candidateSkills = profileId != null
                 ? profileRepository.findConfirmedSkills(profileId).stream()
                 .map(s -> s.name() == null ? "" : s.name().trim())
                 .filter(s -> !s.isEmpty())
                 .collect(java.util.stream.Collectors.toSet())
                 : Set.of();
-
         List<String> jobSkills = job.skillsExtracted() != null ? job.skillsExtracted() : List.of();
         SemanticSkillMatcher.SemanticOverlap overlap = semanticSkillMatcher.computeOverlap(jobSkills, candidateSkills);
-
         List<String> matchedSkills = overlap.matches().stream()
                 .map(SemanticSkillMatcher.SkillMatch::candidateSkill)
                 .toList();
-
         Set<String> matchedJobSkillsLower = overlap.matches().stream()
                 .map(m -> m.jobSkill().toLowerCase(Locale.ROOT).trim())
                 .collect(java.util.stream.Collectors.toSet());
-
         List<String> missingSkills = jobSkills.stream()
                 .filter(js -> js != null && !matchedJobSkillsLower.contains(js.toLowerCase(Locale.ROOT).trim()))
                 .toList();
-
-        double skillScore = jobSkills.isEmpty() ? 0.5 : overlap.ratio();
-
-        // ─────────────────────────────────────────────────────────────
-        // STAGE 3: Seniority Trajectory Alignment
-        // ─────────────────────────────────────────────────────────────
-        SeniorityClassifier.Level jobSeniority = SeniorityClassifier.classifyJob(job.experienceLevel(), job.title());
-        double seniorityScore = computeCalibratedSeniority(jobSeniority, allowedExperienceLevels);
-
-        // ─────────────────────────────────────────────────────────────
-        // STAGE 4: Title & Domain Affinity
-        // ─────────────────────────────────────────────────────────────
-        double titleScore = computeCalibratedTitleScore(job.title(), allowedTitles);
-
-        // ─────────────────────────────────────────────────────────────
-        // STAGE 5: Salary Fit & Holistic Synthesis
-        // ─────────────────────────────────────────────────────────────
-        double salaryScore = computeSalaryFit(job.salaryMax(), salaryMinGbp);
-
-        Map<String, Object> configuredWeights = criteria.scoringWeights();
-        double wSkill = 35.0;
-        double wTitle = 25.0;
-        double wSeniority = 20.0;
-        double wSalary = 10.0;
-        double wLocation = 10.0;
-        double wVisa = 10.0;
-
-        if (configuredWeights != null && !configuredWeights.isEmpty()) {
-            if (configuredWeights.get("skill") instanceof Number n) wSkill = n.doubleValue();
-            if (configuredWeights.get("experience") instanceof Number n) wSeniority = n.doubleValue();
-            if (configuredWeights.get("salary") instanceof Number n) wSalary = n.doubleValue();
-            if (configuredWeights.get("location") instanceof Number n) wLocation = n.doubleValue();
-            if (configuredWeights.get("title") instanceof Number n) wTitle = n.doubleValue();
-            if (configuredWeights.get("visa") instanceof Number n) wVisa = n.doubleValue();
+        if (jobSkills.isEmpty()) {
+            factors.add(ScoreFactor.notApplied("skill", "Skills", wSkill,
+                    "The posting lists no skills, so skills were not scored."));
+        } else if (candidateSkills.isEmpty()) {
+            factors.add(ScoreFactor.applied("skill", "Skills", wSkill, 0.0,
+                    "Your profile has no confirmed skills yet, so none of the " + jobSkills.size()
+                            + " skills the posting lists could be matched."));
+        } else {
+            long exactCount = overlap.matches().stream().filter(m -> SemanticSkillMatcher.EXACT.equals(m.source())).count();
+            long synonymCount = overlap.matches().size() - exactCount;
+            factors.add(ScoreFactor.applied("skill", "Skills", wSkill, overlap.ratio(),
+                    "Matched " + matchedSkills.size() + " of the " + jobSkills.size()
+                            + " skills the posting lists, using only skills confirmed on your profile ("
+                            + exactCount + " by the same name, " + synonymCount
+                            + " via Robin's curated synonym list). " + AI_SIMILARITY_NOTE));
         }
 
-        boolean titleApplicable = !allowedTitles.isEmpty();
-        boolean seniorityApplicable = !allowedExperienceLevels.isEmpty();
-        boolean locationApplicable = !allowedLocations.isEmpty() || !allowedRemoteTypes.isEmpty();
-        boolean salaryApplicable = salaryMinGbp != null && salaryMinGbp > 0;
-        boolean visaApplicable = sponsorshipPolicy != null && "REQUIRED".equalsIgnoreCase(sponsorshipPolicy.trim());
-        boolean skillApplicable = true;
-
-        double totalWeight = 0.0;
-        double weightedSum = 0.0;
-
-        if (skillApplicable) {
-            totalWeight += wSkill;
-            weightedSum += wSkill * skillScore;
-        }
-        if (titleApplicable) {
-            totalWeight += wTitle;
-            weightedSum += wTitle * titleScore;
-        }
-        if (seniorityApplicable) {
-            totalWeight += wSeniority;
-            weightedSum += wSeniority * seniorityScore;
-        }
-        if (salaryApplicable) {
-            totalWeight += wSalary;
-            weightedSum += wSalary * salaryScore;
-        }
-        if (locationApplicable) {
-            totalWeight += wLocation;
-            weightedSum += wLocation * 1.0; // Passed hard filter
-        }
-        if (visaApplicable) {
-            totalWeight += wVisa;
-            weightedSum += wVisa * visaScore;
+        // Seniority: only when the candidate targets levels AND the posting states one (an unstated level is
+        // never assumed to be MID).
+        SeniorityClassifier.Level jobSeniority = SeniorityClassifier.classifyJobOrNull(job.experienceLevel(), job.title());
+        boolean levelsUsable = allowedExperienceLevels.stream().anyMatch(l -> SeniorityClassifier.parseLevel(l) != null);
+        double seniorityScore = 0.0;
+        if (!levelsUsable) {
+            factors.add(ScoreFactor.notApplied("experience", "Experience level", wSeniority,
+                    "You have not set an experience level, so seniority was not scored."));
+        } else if (jobSeniority == null) {
+            factors.add(ScoreFactor.notApplied("experience", "Experience level", wSeniority,
+                    "The posting states no seniority, so seniority was not scored."));
+        } else {
+            seniorityScore = computeCalibratedSeniority(jobSeniority, allowedExperienceLevels);
+            factors.add(ScoreFactor.applied("experience", "Experience level", wSeniority, seniorityScore,
+                    "The posting is " + jobSeniority.name() + "; you target " + String.join(", ", allowedExperienceLevels) + "."));
         }
 
-        double compositeScore = totalWeight > 0.0 ? (weightedSum / totalWeight) : 0.5;
+        // Title affinity: graded similarity to the candidate's target titles.
+        double titleScore = 0.0;
+        if (allowedTitles.isEmpty()) {
+            factors.add(ScoreFactor.notApplied("title", "Role title", wTitle,
+                    "You have not set target titles, so title fit was not scored."));
+        } else if (job.title() == null || job.title().isBlank()) {
+            factors.add(ScoreFactor.notApplied("title", "Role title", wTitle,
+                    "The posting has no title, so title fit was not scored."));
+        } else {
+            titleScore = computeCalibratedTitleScore(job.title(), allowedTitles);
+            factors.add(ScoreFactor.applied("title", "Role title", wTitle, titleScore,
+                    "'" + job.title() + "' against your target titles (" + String.join(", ", allowedTitles) + ")."));
+        }
 
-        int overall = (int) Math.round(compositeScore * 100);
+        // Salary: only a comparable (GBP, annual or monthly) salary against the candidate's annual minimum.
+        com.personal.jobagent.jobs.SalaryComparison.Result salary = com.personal.jobagent.jobs.SalaryComparison.of(job);
+        double salaryScore = 0.0;
+        if (salaryMinGbp == null || salaryMinGbp <= 0) {
+            factors.add(ScoreFactor.notApplied("salary", "Salary", wSalary,
+                    "You have not set a minimum salary, so salary was not scored."));
+        } else if (!salary.comparable()) {
+            factors.add(ScoreFactor.notApplied("salary", "Salary", wSalary,
+                    "Salary was not scored: " + salary.reason() + "."));
+        } else {
+            salaryScore = computeSalaryFit(salary.annualUpperBound(), salaryMinGbp);
+            factors.add(ScoreFactor.applied("salary", "Salary", wSalary, salaryScore,
+                    "Up to £" + salary.annualUpperBound().stripTrailingZeros().toPlainString() + " a year ("
+                            + salary.reason() + ") against your minimum of £" + salaryMinGbp + "."));
+        }
+
+        // Sponsorship: scored only for a candidate who needs it; reaching here means Stage 1 found a confirmed
+        // register licence (anything else is disqualified above).
+        if (sponsorshipRequired) {
+            String who = profileNeedsSponsorship ? "Your profile states you require visa sponsorship"
+                    : "Your preferences require visa sponsorship";
+            factors.add(ScoreFactor.applied("visa", "Visa sponsorship", wVisa, visaScore,
+                    who + "; the employer holds a sponsor licence on the Home Office register."));
+        } else {
+            factors.add(ScoreFactor.notApplied("visa", "Visa sponsorship", wVisa,
+                    "Neither your profile nor your preferences say you need visa sponsorship, so sponsorship was not scored."));
+        }
+
+        // Location and workplace type are hard requirements: a job reaching here already satisfies them, so
+        // counting them again would only inflate every eligible job equally.
+        factors.add(ScoreFactor.notApplied("location", "Location & workplace", wLocation,
+                allowedLocations.isEmpty() && allowedRemoteTypes.isEmpty()
+                        ? "You have not set a location or workplace preference."
+                        : "Your location and workplace preferences are hard requirements this job meets; they are not scored again."));
+        factors.add(ScoreFactor.notApplied("career", "Career", weight(configuredWeights, "career", 0),
+                "Robin has no computed career signal yet, so this weight is not used."));
+        factors.add(ScoreFactor.notApplied("difficulty", "Difficulty", weight(configuredWeights, "difficulty", 0),
+                "Robin has no computed difficulty signal yet, so this weight is not used."));
+
+        int overall = ScoreFactor.overall(factors);
         String recommendation = overall >= APPLY_THRESHOLD ? "APPLY"
                 : overall >= REVIEW_THRESHOLD ? "REVIEW" : "SKIP";
 
         List<String> highlights = new ArrayList<>();
         List<String> concerns = new ArrayList<>();
-
+        List<RerankResult.SkillEvidence> skillEvidence = overlap.matches().stream()
+                .map(m -> new RerankResult.SkillEvidence(m.jobSkill(), m.candidateSkill(), m.source()))
+                .toList();
         if (!matchedSkills.isEmpty()) {
-            highlights.add("Matched " + matchedSkills.size() + " of " + jobSkills.size()
-                    + " required skills (" + String.join(", ", matchedSkills) + ")");
+            highlights.add("Matched " + matchedSkills.size() + " of " + jobSkills.size() + " listed skills with your "
+                    + "confirmed skills (" + String.join(", ", skillEvidence.stream().map(e ->
+                            SemanticSkillMatcher.EXACT.equals(e.how()) ? e.confirmedSkill()
+                                    : e.postingSkill() + " = your " + e.confirmedSkill() + ", curated synonym").toList())
+                    + ")");
         }
         if (!missingSkills.isEmpty()) {
-            concerns.add("Unmatched requirements: " + String.join(", ", missingSkills.stream().limit(4).toList()));
+            concerns.add("Listed skills not on your confirmed profile: "
+                    + String.join(", ", missingSkills.stream().limit(5).toList())
+                    + (missingSkills.size() > 5 ? " (+" + (missingSkills.size() - 5) + " more)" : ""));
         }
-        if (titleScore >= 0.85) {
-            highlights.add("Target role alignment: " + job.title());
+        for (ScoreFactor f : factors) {
+            if (!f.applied() || "skill".equals(f.key()) || "visa".equals(f.key())) continue;
+            if (f.score() >= 0.85) highlights.add(f.label() + " fits well (" + Math.round(f.score() * 100) + "%)");
+            else if (f.score() < 0.6) concerns.add(f.label() + " fits poorly (" + Math.round(f.score() * 100) + "%)");
         }
-        if (seniorityScore >= 0.90) {
-            highlights.add("Seniority level (" + jobSeniority.name() + ") matches career trajectory");
-        } else if (seniorityScore < 0.60) {
-            concerns.add("Seniority level (" + jobSeniority.name() + ") deviates from desired profile");
+        if (sponsorshipRequired) {
+            highlights.add("Employer holds a sponsor licence (Home Office register)");
         }
-        if (salaryScore >= 0.90 && salaryMinGbp != null && salaryMinGbp > 0) {
-            highlights.add("Compensation meets target minimum threshold");
-        }
-        if (visaApplicable && visaScore >= 1.0) {
-            highlights.add("Employer holds confirmed visa sponsorship licence");
-        } else if (visaApplicable && visaScore < 0.60) {
-            concerns.add("Employer visa sponsorship status is unconfirmed");
+        if (salaryMinGbp != null && salaryMinGbp > 0 && !salary.comparable()) {
+            concerns.add("Salary not compared: " + salary.reason());
         }
 
-        String narrative = String.format(Locale.ROOT,
-                "Multi-stage reranking scored %d/100 (%s). Skills: %d%%, Title Fit: %d%%, Seniority: %d%%, Salary: %d%%.",
-                overall, recommendation,
-                Math.round(skillScore * 100), Math.round(titleScore * 100),
-                Math.round(seniorityScore * 100), Math.round(salaryScore * 100));
+        StringBuilder narrative = new StringBuilder("Scored " + overall + "/100 (" + recommendation + "). ");
+        for (ScoreFactor f : factors) {
+            if (f.applied()) {
+                narrative.append(f.label()).append(" ").append(Math.round(f.score() * 100)).append("% (weight ")
+                        .append(f.weight()).append("): ").append(f.basis()).append(" ");
+            }
+        }
+        long appliedCount = factors.stream().filter(f -> f.applied() && f.weight() > 0).count();
+        if (appliedCount == 0) {
+            narrative.append("No factor had evidence to score, so the score is the neutral ")
+                    .append(ScoreFactor.NO_EVIDENCE_SCORE).append(". ");
+        }
+        for (ScoreFactor f : factors) {
+            if (!f.applied()) narrative.append(f.basis()).append(" ");
+        }
 
         String decision = switch (recommendation) {
             case "APPLY" -> "Score " + overall + " meets the APPLY threshold (" + APPLY_THRESHOLD + "). Passed to application review.";
@@ -314,14 +367,14 @@ public class MultiStageReranker {
             default -> "Score " + overall + " is below the review threshold (" + REVIEW_THRESHOLD + ").";
         };
 
-        Map<String, Double> stageScores = Map.of(
-                "hard_eligibility", 1.0,
-                "skills_overlap", skillScore,
-                "seniority_alignment", seniorityScore,
-                "title_fit", titleScore,
-                "salary_fit", salaryScore,
-                "visa_fit", visaScore
-        );
+        // Per-stage scores under their long-standing names, for applied factors only.
+        Map<String, String> stageNames = Map.of("skill", "skills_overlap", "experience", "seniority_alignment",
+                "title", "title_fit", "salary", "salary_fit", "visa", "visa_fit");
+        Map<String, Double> stageScores = new LinkedHashMap<>();
+        stageScores.put("hard_eligibility", 1.0);
+        for (ScoreFactor f : factors) {
+            if (f.applied() && stageNames.containsKey(f.key())) stageScores.put(stageNames.get(f.key()), f.score());
+        }
 
         return new RerankResult(
                 job.id(),
@@ -334,9 +387,22 @@ public class MultiStageReranker {
                 missingSkills,
                 highlights,
                 concerns,
-                narrative,
-                decision
+                narrative.toString().trim(),
+                decision,
+                List.copyOf(factors),
+                skillEvidence
         );
+    }
+
+    /** Stated wherever skills are scored: the score never rests on an AI similarity judgement. */
+    public static final String AI_SIMILARITY_NOTE =
+            "AI similarity between different skills is not used in this score.";
+
+    private static int weight(Map<String, Object> configured, String key, int fallback) {
+        if (configured != null && configured.get(key) instanceof Number n) {
+            return Math.max(0, n.intValue());
+        }
+        return fallback;
     }
 
     /**

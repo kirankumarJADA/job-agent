@@ -101,6 +101,10 @@ class ReceiptReconciliationIT {
     void setUp() throws Exception {
         dev = login(DEV);
         devProfile = profileOf(DEV);
+        // The V002 seed states this candidate requires sponsorship and has no UK right to work. Robin now
+        // enforces that (no employer here has sponsor-licence evidence), so this test, which is about
+        // receipt reconciliation, states an unrestricted status, as CrossProcessAutonomousApplyE2EIT does.
+        jdbc.update("update profiles set work_eligibility = '{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}'::jsonb where id = ?", devProfile);
         String hash = jdbc.queryForObject("select password_hash from users where email = ?", String.class, DEV);
         jdbc.update("""
                 insert into users (id, email, password_hash, display_name, auth_provider)

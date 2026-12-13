@@ -36,6 +36,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.ArgumentMatchers.contains;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -57,7 +58,7 @@ class StrictMatchingAndStandingPolicyTest {
                 title, locationRaw, city, country, remoteType, employmentType, experienceLevel,
                 salaryMin, salaryMax, "GBP", "Java role", List.of("Java"),
                 "https://careers.acme.example/apply", "https://careers.acme.example/apply",
-                Instant.now(), "SCORED");
+                Instant.now(), "SCORED").withSalaryPeriod("YEAR"); // annual GBP pay
     }
 
     private static PreferenceSetRecord prefs(String mode, Long salaryMin, String sponsorship,
@@ -79,7 +80,11 @@ class StrictMatchingAndStandingPolicyTest {
         JobRecord incomplete = job("Software Engineer", null, null, null, null, null, null, null, null, null);
         PreferenceSetRecord strictPrefs = prefs("CONTROLLED_AUTO", 70000L, "SPONSORSHIP_REQUIRED", Map.of());
 
-        assertThat(service.evaluate(incomplete, strictPrefs).passed()).isTrue();
+        // Lenient evaluation forgives missing job metadata for discovery, but never unverified sponsorship for a
+        // candidate who requires it: that is the only reason it refuses this incomplete job.
+        HardFilterResult lenient = service.evaluate(incomplete, strictPrefs);
+        assertThat(lenient.passed()).isFalse();
+        assertThat(lenient.reasons()).extracting(HardFilterResult.FilterReason::criterion).containsExactly("SPONSORSHIP");
 
         HardFilterResult strict = service.evaluateStrict(incomplete, strictPrefs, List.of("United Kingdom"));
         assertThat(strict.passed()).isFalse();
@@ -87,8 +92,13 @@ class StrictMatchingAndStandingPolicyTest {
                 .contains("LOCATION", "COUNTRY", "REMOTE_TYPE", "EMPLOYMENT_TYPE", "EXPERIENCE_LEVEL", "SALARY_MIN", "SPONSORSHIP");
 
         UUID sponsorCo = UUID.randomUUID();
-        when(db.queryForList(anyString(), eq(sponsorCo))).thenReturn(List.of(
-                Map.of("licence_indicator", "CONFIRMED", "confidence", BigDecimal.valueOf(0.95))));
+        Map<String, Object> registerRow = new java.util.HashMap<>();
+        registerRow.put("source", "HOME_OFFICE_REGISTER");
+        registerRow.put("licence_indicator", "CONFIRMED");
+        registerRow.put("confidence", BigDecimal.valueOf(0.95));
+        registerRow.put("valid_as_of", null);
+        registerRow.put("fetched_at", java.sql.Timestamp.from(java.time.Instant.now()));
+        when(db.queryForList(anyString(), eq(sponsorCo))).thenReturn(List.of(registerRow));
         JobRecord complete = job("Software Engineer", "London, United Kingdom", "London", "United Kingdom",
                 "HYBRID", "FULL_TIME", "MID", BigDecimal.valueOf(75000), BigDecimal.valueOf(90000), sponsorCo);
         assertThat(service.evaluateStrict(complete, strictPrefs, List.of("United Kingdom")).passed()).isTrue();
@@ -131,6 +141,7 @@ class StrictMatchingAndStandingPolicyTest {
         when(prefRepo.findActiveByProfileId(PROFILE_ID)).thenReturn(Optional.of(standingPrefs));
         when(db.queryForList(anyString(), eq(PROFILE_ID))).thenReturn(List.of(
                 Map.of("auto_approve_enabled", true, "min_score", 80)));
+        when(db.queryForList(contains("setup_status"), eq(String.class), any())).thenReturn(List.of("READY"));
         JobRecord missingSalaryJob = job("Software Engineer", "London, UK", "London", "UK",
                 "HYBRID", "FULL_TIME", "MID", null, null, null);
         when(jobRepo.findById(JOB_ID)).thenReturn(Optional.of(missingSalaryJob));
@@ -301,5 +312,118 @@ class StrictMatchingAndStandingPolicyTest {
         assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
         verify(plans, never()).authorizeStandingSubmission(any(), anyString());
         verify(quota, never()).tryReserve(any(), anyString(), anyInt(), anyInt());
+    }
+
+    // ── Standing authorization reads work eligibility through the shared reader ───────────────
+
+    /** Runs standing authorization for one work_eligibility value and returns the audited deferral (code, detail). */
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> standingDeferralFor(String workEligibilityJson) throws Exception {
+        return standingDeferralFor(workEligibilityJson, false);
+    }
+
+    private static Map<String, Object> standingDeferralFor(String workEligibilityJson, boolean acknowledged) throws Exception {
+        return standingDeferralFor(workEligibilityJson, acknowledged, List.of("READY"));
+    }
+
+    private static Map<String, Object> standingDeferralFor(String workEligibilityJson, boolean acknowledged,
+                                                           List<String> setupRows) throws Exception {
+        JdbcTemplate db = mock(JdbcTemplate.class);
+        when(db.queryForList(contains("setup_status"), eq(String.class), any())).thenReturn(setupRows);
+        when(db.queryForObject(org.mockito.ArgumentMatchers.contains("application_events"), eq(Boolean.class), eq(APP_ID),
+                eq(ApplicationPipelineService.SPONSORSHIP_ACK_EVENT))).thenReturn(acknowledged);
+        AutomationPlanRepository plans = mock(AutomationPlanRepository.class);
+        PreferenceSetRepository prefRepo = mock(PreferenceSetRepository.class);
+        ApplicationDecisionService decisions = mock(ApplicationDecisionService.class);
+        AuditLogWriter audit = mock(AuditLogWriter.class);
+        StandingAuthorizationService standing = new StandingAuthorizationService(
+                db, plans, mock(ApplyReadinessService.class), mock(ApplyDocumentSelector.class),
+                mock(ExecutionPackageService.class), null, new HardFilterService(db), prefRepo, decisions,
+                mock(QuotaService.class), audit, new ObjectMapper(), null);
+
+        // A clean, fully prepared UNIVERSAL plan, so the only thing left to decide is eligibility.
+        when(plans.findById(PLAN_ID)).thenReturn(Optional.of(new AutomationPlanRepository.PlanRow(
+                PLAN_ID, APP_ID, "https://careers.acme.example/apply", "AWAITING_APPROVAL",
+                Map.of("planType", "UNIVERSAL", "steps", List.of(Map.of("id", "u1", "type", "UNIVERSAL_APPLY"))),
+                List.of(Map.of("type", "UNIVERSAL_OUTCOME", "resumeUploadState", "ATTACHED")),
+                false, null, Instant.now())));
+        when(plans.findProfileId(PLAN_ID)).thenReturn(Optional.of(PROFILE_ID));
+        when(prefRepo.findActiveByProfileId(PROFILE_ID)).thenReturn(Optional.of(prefs("CONTROLLED_AUTO", null, "SHOW_ALL",
+                Map.of("standingAutoSubmit", Map.of("enabled", true, "minScore", 85, "dailySubmitCap", 5)))));
+        when(decisions.ruleState(PROFILE_ID)).thenReturn(new ApplicationDecisionService.RuleState(
+                ApplicationDecisionService.RuleAvailability.CONFIGURED,
+                new ApplicationDecisionService.UserApprovalRule(true, 85), null));
+        when(db.queryForList(org.mockito.ArgumentMatchers.contains("application_decisions"), eq(PROFILE_ID), eq(JOB_ID)))
+                .thenReturn(List.of(Map.of("decision", "AUTO_APPLY", "match_score", 95)));
+        // The candidate's own statement, as profiles.work_eligibility holds it (read by the plan context query
+        // and, for the sponsorship need, by the hard filter).
+        when(db.queryForList(org.mockito.ArgumentMatchers.contains("from profiles"), eq(PROFILE_ID)))
+                .thenReturn(List.of(Map.of("work_eligibility", workEligibilityJson)));
+
+        java.sql.ResultSet rs = mock(java.sql.ResultSet.class);
+        when(rs.getString("app_status")).thenReturn("READY_TO_APPLY");
+        when(rs.getObject("job_id")).thenReturn(JOB_ID);
+        when(rs.getString("title")).thenReturn("Software Engineer");
+        when(rs.getString("location_raw")).thenReturn("London, UK");
+        when(rs.getString("city")).thenReturn("London");
+        when(rs.getString("country")).thenReturn("UK");
+        when(rs.getString("remote_type")).thenReturn("HYBRID");
+        when(rs.getString("employment_type")).thenReturn("FULL_TIME");
+        when(rs.getString("experience_level")).thenReturn("MID");
+        when(rs.getString("job_status")).thenReturn("SCORED");
+        when(rs.getString("application_url")).thenReturn("https://careers.acme.example/apply");
+        when(rs.getString("job_salary_period")).thenReturn("YEAR");
+        when(rs.getString("work_eligibility_json")).thenReturn(workEligibilityJson);
+        when(db.query(org.mockito.ArgumentMatchers.contains("from automation_plans p"), any(RowMapper.class), any(), any()))
+                .thenAnswer(inv -> List.of(((RowMapper<?>) inv.getArgument(1)).mapRow(rs, 0)));
+
+        assertThat(standing.tryAutoAuthorizeAfterPreparation(PLAN_ID)).isFalse();
+        verify(plans, never()).authorizeStandingSubmission(any(), anyString());
+
+        org.mockito.ArgumentCaptor<com.personal.jobagent.audit.AuditEntry> entry =
+                org.mockito.ArgumentCaptor.forClass(com.personal.jobagent.audit.AuditEntry.class);
+        verify(audit).write(entry.capture());
+        assertThat(entry.getValue().action()).isEqualTo("STANDING_SUBMIT_DEFERRED");
+        return (Map<String, Object>) entry.getValue().afterState();
+    }
+
+    @Test
+    void standingAuthorizationRefusesUnknownOrContradictoryWorkEligibility() throws Exception {
+        for (String json : List.of("{}",
+                "{\"visaStatus\":\"VISA_HELD\"}",
+                "{\"visaStatus\":\"REQUIRES_SPONSORSHIP\",\"rightToWork\":true}",
+                "{\"eligible\":false}")) {
+            Map<String, Object> deferral = standingDeferralFor(json);
+            assertThat(deferral.get("reasonCode")).as(json).isEqualTo("WORK_ELIGIBILITY_FAILED");
+            assertThat(String.valueOf(deferral.get("detail"))).as(json).contains("work eligibility is unknown");
+        }
+    }
+
+    @Test
+    void standingAuthorizationEnforcesTheSeededProfilesSponsorshipNeedDespiteShowAll() throws Exception {
+        // Exactly the V002 seed's shape: snake_case keys and the legacy lowercase value, with a SHOW_ALL policy.
+        Map<String, Object> deferral = standingDeferralFor(
+                "{\"right_to_work_uk\": false, \"visa_status\": \"requires_sponsorship\"}");
+        assertThat(deferral.get("reasonCode")).isEqualTo("STRICT_ELIGIBILITY_FAILED");
+        assertThat(String.valueOf(deferral.get("detail")))
+                .startsWith("Your profile states you require visa sponsorship")
+                .contains("sponsor licence is unverified");
+    }
+
+    @Test
+    void anApplicationCarryingAManualSponsorshipAcknowledgementNeverEntersStandingSubmission() throws Exception {
+        // Even for an unrestricted candidate whose job would otherwise pass: the acknowledgement is not permission.
+        Map<String, Object> deferral = standingDeferralFor(
+                "{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}", true);
+        assertThat(deferral.get("reasonCode")).isEqualTo("MANUAL_ACKNOWLEDGEMENT_ONLY");
+    }
+
+    @Test
+    void standingAuthorizationDefersAnIncompleteProfileInsteadOfSubmitting() throws Exception {
+        String unrestricted = "{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}";
+        for (List<String> setup : List.of(List.of("INCOMPLETE"), List.<String>of())) {
+            Map<String, Object> deferral = standingDeferralFor(unrestricted, false, setup);
+            assertThat(deferral.get("reasonCode")).as("setup %s", setup).isEqualTo("PROFILE_INCOMPLETE");
+        }
     }
 }

@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { ApiError, apiFetch } from '../api/client';
+import { ProfileSetupNotice } from '../components/profile/ProfileSetupNotice';
 import type { ApplicationMode, ApprovalRule, ApprovalRuleAvailability } from '../types';
 import {
   Alert,
@@ -246,6 +247,8 @@ export const ApprovalRulesPage: React.FC = () => {
           subtitle="Control when Robin automatically approves matched jobs for application preparation. These rules set eligibility thresholds — they never bypass safety gates, quotas, or hard stops."
           actions={refreshButton}
         />
+
+        <ProfileSetupNotice />
 
         {message && (
           <Alert tone={message.type === 'success' ? 'success' : 'error'}>{message.text}</Alert>

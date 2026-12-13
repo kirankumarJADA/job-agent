@@ -150,6 +150,10 @@ class ApplyWorkflowIT {
         session = (MockHttpSession) login.getRequest().getSession(false);
         devProfile = jdbc.queryForObject(
                 "select p.id from profiles p join users u on u.id = p.user_id where u.email = 'dev@example.local'", UUID.class);
+        // The V002 seed states this candidate requires sponsorship and has no UK right to work. Robin now
+        // enforces that (no employer here has sponsor-licence evidence), so this test, which is about
+        // the apply workflow, states an unrestricted status, as CrossProcessAutonomousApplyE2EIT does.
+        jdbc.update("update profiles set work_eligibility = '{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}'::jsonb where id = ?", devProfile);
         jdbc.update("""
                 insert into job_sources (id, kind, org_identifier, display_name, capabilities, policy)
                 values (?, 'GREENHOUSE', 'fixture-co', 'Fixture Board', '{}', 'DISCOVERY_ONLY')

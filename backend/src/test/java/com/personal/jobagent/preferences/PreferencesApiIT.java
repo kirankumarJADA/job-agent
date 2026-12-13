@@ -19,6 +19,7 @@ import org.testcontainers.containers.PostgreSQLContainer;
 import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -198,11 +199,11 @@ class PreferencesApiIT {
         // column the profiles table demands is satisfied properly.
         UUID profileB = profileRepository.createProfile(
                 userBResolved, null, null, null, null, null, null, null);
+        // createProfile already gave the profile its default preference set; mark it as this account's own.
         jdbc.update("""
-                insert into preference_sets (id, profile_id, titles, scoring_weights)
-                values (?, ?, array['Stranger Only'], ?::jsonb)
-                """, UUID.randomUUID(), profileB,
-                "{\"skill\":30,\"experience\":15,\"visa\":20,\"location\":10,\"salary\":10,\"career\":10,\"difficulty\":5}");
+                update preference_sets set titles = array['Stranger Only']
+                where profile_id = ? and is_active = true
+                """, profileB);
 
         // From B's session (no HTTP session machinery involved — the same
         // principal-based context the filter chain builds), the controller
@@ -314,11 +315,11 @@ class PreferencesApiIT {
                 """, userC, emailC);
         UUID userCResolved = jdbc.queryForObject("select id from users where email = ?", UUID.class, emailC);
         UUID profileC = profileRepository.createProfile(userCResolved, null, null, null, null, null, null, null);
+        // createProfile already gave the profile its default preference set; mark it as this account's own.
         jdbc.update("""
-                insert into preference_sets (id, profile_id, titles, scoring_weights)
-                values (?, ?, array['Intruder Only'], ?::jsonb)
-                """, UUID.randomUUID(), profileC,
-                "{\"skill\":30,\"experience\":15,\"visa\":20,\"location\":10,\"salary\":10,\"career\":10,\"difficulty\":5}");
+                update preference_sets set titles = array['Intruder Only']
+                where profile_id = ? and is_active = true
+                """, profileC);
 
         asUser(userCResolved);
         String hostile = COMPACT_SAVE
@@ -337,6 +338,183 @@ class PreferencesApiIT {
         assertThat(jdbc.queryForObject(
                 "select count(*) from preference_sets where id = ? and titles @> array['Intruder Write']",
                 Integer.class, devRow.get("pref_id"))).isZero();
+    }
+
+    // ── A new candidate can create and save preferences; setup validates visa status ───────
+
+    private UUID newFirebaseUser(String prefix) {
+        UUID id = UUID.randomUUID();
+        String email = prefix + "-" + id + "@preferences.test";
+        jdbc.update("""
+                insert into users (id, email, password_hash, display_name, auth_provider)
+                values (?, ?, null, 'New Candidate', 'FIREBASE')
+                """, id, email);
+        return id;
+    }
+
+    @Test
+    void aNewCandidateGetsOneUnrestrictedPreferenceSetAndCanSaveIt() throws Exception {
+        UUID user = newFirebaseUser("new-candidate");
+        UUID profile = profileRepository.createProfile(user, null, null, null, null, null, null, null);
+
+        var row = jdbc.queryForMap("""
+                select count(*) over () as active_rows, sponsorship_policy, salary_min_gbp,
+                       cardinality(employment_types) as employment, cardinality(locations_allowed) as locations,
+                       cardinality(remote_types) as remote, cardinality(titles) as titles
+                from preference_sets where profile_id = ? and is_active = true
+                """, profile);
+        assertThat(((Number) row.get("active_rows")).intValue()).isEqualTo(1);
+        assertThat(row.get("sponsorship_policy")).isEqualTo("SHOW_ALL");
+        assertThat(row.get("salary_min_gbp")).isNull();
+        // employment_types is written empty on purpose: the column's own default is {FULL_TIME}.
+        assertThat(((Number) row.get("employment")).intValue()).isZero();
+        assertThat(((Number) row.get("locations")).intValue()).isZero();
+        assertThat(((Number) row.get("remote")).intValue()).isZero();
+        assertThat(((Number) row.get("titles")).intValue()).isZero();
+
+        asUser(user);
+        mockMvc.perform(get("/api/v1/preferences"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.sponsorshipPolicy").value("SHOW_ALL"))
+                .andExpect(jsonPath("$.employmentTypes").isEmpty());
+        mockMvc.perform(put("/api/v1/preferences").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(UNTOUCHED_SAVE))
+                .andExpect(status().isOk());
+        SecurityContextHolder.clearContext();
+
+        assertThat(jdbc.queryForObject(
+                "select count(*) from preference_sets where profile_id = ? and is_active = true",
+                Integer.class, profile)).isEqualTo(1);
+    }
+
+    @Test
+    void aProfileWithNoPreferenceSetCreatesOneOnItsFirstSave() throws Exception {
+        // A profile created before default preference sets existed: no row at all.
+        UUID user = newFirebaseUser("legacy-candidate");
+        UUID profile = UUID.randomUUID();
+        jdbc.update("insert into profiles (id, user_id, updated_at) values (?, ?, now())", profile, user);
+        assertThat(jdbc.queryForObject("select count(*) from preference_sets where profile_id = ?",
+                Integer.class, profile)).isZero();
+
+        asUser(user);
+        mockMvc.perform(put("/api/v1/preferences").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(COMPACT_SAVE))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.titles[0]").value("Backend Engineer"));
+        SecurityContextHolder.clearContext();
+
+        assertThat(jdbc.queryForObject(
+                "select count(*) from preference_sets where profile_id = ? and is_active = true",
+                Integer.class, profile)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("""
+                select count(*) from audit_logs a join preference_sets ps on a.entity_id = ps.id
+                where ps.profile_id = ? and a.action = 'PREFERENCES_CREATED'
+                """, Integer.class, profile)).isEqualTo(1);
+    }
+
+    @Test
+    void profileSetupRejectsAnInvalidOrContradictoryVisaStatusAndAcceptsARealOne() throws Exception {
+        UUID user = newFirebaseUser("setup-candidate");
+        asUser(user);
+        for (String invalid : List.of(
+                "{\"workEligibility\": {\"visaStatus\": \"TOURIST\"}}",
+                "{\"workEligibility\": {\"visa_status\": \"NONE\"}}",
+                "{\"workEligibility\": {\"rightToWork\": \"yes\"}}",
+                "{\"workEligibility\": {\"visaStatus\": \"REQUIRES_SPONSORSHIP\", \"rightToWork\": true}}")) {
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                            .post("/api/v1/profile/setup").with(csrf())
+                            .contentType(MediaType.APPLICATION_JSON).content(invalid))
+                    .andExpect(status().isBadRequest());
+        }
+        // Nothing was created by any refused attempt.
+        assertThat(jdbc.queryForObject("select count(*) from profiles where user_id = ?", Integer.class, user)).isZero();
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+                        .post("/api/v1/profile/setup").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"headline\": \"Engineer\", \"workEligibility\": {\"visaStatus\": \"REQUIRES_SPONSORSHIP\"}}"))
+                .andExpect(status().isOk());
+        // The profile update endpoint applies the same rules to the snake_case key it used to let through.
+        mockMvc.perform(put("/api/v1/profile").with(csrf())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"workEligibility\": {\"visa_status\": \"NOT_ELIGIBLE\"}}"))
+                .andExpect(status().isBadRequest());
+        SecurityContextHolder.clearContext();
+    }
+
+    private String storedEligibility(UUID profile) {
+        return jdbc.queryForObject("select work_eligibility::text from profiles where id = ?", String.class, profile);
+    }
+
+    @Test
+    void anUnrelatedProfileEditSucceedsWithAnUnchangedLegacyEligibilityValueAndNeverRewritesIt() throws Exception {
+        UUID user = newFirebaseUser("legacy-candidate");
+        UUID profile = profileRepository.createProfile(user, "Engineer", null, null, null, null, null, null);
+        // Stored before validation existed: an unrecognised visa value and a non-boolean right to work.
+        String legacy = "{\"visa_status\": \"Citizen\", \"right_to_work_uk\": \"yes\"}";
+        jdbc.update("update profiles set work_eligibility = ?::jsonb where id = ?", legacy, profile);
+        String before = storedEligibility(profile);
+        asUser(user);
+
+        // The frontend sends the stored value straight back with an unrelated edit.
+        mockMvc.perform(put("/api/v1/profile").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"headline\": \"Staff Engineer\", \"workEligibility\": " + legacy + "}"))
+                .andExpect(status().isOk());
+        assertThat(jdbc.queryForObject("select headline from profiles where id = ?", String.class, profile))
+                .isEqualTo("Staff Engineer");
+        assertThat(storedEligibility(profile)).isEqualTo(before);
+        // Still read as unknown by the gates: it was neither fixed up nor treated as valid.
+        assertThat(com.personal.jobagent.profile.WorkEligibility.assessJson(storedEligibility(profile)).unknown()).isTrue();
+
+        // Changing it to another invalid value is refused, and nothing is written.
+        mockMvc.perform(put("/api/v1/profile").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"headline\": \"Changed\", \"workEligibility\": {\"visa_status\": \"Resident\"}}"))
+                .andExpect(status().isBadRequest());
+        assertThat(storedEligibility(profile)).isEqualTo(before);
+        assertThat(jdbc.queryForObject("select headline from profiles where id = ?", String.class, profile))
+                .isEqualTo("Staff Engineer");
+
+        // Changing it to a contradictory value is refused too.
+        mockMvc.perform(put("/api/v1/profile").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"workEligibility\": {\"visaStatus\": \"SETTLED_OR_CITIZEN\", \"rightToWork\": false}}"))
+                .andExpect(status().isBadRequest());
+        assertThat(storedEligibility(profile)).isEqualTo(before);
+        SecurityContextHolder.clearContext();
+    }
+
+    @Test
+    void everyRightToWorkStateTheProfileUiSendsSavesAndReloadsUnchanged() throws Exception {
+        UUID user = newFirebaseUser("rtw-states");
+        UUID profile = profileRepository.createProfile(user, "Engineer", null, null, null, null, null, null);
+        jdbc.update("update profiles set phone = '+44 7700 900111' where id = ?", profile);
+        asUser(user);
+        // Exactly the shapes RightToWorkFields.buildEligibility produces, including "Not stated" ({}).
+        for (String state : List.of(
+                "{}",
+                "{\"visaStatus\": \"NOT_REQUIRED\", \"rightToWork\": true}",
+                "{\"visaStatus\": \"SETTLED_OR_CITIZEN\", \"rightToWork\": true}",
+                "{\"visaStatus\": \"REQUIRES_SPONSORSHIP\", \"rightToWork\": false}",
+                "{\"visaStatus\": \"VISA_HELD\"}",
+                "{\"visaStatus\": \"VISA_HELD\", \"rightToWork\": true}",
+                "{\"rightToWork\": false}")) {
+            mockMvc.perform(put("/api/v1/profile").with(csrf()).contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"headline\": \"Engineer\", \"phone\": \"+44 7700 900111\", \"workEligibility\": "
+                                    + state + "}"))
+                    .andExpect(status().isOk());
+            var reloaded = new com.fasterxml.jackson.databind.ObjectMapper().readTree(storedEligibility(profile));
+            assertThat(reloaded).as(state).isEqualTo(new com.fasterxml.jackson.databind.ObjectMapper().readTree(state));
+            // Unrelated fields are preserved.
+            assertThat(jdbc.queryForObject("select phone from profiles where id = ?", String.class, profile))
+                    .isEqualTo("+44 7700 900111");
+            mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/v1/profile"))
+                    .andExpect(status().isOk());
+        }
+        // "Not stated" and VISA_HELD are never read as unrestricted.
+        assertThat(com.personal.jobagent.profile.WorkEligibility.assessJson("{}").unknown()).isTrue();
+        assertThat(com.personal.jobagent.profile.WorkEligibility.assessJson("{\"visaStatus\": \"VISA_HELD\"}").unknown()).isTrue();
+        SecurityContextHolder.clearContext();
     }
 
     /** The principal the controller resolves ownership from (session-free). */

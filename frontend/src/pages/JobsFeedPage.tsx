@@ -430,13 +430,11 @@ export const JobsFeedPage: React.FC = () => {
                 aria-label="Filter by pipeline status"
               >
                 <option value="">All statuses</option>
+                {/* Only statuses the shared catalogue row can actually hold. A candidate's own FILTERED_OUT
+                    decision lives on their match, not on this row, so filtering by it here could never match. */}
                 <option value="DISCOVERED">DISCOVERED</option>
-                <option value="FILTERED_OUT">FILTERED_OUT</option>
-                <option value="ANALYSED">ANALYSED</option>
                 <option value="SCORED">SCORED</option>
-                <option value="DECIDED">DECIDED</option>
                 <option value="ARCHIVED">ARCHIVED</option>
-                <option value="PIPELINE_ERROR">PIPELINE_ERROR</option>
               </Select>
             </div>
           </div>

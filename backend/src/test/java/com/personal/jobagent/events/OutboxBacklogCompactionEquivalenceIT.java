@@ -229,6 +229,8 @@ class OutboxBacklogCompactionEquivalenceIT {
                 jdbc.update("insert into skills (id, profile_id, name, category, mastery) values (?, ?, ?, 'Test', 4)",
                         UUID.randomUUID(), p, skill);
             }
+            // A complete (READY) Master Profile: the precondition for automatic decisions and standing submission.
+            jdbc.update("update profiles set setup_status = 'READY' where id = ?", p);
         }
         jdbc.update("""
                 insert into job_sources (id, kind, org_identifier, display_name, capabilities, policy)

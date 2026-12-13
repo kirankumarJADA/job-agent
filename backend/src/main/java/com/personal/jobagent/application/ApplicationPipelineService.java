@@ -101,7 +101,12 @@ public class ApplicationPipelineService {
                 org.springframework.transaction.TransactionDefinition.PROPAGATION_REQUIRES_NEW);
     }
 
-    public record CreatedApplication(UUID applicationId, boolean created, String status) {}
+    /** {@code reasons} explains an {@code EXCLUDED} result (empty otherwise). */
+    public record CreatedApplication(UUID applicationId, boolean created, String status, List<String> reasons) {
+        public CreatedApplication(UUID applicationId, boolean created, String status) {
+            this(applicationId, created, status, List.of());
+        }
+    }
 
     /**
      * Pipeline entry point: called after a job row was successfully ingested
@@ -122,19 +127,9 @@ public class ApplicationPipelineService {
             try {
                 var preferences = preferenceSets.findActiveByProfileId(profileId).orElse(null);
 
-                // Hard filters run FIRST, before expensive scoring
-                HardFilterResult filterResult = hardFilterService.evaluate(job, preferences);
-                if (!filterResult.passed()) {
-                    persistFilterRejection(profileId, jobId, filterResult);
-                    log.debug("Pipeline hard-filter REJECT job={} profile={} reasons={}",
-                            jobId, profileId, filterResult.reasons().size());
-                    continue; // skip scoring entirely
-                }
-
-                // Scoring only runs for jobs that pass all hard filters. The
-                // full preference record (not just salary) is passed through
-                // so the scorer can honour every configured scoringWeights
-                // category — see JobMatchService#evaluateMatch.
+                // evaluateMatch is the single gate: it runs the hard filters first (recording FILTERED_OUT with
+                // the reasons and scoring nothing on a rejection) and scores only what passes. Running the same
+                // filter here as well only doubled the eligibility and sponsorship reads for every candidate.
                 var match = jobMatchService.evaluateMatch(jobId, profileId, preferences);
                 log.debug("Pipeline match job={} profile={} score={} recommendation={}",
                         jobId, profileId, match.overall(), match.recommendation());
@@ -188,6 +183,43 @@ public class ApplicationPipelineService {
      *         (false = a live application already existed — idempotent replay)
      */
     public CreatedApplication createApplicationFromMatch(UUID profileId, UUID jobId) {
+        return createApplicationFromMatch(profileId, jobId, null);
+    }
+
+    /** Timeline event recording a candidate's explicit choice to continue although employer sponsorship is unverified. */
+    public static final String SPONSORSHIP_ACK_EVENT = "SPONSORSHIP_UNVERIFIED_ACKNOWLEDGED";
+    /** The wording and rules the candidate acknowledged; bump when either changes. */
+    public static final String SPONSORSHIP_ACK_POLICY_VERSION = "sponsorship-unverified-ack-v2";
+    /**
+     * The statement the candidate acknowledges. It must describe what Robin actually does: the field mappers
+     * (Greenhouse, Lever, Universal) fill a right-to-work or sponsorship question ONLY from an answer the candidate
+     * has already confirmed for an identically worded question; anything else is left for the candidate.
+     */
+    public static final String SPONSORSHIP_ACK_TEXT =
+            "I understand that Robin has not verified this employer's visa sponsorship. Continuing does not confirm "
+                    + "sponsorship or my right to work. Robin never invents, infers or declares a right-to-work or "
+                    + "sponsorship answer for me: it only reuses an answer I have already confirmed for an identically "
+                    + "worded question, and any other such question is left for me to answer.";
+
+    /** Status returned (with no application created) when only an acknowledgement stands between the candidate and it. */
+    public static final String SPONSORSHIP_ACK_REQUIRED = "SPONSORSHIP_ACKNOWLEDGEMENT_REQUIRED";
+
+    /**
+     * A candidate's explicit acknowledgement that employer sponsorship is unverified, given on a manual, candidate-
+     * initiated path (apply from a job, approve a review item). It is never evidence of sponsorship or of the right to
+     * work, and nothing automatic ever creates one.
+     */
+    public record SponsorshipAcknowledgement(String entryPoint, String actor) {}
+
+    /**
+     * As {@link #createApplicationFromMatch(UUID, UUID)}, for a candidate-initiated path. When the ONLY thing
+     * refusing the job is unverified employer sponsorship (not a recorded lack of licence, not any other hard
+     * filter) and the candidate's own work-eligibility statement is not invalid or contradictory, the candidate may
+     * continue by acknowledging it: without {@code acknowledgement} the result is {@link #SPONSORSHIP_ACK_REQUIRED}
+     * and nothing is created; with it, the application is created as MANUAL (so it can never enter an automatic
+     * path) and the acknowledgement is recorded on its timeline, in the same transaction, with the policy version.
+     */
+    public CreatedApplication createApplicationFromMatch(UUID profileId, UUID jobId, SponsorshipAcknowledgement acknowledgement) {
         // Fast path: an existing live application means this is a replay.
         Optional<UUID> existing = findLiveApplication(profileId, jobId);
         if (existing.isPresent()) {
@@ -202,12 +234,29 @@ public class ApplicationPipelineService {
             throw new IllegalArgumentException("Job not found: " + jobId);
         }
         var preferences = preferenceSets.findActiveByProfileId(profileId).orElse(null);
-        HardFilterResult filterResult = hardFilterService.evaluate(jobRecord, preferences);
+        // The application gate: the candidate's hard filters, the posting's own validity (not removed, archived or
+        // stale) and a real application destination. Every creation path comes through here.
+        HardFilterResult filterResult = hardFilterService.evaluateForApplication(jobRecord, preferences, profileId);
+        List<String> acknowledgedReasons = List.of();
         if (!filterResult.passed()) {
-            persistFilterRejection(profileId, jobId, filterResult);
-            log.warn("createApplicationFromMatch rejected by hard filters for profile={} job={}", profileId, jobId);
-            return new CreatedApplication(null, false, "EXCLUDED");
+            boolean onlyUnverifiedSponsorship = filterResult.reasons().stream()
+                    .allMatch(HardFilterService::isUnverifiedSponsorship);
+            // Only read when it matters: an invalid or contradictory statement of the candidate's own eligibility
+            // blocks too, since continuing would rest on a declaration Robin cannot support.
+            if (!onlyUnverifiedSponsorship
+                    || hardFilterService.candidateEligibility(profileId).invalidOrContradictory()) {
+                persistFilterRejection(profileId, jobId, filterResult);
+                log.warn("createApplicationFromMatch rejected by hard filters for profile={} job={}", profileId, jobId);
+                return new CreatedApplication(null, false, "EXCLUDED",
+                        filterResult.reasons().stream().map(HardFilterResult.FilterReason::message).toList());
+            }
+            if (acknowledgement == null) {
+                return new CreatedApplication(null, false, SPONSORSHIP_ACK_REQUIRED);
+            }
+            acknowledgedReasons = filterResult.reasons().stream().map(HardFilterResult.FilterReason::message).toList();
         }
+        final List<String> ackReasons = acknowledgedReasons;
+        final boolean acknowledged = !ackReasons.isEmpty();
 
         // Cross-source duplicate protection (Phase 8.2): the same role seen
         // through another board already has one of this owner's applications.
@@ -218,7 +267,8 @@ public class ApplicationPipelineService {
                     duplicate.identityKey(), duplicate.matchReason());
         }
 
-        String mode = preferenceSets.findActiveByProfileId(profileId)
+        // An acknowledged application is the candidate's own manual choice: MANUAL, never an automatic mode.
+        String mode = acknowledged ? "MANUAL" : preferenceSets.findActiveByProfileId(profileId)
                 .map(p -> p.applicationMode() == null || p.applicationMode().isBlank()
                         ? "ASSISTED" : p.applicationMode())
                 .orElse("ASSISTED");
@@ -252,6 +302,9 @@ public class ApplicationPipelineService {
                     """, UuidV7.generate(), applicationId,
                     "{\"event_key\":\"application-created:" + applicationId
                             + "\",\"source\":\"auto-match\",\"job_id\":\"" + jobId + "\"}");
+                if (acknowledged) {
+                    recordSponsorshipAcknowledgement(applicationId, profileId, jobId, acknowledgement, ackReasons);
+                }
 
                 var job = jobTitle(profileId, jobId);
                 notifications.emit(new NotificationService.NotificationCommand(
@@ -297,6 +350,29 @@ public class ApplicationPipelineService {
             throw e;
         }
         return created;
+    }
+
+    private void recordSponsorshipAcknowledgement(UUID applicationId, UUID profileId, UUID jobId,
+                                                  SponsorshipAcknowledgement acknowledgement, List<String> reasons) {
+        Map<String, Object> payload = new java.util.LinkedHashMap<>();
+        payload.put("policy_version", SPONSORSHIP_ACK_POLICY_VERSION);
+        payload.put("job_id", jobId.toString());
+        payload.put("entry_point", acknowledgement.entryPoint());
+        payload.put("acknowledged_at", java.time.Instant.now().toString());
+        payload.put("unverified_reasons", reasons);
+        payload.put("statement", "The candidate chose to continue although employer sponsorship is unverified. "
+                + "This is not evidence of sponsorship or of the right to work, and grants no new permission.");
+        payload.put("acknowledgement_text", SPONSORSHIP_ACK_TEXT);
+        try {
+            db.update("""
+                    insert into application_events (id, application_id, profile_id, type, payload, actor)
+                    values (?, ?, ?, ?, ?::jsonb, ?)
+                    """, UuidV7.generate(), applicationId, profileId, SPONSORSHIP_ACK_EVENT,
+                    objectMapper.writeValueAsString(payload),
+                    acknowledgement.actor() == null ? "CANDIDATE" : acknowledgement.actor());
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Could not record the sponsorship acknowledgement", e);
+        }
     }
 
     private record JobSummary(String jobTitle, String company) {}

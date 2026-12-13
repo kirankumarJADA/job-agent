@@ -57,6 +57,15 @@ public final class SeniorityClassifier {
      * Resolves the seniority level of a job from its explicit level or title text.
      */
     public static Level classifyJob(String explicitLevel, String title) {
+        Level known = classifyJobOrNull(explicitLevel, title);
+        return known != null ? known : Level.MID; // default neutral assumption (display only; never scored)
+    }
+
+    /**
+     * The seniority the posting actually states, from its explicit level or a seniority word in its title;
+     * {@code null} when it states none. Scoring uses this, so an unstated level is never treated as MID.
+     */
+    public static Level classifyJobOrNull(String explicitLevel, String title) {
         if (explicitLevel != null && !explicitLevel.isBlank()) {
             Level fromExplicit = parseLevel(explicitLevel);
             if (fromExplicit != null) {
@@ -69,7 +78,7 @@ public final class SeniorityClassifier {
                 return fromTitle;
             }
         }
-        return Level.MID; // default neutral assumption
+        return null;
     }
 
     /**

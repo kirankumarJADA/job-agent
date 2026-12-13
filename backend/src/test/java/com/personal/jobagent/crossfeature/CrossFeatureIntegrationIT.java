@@ -75,6 +75,10 @@ class CrossFeatureIntegrationIT {
     void setUp() {
         UUID profileId = profileId();
         jdbcTemplate.update("update preference_sets set application_mode = 'MANUAL' where profile_id = ?", profileId);
+        // The V002 seed states this candidate requires sponsorship and has no UK right to work. Robin now
+        // enforces that (no employer here has sponsor-licence evidence), so this test, which is about
+        // cross-feature package isolation, states an unrestricted status, as CrossProcessAutonomousApplyE2EIT does.
+        jdbcTemplate.update("update profiles set work_eligibility = '{\"rightToWork\":true,\"visaStatus\":\"SETTLED_OR_CITIZEN\"}'::jsonb where id = ?", profileId);
     }
 
     private JobFixture seedJob(String company, String title, List<String> skills) {

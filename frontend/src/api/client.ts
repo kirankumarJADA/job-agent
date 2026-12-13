@@ -18,11 +18,14 @@ export const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8
  */
 export class ApiError extends Error {
   readonly status: number;
+  /** The parsed JSON error body, when the server sent one (e.g. a `code` callers can branch on). */
+  readonly body?: unknown;
 
-  constructor(status: number, message: string) {
+  constructor(status: number, message: string, body?: unknown) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
+    this.body = body;
   }
 }
 
@@ -130,14 +133,16 @@ export async function apiFetch<T>(endpoint: string, options: RequestInit = {}): 
 
   if (!res.ok) {
     let errorDetail = `HTTP ${res.status}`;
+    let errorBody: unknown;
     try {
       const errJson = await res.json();
+      errorBody = errJson;
       errorDetail = errJson.detail || errJson.title || errJson.message || JSON.stringify(errJson);
     } catch {
       const text = await res.text().catch(() => '');
       if (text) errorDetail = text;
     }
-    throw new ApiError(res.status, errorDetail);
+    throw new ApiError(res.status, errorDetail, errorBody);
   }
 
   if (res.status === 204) {

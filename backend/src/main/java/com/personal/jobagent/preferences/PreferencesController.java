@@ -75,10 +75,9 @@ public class PreferencesController {
             return ResponseEntity.badRequest().body(error);
         }
 
+        // A profile created before default preference sets existed has none: the first save creates it
+        // (owner-scoped, from the validated request), instead of leaving the candidate unable to save at all.
         var existing = preferenceSetRepository.findActiveByProfileId(profileId);
-        if (existing.isEmpty()) {
-            return notFound(httpRequest, "No active preference set exists for this profile.");
-        }
 
         // Preserve any existing explicit standingAutoSubmit policy unless the caller supplied one;
         // if supplied, normalize through StandingAutoApplyPolicy so out-of-range/malformed values fail closed.
@@ -88,7 +87,7 @@ public class PreferencesController {
             mergedExtraFilters.put(
                     StandingAutoApplyPolicy.EXTRA_FILTERS_KEY,
                     StandingAutoApplyPolicy.fromExtraFilters(request.extraFilters()).toMap());
-        } else if (existing.get().extraFilters() != null
+        } else if (existing.isPresent() && existing.get().extraFilters() != null
                 && existing.get().extraFilters().containsKey(StandingAutoApplyPolicy.EXTRA_FILTERS_KEY)) {
             mergedExtraFilters.put(
                     StandingAutoApplyPolicy.EXTRA_FILTERS_KEY,
@@ -102,8 +101,13 @@ public class PreferencesController {
                 request.industryPref(), request.applicationMode(), request.scoringWeights(),
                 mergedExtraFilters, request.isActive());
 
-        Map<String, Object> before = existing.get().scoringWeights();
-        preferenceSetRepository.update(existing.get().id(), effectiveRequest);
+        Map<String, Object> before = existing.map(PreferenceSetRecord::scoringWeights).orElse(Map.of());
+        UUID preferenceSetId = existing.isPresent()
+                ? existing.get().id()
+                : preferenceSetRepository.create(profileId, effectiveRequest);
+        if (existing.isPresent()) {
+            preferenceSetRepository.update(preferenceSetId, effectiveRequest);
+        }
         if (packageGuard != null) {
             packageGuard.invalidateForProfile(profileId, "preferences updated");
         }
@@ -111,7 +115,7 @@ public class PreferencesController {
         Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
         String actor = authentication != null ? authentication.getName() : "UNKNOWN";
         auditLogWriter.write(new AuditEntry(
-                actor, "PREFERENCES_UPDATED", "PREFERENCE_SET", existing.get().id(),
+                actor, existing.isPresent() ? "PREFERENCES_UPDATED" : "PREFERENCES_CREATED", "PREFERENCE_SET", preferenceSetId,
                 Map.of("scoringWeights", before), Map.of("scoringWeights", request.scoringWeights()),
                 httpRequest.getRemoteAddr(),
                 com.personal.jobagent.common.UuidV7.generate()

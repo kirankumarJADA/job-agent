@@ -44,12 +44,44 @@ export interface Job {
   removed?: boolean;
   /** The signed-in candidate's own match; null when this candidate has not scored the posting. */
   match_score?: number | null;
-  match_recommendation?: 'APPLY' | 'REVIEW' | 'SKIP' | null;
+  match_recommendation?: 'APPLY' | 'REVIEW' | 'SKIP' | 'FILTERED_OUT' | null;
   match_breakdown?: MatchBreakdown | null;
   bookmarked?: boolean;
 }
 
+/** One factor exactly as it entered the stored score (JobMatchService#breakdownJson). */
+export interface MatchFactor {
+  key: string;
+  label: string;
+  weight: number;
+  applied: boolean;
+  /** 0-100 when applied, otherwise null. */
+  score: number | null;
+  /** Exact 0-1 value when applied. */
+  value?: number | null;
+  basis: string;
+}
+
+/** A hard-filter reason recorded when a job was filtered out for this candidate. */
+export interface FilterReason {
+  criterion: string;
+  expected?: string;
+  actual?: string;
+  message: string;
+}
+
 export interface MatchBreakdown {
+  /** The stored score's factors and formula (current matches); older stored matches lack these. */
+  factors?: MatchFactor[];
+  formula?: string;
+  filtered_out?: boolean;
+  /** Hard-filter reasons (FILTERED_OUT) or search-targeting reasons (strings). */
+  reasons?: Array<FilterReason | string>;
+  excluded_by_search_targeting?: boolean;
+  /** Each matched posting skill and the CONFIRMED profile skill it matched (never an AI similarity judgement). */
+  skill_matches?: Array<{ posting_skill: string; confirmed_skill: string; how: 'EXACT' | 'SYNONYM' }>;
+  /** How skills are matched, stated by the server. */
+  skill_matching?: string;
   skill_overlap?: number;
   remote_fit?: number;
   salary_fit?: number;
@@ -153,16 +185,23 @@ export interface JobDetailResponse {
   // explanation of why the score came out the way it did.
   match: {
     score: number;
-    recommendation: 'APPLY' | 'REVIEW' | 'SKIP';
+    recommendation: 'APPLY' | 'REVIEW' | 'SKIP' | 'FILTERED_OUT';
     breakdown: MatchBreakdown | null;
     scored_at: string;
   } | null;
   decision_trace: Array<{ step: string; outcome: string; reason?: string }>;
 }
 
+/**
+ * profiles.work_eligibility as stored. Written in camelCase by the API (visaStatus, rightToWork) and in snake_case by
+ * older data (visa_status, right_to_work_uk); any key may be absent, which means the candidate has not stated it.
+ */
 export interface WorkEligibility {
-  right_to_work_uk: boolean;
-  visa_status: string;
+  visaStatus?: string;
+  rightToWork?: boolean;
+  visa_status?: string;
+  right_to_work_uk?: boolean;
+  [key: string]: unknown;
 }
 
 /** READ-ONLY execution package: Robin's per-field form decision record. */
